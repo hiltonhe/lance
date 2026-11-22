@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
-use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
+use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
 use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
@@ -121,6 +121,12 @@ pub struct Manifest {
     /// first. Allocation takes `max_clustering_id + 1` and the value never
     /// decreases, including after definition removal or restore.
     pub max_clustering_id: u32,
+
+    /// References to immutable column-group manifests. The root manifest keeps
+    /// the row dimension; data files whose fields all belong to one group are
+    /// stored in the referenced group manifests instead. Empty for datasets
+    /// that do not use column groups.
+    pub column_manifests: Vec<ColumnManifestRef>,
 
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
@@ -228,6 +234,7 @@ impl Manifest {
             base_paths,
             clustering: Vec::new(),
             max_clustering_id: 0,
+            column_manifests: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -263,6 +270,7 @@ impl Manifest {
             base_paths: previous.base_paths.clone(),
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
+            column_manifests: previous.column_manifests.clone(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -347,6 +355,11 @@ impl Manifest {
             // the definitions they reference and the allocation high-water mark.
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
+            // A clone keeps the source group objects; preserving the refs lets
+            // the clone's writer reuse unchanged groups. Paths are resolved
+            // against the clone's own base, so clone/branch of a grouped
+            // dataset is refused by the higher layers until that is modeled.
+            column_manifests: self.column_manifests.clone(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -1169,6 +1182,12 @@ impl TryFrom<pb::Manifest> for Manifest {
         };
 
         let schema = Schema::try_from(fields_with_meta)?;
+        let column_manifests = p
+            .column_manifests
+            .into_iter()
+            .map(ColumnManifestRef::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        super::column_manifest::validate_refs(&schema, &column_manifests)?;
 
         Ok(Self {
             schema,
@@ -1184,6 +1203,7 @@ impl TryFrom<pb::Manifest> for Manifest {
             max_fragment_id: p.max_fragment_id,
             max_allocated_field_id: p.max_allocated_field_id,
             fragments,
+            column_manifests,
             transaction_file: if p.transaction_file.is_empty() {
                 None
             } else {
@@ -1260,6 +1280,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             }),
         fragments: vec![],
         fragment_tree: None,
+        column_manifests: m.column_manifests.iter().map(Into::into).collect(),
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),

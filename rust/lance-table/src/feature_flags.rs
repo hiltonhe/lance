@@ -136,8 +136,20 @@ pub const FLAG_ROW_ADDR_INDICES: u64 = 1 << 18;
 /// (`DeletionFile.inline`) rather than in a file under `_deletions/`. A reader
 /// without this flag would look for a file that does not exist.
 pub const FLAG_INLINE_DELETIONS: u64 = 1 << 19;
+/// The manifest carries [`ColumnManifestRef`](crate::format::ColumnManifestRef)s
+/// and some data files live in per-group manifests instead of the root
+/// `DataFragment.files`.
+///
+/// A reader that does not understand this flag would silently miss those files
+/// and return NULL columns, so it must refuse the dataset. A writer must refuse
+/// it too: a commit that did not update the referenced group manifests would
+/// lose data.
+///
+/// Unstable: debug builds always understand it, release builds only when
+/// [`ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV`] is set.
+pub const FLAG_COLUMN_GROUP_MANIFEST: u64 = 1 << 20;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 20;
+pub const FLAG_UNKNOWN: u64 = 1 << 21;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -158,6 +170,9 @@ const _: () = assert!(FLAG_ZONE_WRITE_SEEDS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_OBJECT_METADATA < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_ROW_ADDR_INDICES < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_COLUMN_GROUP_MANIFEST < FLAG_UNKNOWN);
+// The unknown boundary sits directly above the highest allocated bit.
+const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_MANIFEST << 1);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -213,6 +228,11 @@ impl CoveringContract {
 /// Environment variable that opts a release build into reading and writing data
 /// overlay files before the feature is generally released.
 pub const ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV: &str = "LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES";
+
+/// Environment variable that opts a release build into reading and writing
+/// column-group manifests before the feature is generally released.
+pub const ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV: &str =
+    "LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST";
 
 /// Validate a change to automatic cleanup configuration.
 ///
@@ -363,6 +383,15 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
     }
 
+    // A root manifest with group refs omits the grouped data files, so a reader
+    // that ignores the refs would silently miss columns. Both words carry the
+    // bit; it is derived from the refs rather than kept sticky so an overwrite
+    // that drops the refs also drops the flag.
+    if !manifest.column_manifests.is_empty() {
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+    }
+
     let has_spilled_row_lineage = manifest
         .fragments
         .iter()
@@ -492,6 +521,13 @@ fn data_overlay_files_enabled() -> bool {
     cfg!(debug_assertions) || std::env::var_os(ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV).is_some()
 }
 
+/// Whether this build understands column-group manifests: always in debug
+/// builds, and in release builds only when
+/// [`ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV`] is set.
+fn column_group_manifest_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os(ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV).is_some()
+}
+
 /// Refuse to publish a manifest that carries data overlay files from a build that
 /// does not understand them: every later open of the dataset by this build would
 /// be refused.
@@ -552,6 +588,7 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 fn supported_flags_when(
     overlay_enabled: bool,
     frag_reuse_with_stable_row_ids_enabled: bool,
+    column_group_manifest_enabled: bool,
 ) -> u64 {
     let mut supported = FLAG_UNKNOWN - 1;
     mark_supported(
@@ -564,6 +601,11 @@ fn supported_flags_when(
         FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
         frag_reuse_with_stable_row_ids_enabled,
     );
+    mark_supported(
+        &mut supported,
+        FLAG_COLUMN_GROUP_MANIFEST,
+        column_group_manifest_enabled,
+    );
     // Reserved, not implemented: see the flag's doc comment.
     mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
@@ -575,6 +617,7 @@ fn supported_flags() -> u64 {
     supported_flags_when(
         data_overlay_files_enabled(),
         frag_reuse_with_stable_row_ids_enabled(),
+        column_group_manifest_enabled(),
     )
 }
 
@@ -591,6 +634,7 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
 pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
+    validate_column_group_manifest(manifest)?;
     if !can_read_dataset(manifest.reader_feature_flags) {
         return Err(Error::not_supported_source(
             format!(
@@ -600,6 +644,39 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
             )
             .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuse a manifest whose column-group refs and feature flag disagree, or
+/// whose refs do not name a committed group object.
+fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
+    let has_refs = !manifest.column_manifests.is_empty();
+    let reader_bit = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST != 0;
+    let writer_bit = manifest.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST != 0;
+    if !has_refs && (reader_bit || writer_bit) {
+        return Err(Error::invalid_input(
+            "manifest sets the column-group flag but carries no column manifests",
+        ));
+    }
+    if has_refs && (!reader_bit || !writer_bit) {
+        return Err(Error::invalid_input(
+            "manifest carries column manifests without setting the column-group flag in both feature words",
+        ));
+    }
+    if has_refs {
+        for reference in &manifest.column_manifests {
+            if reference.manifest_path.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "column group {} has no manifest path",
+                    reference.group_id
+                )));
+            }
+        }
+        crate::format::column_manifest::validate_refs(
+            &manifest.schema,
+            &manifest.column_manifests,
+        )?;
     }
     Ok(())
 }
@@ -706,7 +783,7 @@ fn validated_sticky_paired_flags(manifest: &Manifest) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::BasePath;
+    use crate::format::{BasePath, ColumnManifestRef};
 
     #[rstest::rstest]
     #[case::missing(None, "requires a cleanup policy")]
@@ -867,7 +944,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 20);
+        assert_eq!(FLAG_UNKNOWN, 1 << 21);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -980,10 +1057,10 @@ mod tests {
     fn test_frag_reuse_with_stable_row_ids_flag_release_gating() {
         // v12.0.0's unknown boundary, so every released client refuses it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
-        let without_support = supported_flags_when(true, false);
+        let without_support = supported_flags_when(true, false, true);
         assert_ne!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !without_support, 0);
         assert_eq!(FLAG_STABLE_ROW_IDS & !without_support, 0);
-        let enabled = supported_flags_when(false, true);
+        let enabled = supported_flags_when(false, true, true);
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !enabled, 0);
         for unrelated in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
@@ -1005,7 +1082,10 @@ mod tests {
     #[test]
     fn test_independent_covering_fields_flag_is_supported() {
         assert_eq!(FLAG_INDEPENDENT_COVERING_FIELDS, 8192);
-        assert_eq!(COVERING_FLAGS & !supported_flags_when(false, false), 0);
+        assert_eq!(
+            COVERING_FLAGS & !supported_flags_when(false, false, true),
+            0
+        );
         let mut manifest = empty_manifest();
         assert_eq!(CoveringContract::of(&manifest), CoveringContract::Suffix);
         manifest.reader_feature_flags = COVERING_FLAGS;
@@ -1094,20 +1174,62 @@ mod tests {
     fn test_data_overlay_flag_release_gating() {
         // Release default (overlays disabled): the overlay flag is treated as
         // unknown so the dataset is refused, while other known flags still pass.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false, false, true);
         assert_eq!(supported & FLAG_UNSTABLE_DATA_OVERLAY_FILES, 0);
         assert_eq!(FLAG_DELETION_FILES & !supported, 0);
         assert_ne!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
         // Enabled (debug or env opt-in): the overlay flag is understood.
-        let supported = supported_flags_when(true, false);
+        let supported = supported_flags_when(true, false, true);
         assert_eq!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
+    }
+
+    #[test]
+    fn test_column_group_flag_release_gating_and_derivation() {
+        assert_eq!(FLAG_COLUMN_GROUP_MANIFEST, 1 << 20);
+        // Release default: the bit is treated as unknown and refused.
+        let supported = supported_flags_when(false, false, false);
+        assert_eq!(supported & FLAG_COLUMN_GROUP_MANIFEST, 0);
+        assert_ne!(FLAG_COLUMN_GROUP_MANIFEST & !supported, 0);
+        // Opted in (debug or env): the bit is understood.
+        let supported = supported_flags_when(false, false, true);
+        assert_eq!(FLAG_COLUMN_GROUP_MANIFEST & !supported, 0);
+
+        let mut manifest = empty_manifest();
+        manifest.column_manifests.push(ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/ab/x.manifest".to_string(),
+            base_id: None,
+            manifest_size: Some(1),
+        });
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_ne!(
+            manifest.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_ne!(
+            manifest.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+
+        // Dropping the refs (e.g. an overwrite) clears the derived bit.
+        manifest.column_manifests.clear();
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_eq!(
+            manifest.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(
+            manifest.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
     }
 
     #[test]
     fn test_spilled_row_lineage_flag_is_stable() {
         assert_eq!(FLAG_SPILLED_ROW_LINEAGE, 2048);
         // Support must not depend on enabling unrelated experimental formats.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false, false, true);
         let flags = FLAG_STABLE_ROW_IDS | FLAG_SPILLED_ROW_LINEAGE;
         assert_eq!(flags & !supported, 0);
         assert!(can_read_dataset(flags));

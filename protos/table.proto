@@ -316,7 +316,62 @@ message Manifest {
    */
   uint32 max_clustering_id = 26;
 
+  /* References to per-group manifests (unstable column-group manifests).
+   *
+   * When non-empty, a data file whose fields are all inside one group may be
+   * omitted from `DataFragment.files` and described by the referenced group
+   * manifest instead. Files that span groups stay in the root manifest. A
+   * reader must load every referenced group and merge its files back into the
+   * fragments before using the manifest; a reader that does not understand
+   * this field would silently miss data, so it must refuse the dataset
+   * (feature flag 1 << 20).
+   */
+  repeated ColumnManifestRef column_manifests = 27;
+
 } // Manifest
+
+/* Reference from the root manifest to one column-group manifest.
+ * (Unstable; see the Column-Group Manifest specification.)
+ */
+message ColumnManifestRef {
+  // Identifier of the group, unique within the dataset. The smallest
+  // top-level field id in the group.
+  uint32 group_id = 1;
+
+  // Top-level field ids owned by this group.
+  repeated int32 field_ids = 2;
+
+  /* Path of the group manifest relative to the dataset root, for example
+   * "_column_manifests/ab/abcdef....manifest".
+   */
+  string manifest_path = 3;
+
+  // If set, the group's manifest lives on this base path (see base_paths).
+  optional uint32 base_id = 4;
+
+  // Size of the group manifest object in bytes, when known.
+  optional uint64 manifest_size = 5;
+}
+
+/* Immutable manifest for one column group. (Unstable.)
+ */
+message ColumnManifest {
+  uint32 group_id = 1;
+  repeated int32 field_ids = 2;
+
+  // One entry per table fragment that has files for this group, ordered by
+  // fragment id.
+  repeated ColumnFragmentData fragments = 3;
+}
+
+/* The files of one column group within one table fragment. The fragment
+ * itself (row count, deletion file, row ids) is described by the root
+ * manifest's DataFragment with the same fragment id. (Unstable.)
+ */
+message ColumnFragmentData {
+  uint64 fragment_id = 1;
+  repeated DataFile files = 2;
+}
 
 // external dataset base path
 message BasePath {

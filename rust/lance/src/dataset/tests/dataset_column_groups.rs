@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! End-to-end tests for the unstable column-group manifest path.
+//!
+//! The logical manifest stays complete in memory; only the persisted root is
+//! split. These tests reopen the dataset (which reassembles the groups) and
+//! compare it with a plain dataset built by the same operations.
+
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use futures::TryStreamExt;
+use prost::Message;
+
+use crate::Dataset;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::{NewColumnTransform, WriteParams};
+
+const BASE_COLUMNS: usize = 8;
+const LABELS: usize = 24;
+const FRAGMENTS: usize = 32;
+const ROWS: usize = 16;
+
+async fn build(uri: &str, grouped: bool) -> Dataset {
+    let fields = (0..BASE_COLUMNS)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut batches = Vec::with_capacity(FRAGMENTS);
+    for fragment in 0..FRAGMENTS {
+        let columns = (0..BASE_COLUMNS)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    let params = WriteParams {
+        max_rows_per_file: ROWS,
+        skip_auto_cleanup: true,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
+
+    if grouped {
+        dataset
+            .update_config([("lance.column_groups.pack_size", "8")])
+            .await
+            .unwrap();
+    }
+
+    for label in 0..LABELS {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    format!("label_{label:02}"),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+}
+
+fn file_signature(dataset: &Dataset) -> Vec<(u64, Vec<Vec<i32>>)> {
+    // Data file names are random per dataset, so compare the physical shape:
+    // which top-level fields each fragment's files cover.
+    let mut fragments = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| {
+            let mut files = fragment
+                .files
+                .iter()
+                .map(|file| file.fields.to_vec())
+                .collect::<Vec<_>>();
+            files.sort();
+            (fragment.id, files)
+        })
+        .collect::<Vec<_>>();
+    fragments.sort();
+    fragments
+}
+
+async fn single_column_values(dataset: &Dataset, column: &str) -> Vec<i32> {
+    let batches = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn grouped_manifest_roundtrips_and_shrinks_root() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+
+    let grouped = build(grouped_uri, true).await;
+    let plain = build(plain_uri, false).await;
+
+    // The full in-memory manifest must be identical to the plain one.
+    assert_eq!(file_signature(&grouped), file_signature(&plain));
+    assert!(!grouped.manifest().column_manifests.is_empty());
+
+    // Reopen: this forces the root + group manifests through the read path and
+    // reassembles them before the caller sees a manifest.
+    let reopened = Dataset::open(grouped_uri).await.unwrap();
+    assert_eq!(file_signature(&reopened), file_signature(&plain));
+    assert_eq!(
+        single_column_values(&reopened, "label_17").await,
+        single_column_values(&plain, "label_17").await
+    );
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&plain, "col_3").await
+    );
+
+    let grouped_versions = reopened.versions().await.unwrap();
+    let plain_versions = plain.versions().await.unwrap();
+    let root_bytes = grouped_versions.last().unwrap().manifest_size.unwrap_or(0);
+    let plain_bytes = plain_versions.last().unwrap().manifest_size.unwrap_or(0);
+    let group_bytes = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum::<u64>();
+    let group_count = reopened.manifest().column_manifests.len();
+
+    let location = reopened.manifest_location().clone();
+    let root_pb = lance_table::io::manifest::read_manifest_proto(
+        reopened.object_store.as_ref(),
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    let plain_location = plain.manifest_location().clone();
+    let plain_pb = lance_table::io::manifest::read_manifest_proto(
+        plain.object_store.as_ref(),
+        &plain_location.path,
+        plain_location.size,
+    )
+    .await
+    .unwrap();
+    let root_pb_len = root_pb.encoded_len();
+    let plain_pb_len = plain_pb.encoded_len();
+
+    println!(
+        "COLUMN_GROUPS root_pb={root_pb_len} plain_pb={plain_pb_len} root_object={root_bytes} plain_object={plain_bytes} groups={group_bytes} groups_count={group_count}"
+    );
+    assert!(group_bytes > 0);
+    assert!(group_count > 1);
+    assert!(
+        root_pb_len * 2 < plain_pb_len,
+        "grouped root protobuf {root_pb_len} should be less than half of plain {plain_pb_len}"
+    );
+    // The object size also carries the inline transaction at this fixture size;
+    // it still has to be smaller than the plain manifest object.
+    assert!(
+        root_bytes < plain_bytes,
+        "grouped root object {root_bytes} should be smaller than plain {plain_bytes}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_falls_back_to_plain_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "col_3").await;
+
+    // Compaction rewrites every column into one all-column file per fragment.
+    // That file spans all groups, so the split must fall back to a plain root
+    // rather than leaving refs that point at group objects for dead files.
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "col_3").await, expected);
+    let total_files: usize = reopened
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .sum();
+    assert!(total_files > 0);
+    println!(
+        "COLUMN_GROUP_COMPACT refs_after={} files={total_files}",
+        reopened.manifest().column_manifests.len()
+    );
+}
+
+#[tokio::test]
+async fn grouped_version_refresh_reads_less_than_plain() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    build(grouped_uri, true).await;
+    build(plain_uri, false).await;
+
+    let mut grouped_reader = Dataset::open(grouped_uri).await.unwrap();
+    let mut plain_reader = Dataset::open(plain_uri).await.unwrap();
+    let mut grouped_writer = Dataset::open(grouped_uri).await.unwrap();
+    let mut plain_writer = Dataset::open(plain_uri).await.unwrap();
+
+    for writer in [&mut grouped_writer, &mut plain_writer] {
+        writer
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "refresh_col".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    grouped_reader.object_store.as_ref().io_stats_incremental();
+    grouped_reader.checkout_latest().await.unwrap();
+    let grouped_read = grouped_reader
+        .object_store
+        .as_ref()
+        .io_stats_incremental()
+        .read_bytes;
+
+    plain_reader.object_store.as_ref().io_stats_incremental();
+    plain_reader.checkout_latest().await.unwrap();
+    let plain_read = plain_reader
+        .object_store
+        .as_ref()
+        .io_stats_incremental()
+        .read_bytes;
+
+    println!("COLUMN_GROUP_REFRESH_READ grouped={grouped_read} plain={plain_read}");
+    assert!(
+        grouped_read < plain_read,
+        "grouped refresh read {grouped_read} should be smaller than plain {plain_read}"
+    );
+}
+
+#[tokio::test]
+async fn add_column_reuses_unchanged_group_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+
+    let before = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_final".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let reused = before
+        .iter()
+        .filter(|(group_id, path)| after.get(group_id) == Some(path))
+        .count();
+    println!(
+        "COLUMN_GROUP_REUSE before={} after={} reused={reused}",
+        before.len(),
+        after.len()
+    );
+    assert!(
+        reused >= before.len() - 1,
+        "adding one column should rewrite at most one existing group"
+    );
+
+    // Reopen and make sure the reused paths still resolve to full data.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        single_column_values(&reopened, "label_final").await,
+        single_column_values(&dataset, "label_final").await
+    );
+}
+
+#[tokio::test]
+async fn grouped_root_refuses_plain_manifest_reader() {
+    // `read_manifest` must refuse a root that it cannot reassemble, rather than
+    // returning a manifest whose grouped files look absent.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let location = dataset.manifest_location().clone();
+    let err = lance_table::io::manifest::read_manifest(
+        dataset.object_store.as_ref(),
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("column-group"),
+        "unexpected error: {err}"
+    );
+}

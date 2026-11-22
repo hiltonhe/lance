@@ -14,7 +14,7 @@ use lance_core::deepsize::DeepSizeOf;
 
 use crate::dataset::metadata::UpdateFieldMetadataBuilder;
 use crate::dataset::transaction::translate_schema_metadata_updates;
-use crate::session::caches::{DSMetadataCache, ManifestKey, TransactionKey};
+use crate::session::caches::{ColumnManifestKey, DSMetadataCache, ManifestKey, TransactionKey};
 use crate::session::index_caches::DSIndexCache;
 use itertools::Itertools;
 use lance_core::ROW_ADDR;
@@ -39,8 +39,12 @@ use lance_io::utils::{
 };
 use lance_namespace::LanceNamespace;
 use lance_table::format::{
-    ClusteringDefinition, DataFile, DataStorageFormat, DeletionFile, Fragment, IndexMetadata,
-    MAGIC, Manifest, ManifestBuildConfig, RowIdMeta, pb, populate_manifest_schema_dictionaries,
+    ClusteringDefinition, DEFAULT_COLUMN_GROUP_PACK_SIZE, DataFile, DataStorageFormat,
+    DeletionFile, Fragment, IndexMetadata, MAGIC, Manifest, ManifestBuildConfig, RowIdMeta, pb,
+    populate_manifest_schema_dictionaries,
+};
+use lance_table::io::column_manifest::{
+    column_manifest_path, read_column_manifest, write_column_manifest,
 };
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, CommitLock, ManifestLocation, ManifestNamingScheme,
@@ -49,7 +53,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{read_manifest, read_manifest_indexes, read_manifest_root};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
@@ -165,9 +169,9 @@ use lance_index::scalar::BuiltinIndexType;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
 use lance_table::feature_flags::{
-    CoveringContract, apply_feature_flags, apply_index_object_metadata_flag,
-    ensure_can_read_manifest, ensure_can_write_manifest, validate_non_reusable_field_id_flags,
-    validate_paired_feature_flags,
+    CoveringContract, FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags,
+    apply_index_object_metadata_flag, ensure_can_read_manifest, ensure_can_write_manifest,
+    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
@@ -963,6 +967,7 @@ impl Dataset {
         let manifest = Self::get_manifest(
             self.object_store.as_ref(),
             &manifest_location,
+            &self.base,
             &new_location.uri,
             self.session.as_ref(),
         )
@@ -1183,16 +1188,25 @@ impl Dataset {
 
     /// Fetch the manifest for `manifest_location` from the session metadata
     /// cache, loading and caching it on a miss.
+    ///
+    /// For a column-group dataset this returns the *reassembled* manifest: the
+    /// root manifest plus every referenced group manifest, merged back into
+    /// `Fragment::files`. All existing readers then see the same complete
+    /// manifest they saw before column groups existed.
     pub(crate) async fn get_manifest(
         object_store: &ObjectStore,
         manifest_location: &ManifestLocation,
+        base: &Path,
         uri: &str,
         session: &Session,
     ) -> Result<Arc<Manifest>> {
         if manifest_location.size.is_none() {
-            return Ok(Arc::new(
-                Self::load_manifest(object_store, manifest_location, uri, session).await?,
-            ));
+            let manifest =
+                Self::load_manifest(object_store, manifest_location, uri, session).await?;
+            let manifest =
+                Self::reassemble_column_groups(object_store, base, uri, session, manifest).await?;
+            ensure_can_read_manifest(&manifest)?;
+            return Ok(Arc::new(manifest));
         }
         let metadata_cache = session.metadata_cache.for_dataset(uri);
         let manifest_key = ManifestKey {
@@ -1203,12 +1217,65 @@ impl Dataset {
             ensure_can_read_manifest(&cached)?;
             return Ok(cached);
         }
-        let loaded =
-            Arc::new(Self::load_manifest(object_store, manifest_location, uri, session).await?);
+        let manifest = Self::load_manifest(object_store, manifest_location, uri, session).await?;
+        let manifest =
+            Self::reassemble_column_groups(object_store, base, uri, session, manifest).await?;
+        ensure_can_read_manifest(&manifest)?;
+        let loaded = Arc::new(manifest);
         metadata_cache
             .insert_with_key(&manifest_key, loaded.clone())
             .await;
         Ok(loaded)
+    }
+
+    async fn reassemble_column_groups(
+        object_store: &ObjectStore,
+        base: &Path,
+        uri: &str,
+        session: &Session,
+        manifest: Manifest,
+    ) -> Result<Manifest> {
+        if manifest.column_manifests.is_empty() {
+            return Ok(manifest);
+        }
+        let metadata_cache = session.metadata_cache.for_dataset(uri);
+        let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+        for reference in &manifest.column_manifests {
+            let key = ColumnManifestKey {
+                path: &reference.manifest_path,
+            };
+            let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+                cached
+            } else {
+                let path = base.clone().join(reference.manifest_path.as_str());
+                let loaded = Arc::new(
+                    read_column_manifest(object_store, &path, reference.manifest_size).await?,
+                );
+                metadata_cache.insert_with_key(&key, loaded.clone()).await;
+                loaded
+            };
+            groups.push(Arc::unwrap_or_clone(group));
+        }
+        manifest.reassemble_column_groups(&groups)
+    }
+
+    /// Load a manifest for a caller that must not populate the version-keyed
+    /// manifest cache (`versions`, `read_version_transaction`). The group cache
+    /// is still used: group objects are immutable and path-keyed.
+    async fn load_manifest_for_read(
+        object_store: &ObjectStore,
+        manifest_location: &ManifestLocation,
+        base: &Path,
+        uri: &str,
+        session: &Session,
+    ) -> Result<Manifest> {
+        let manifest = read_manifest_root(
+            object_store,
+            &manifest_location.path,
+            manifest_location.size,
+        )
+        .await?;
+        Self::reassemble_column_groups(object_store, base, uri, session, manifest).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1590,8 +1657,14 @@ impl Dataset {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.manifest_location.clone()));
         }
-        let manifest =
-            Self::get_manifest(&self.object_store, &location, &self.uri, &self.session).await?;
+        let manifest = Self::get_manifest(
+            &self.object_store,
+            &location,
+            &self.base,
+            &self.uri,
+            &self.session,
+        )
+        .await?;
         self.ensure_branch_exists().await?;
         Ok((manifest, location))
     }
@@ -1728,20 +1801,23 @@ impl Dataset {
             Some(manifest) => manifest,
             None => {
                 // Keep the DatasetNotFound variant callers expect for a missing
-                // version.
-                let manifest = read_manifest(
-                    &self.object_store,
-                    &manifest_location.path,
-                    manifest_location.size,
+                // version. Do not populate the version-keyed manifest cache here.
+                Arc::new(
+                    Self::load_manifest_for_read(
+                        &self.object_store,
+                        &manifest_location,
+                        &self.base,
+                        &self.uri,
+                        &self.session,
+                    )
+                    .await
+                    .map_err(|e| match &e {
+                        Error::NotFound { uri, .. } => {
+                            Error::dataset_not_found(uri.clone(), box_error(e))
+                        }
+                        _ => e,
+                    })?,
                 )
-                .await
-                .map_err(|e| match &e {
-                    Error::NotFound { uri, .. } => {
-                        Error::dataset_not_found(uri.clone(), box_error(e))
-                    }
-                    _ => e,
-                })?;
-                Arc::new(manifest)
             }
         };
 
@@ -3455,8 +3531,17 @@ impl Dataset {
         stream::iter(locations)
             .map(|location| async move {
                 let manifest_size = location.size;
-                let manifest =
-                    read_manifest(&self.object_store, &location.path, manifest_size).await?;
+                // Use the non-caching reader so grouped versions are
+                // reassembled before `Version::from` inspects their fragments,
+                // without changing the plain-manifest cache behavior.
+                let manifest = Self::load_manifest_for_read(
+                    &self.object_store,
+                    &location,
+                    &self.base,
+                    &self.uri,
+                    &self.session,
+                )
+                .await?;
                 let mut version = Version::from(&manifest);
                 version.manifest_size = manifest_size;
                 Ok::<_, Error>(version)
@@ -4574,6 +4659,7 @@ pub(crate) fn load_new_transactions(dataset: &Dataset) -> NewTransactionResult<'
                 let manifest = Dataset::get_manifest(
                     dataset.object_store.as_ref(),
                     &location,
+                    &dataset.base,
                     &dataset.uri,
                     dataset.session.as_ref(),
                 )
@@ -5291,9 +5377,61 @@ pub(crate) async fn write_manifest_file(
 
     manifest.update_max_fragment_id();
 
-    commit_handler
+    // Persist the logical manifest as a root manifest plus immutable group
+    // manifests. The in-memory `manifest` stays complete, so every caller that
+    // already holds it keeps seeing all data files; only the bytes written to
+    // storage are split. A reader reassembles the groups on open.
+    let pack_size = manifest
+        .column_groups_pack_size()
+        .map_err(CommitError::OtherError)?
+        .or_else(|| {
+            (!manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
+        });
+    let mut storage_manifest = None;
+    if let Some(pack_size) = pack_size
+        && let Some(mut split) = manifest
+            .split_for_storage(pack_size)
+            .map_err(CommitError::OtherError)?
+    {
+        for (reference, group) in split
+            .root
+            .column_manifests
+            .iter_mut()
+            .zip(split.groups.iter())
+        {
+            let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
+            reference.manifest_path = path.to_string();
+            let unchanged = manifest.column_manifests.iter().any(|previous| {
+                previous.group_id == group.group_id
+                    && previous.field_ids == group.field_ids
+                    && previous.manifest_path == reference.manifest_path
+            });
+            if unchanged {
+                reference.manifest_size = manifest
+                    .column_manifests
+                    .iter()
+                    .find(|previous| previous.manifest_path == reference.manifest_path)
+                    .and_then(|previous| previous.manifest_size);
+            } else {
+                let (written, size) = write_column_manifest(object_store, base_path, group)
+                    .await
+                    .map_err(CommitError::OtherError)?;
+                debug_assert_eq!(written, path);
+                reference.manifest_size = Some(size);
+            }
+        }
+        if !split.groups.is_empty() {
+            split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+            split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
+        ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
+        storage_manifest = Some(split.root);
+    }
+
+    let write_target = storage_manifest.as_mut().unwrap_or(manifest);
+    let location = commit_handler
         .commit(
-            manifest,
+            write_target,
             indices,
             base_path,
             object_store,
@@ -5301,7 +5439,22 @@ pub(crate) async fn write_manifest_file(
             naming_scheme,
             transaction,
         )
-        .await
+        .await?;
+
+    if let Some(root) = storage_manifest {
+        let was_grouped = !manifest.column_manifests.is_empty();
+        manifest.column_manifests = root.column_manifests;
+        if manifest.column_manifests.is_empty() {
+            if was_grouped {
+                manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+                manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+            }
+        } else {
+            manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+            manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
+    }
+    Ok(location)
 }
 
 impl Projectable for Dataset {

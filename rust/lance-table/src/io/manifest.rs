@@ -190,7 +190,14 @@ fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<(pb::Manifes
 /// # }
 /// ```
 #[instrument(level = "debug", skip(object_store))]
-pub async fn read_manifest(
+/// Read the root manifest, without rejecting column-group references.
+///
+/// This is the raw, non-reassembling reader: the returned `Fragment::files`
+/// omit grouped data files. It exists for callers that either know the refs are
+/// empty or will load the group objects themselves. Most callers should use
+/// [`read_manifest`], which refuses a grouped root rather than silently
+/// returning a partial view.
+pub async fn read_manifest_root(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
@@ -199,6 +206,23 @@ pub async fn read_manifest(
         read_manifest_proto_with_length(object_store, path, known_size).await?;
     let mut manifest = Manifest::try_from(proto)?;
     manifest.detach_sparse_inline_row_ids(recorded_length);
+    Ok(manifest)
+}
+
+pub async fn read_manifest(
+    object_store: &ObjectStore,
+    path: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if !manifest.column_manifests.is_empty() {
+        // Returning the root alone would make every caller treat the grouped
+        // data files as absent (silent NULLs, GC deleting live data). Callers
+        // that can resolve the group objects must use a dataset handle.
+        return Err(Error::not_supported_source(
+            "this manifest uses column-group manifests; read it through a dataset handle that can load the column groups".into(),
+        ));
+    }
     Ok(manifest)
 }
 

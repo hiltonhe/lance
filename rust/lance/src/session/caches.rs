@@ -20,7 +20,8 @@ use lance_core::{
 use lance_select::RowAddrMask;
 use lance_table::{
     format::{
-        DataFile, DeletionFile, DeletionFileType, Manifest, RowDatasetVersionSequence, RowIdMeta,
+        ColumnManifest, DataFile, DeletionFile, DeletionFileType, Manifest,
+        RowDatasetVersionSequence, RowIdMeta,
     },
     rowids::RowIdSequence,
 };
@@ -95,6 +96,35 @@ impl CacheKey for ManifestKey<'_> {
         } else {
             builder.write_none();
         }
+    }
+}
+
+/// Cache key for an immutable column-group manifest, addressed by its path.
+///
+/// Unlike [`ManifestKey`], this key carries no table version: a group manifest
+/// is immutable, so an unchanged group stays a cache hit across table versions.
+#[derive(Debug)]
+pub struct ColumnManifestKey<'a> {
+    pub path: &'a str,
+}
+
+impl CacheKey for ColumnManifestKey<'_> {
+    type ValueType = ColumnManifest;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("column-manifest/{}", self.path))
+    }
+
+    fn type_name() -> &'static str {
+        "ColumnManifest"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.column-manifest-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(self.path);
     }
 }
 

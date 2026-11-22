@@ -295,6 +295,11 @@ impl DatasetBuilder {
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
+        if !manifest.column_manifests.is_empty() {
+            return Err(lance_core::Error::not_supported_source(
+                "a serialized column-group manifest must be reassembled with its group objects before it can be passed by bytes".into(),
+            ));
+        }
         self.manifest = Some(manifest);
         Ok(self)
     }
@@ -932,6 +937,7 @@ impl DatasetBuilder {
             let manifest = Dataset::get_manifest(
                 &object_store,
                 &manifest_location,
+                &base_path,
                 &table_uri,
                 session.as_ref(),
             )

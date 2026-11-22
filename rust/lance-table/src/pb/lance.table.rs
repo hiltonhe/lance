@@ -1012,6 +1012,17 @@ pub struct Manifest {
     /// u32::MAX exhausts the ID space. A nonzero value requires FLAG_OBJECT_METADATA.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
+    /// References to per-group manifests (unstable column-group manifests).
+    ///
+    /// When non-empty, a data file whose fields are all inside one group may be
+    /// omitted from `DataFragment.files` and described by the referenced group
+    /// manifest instead. Files that span groups stay in the root manifest. A
+    /// reader must load every referenced group and merge its files back into the
+    /// fragments before using the manifest; a reader that does not understand
+    /// this field would silently miss data, so it must refuse the dataset
+    /// (feature flag 1 << 20).
+    #[prost(message, repeated, tag = "27")]
+    pub column_manifests: ::prost::alloc::vec::Vec<ColumnManifestRef>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1101,6 +1112,80 @@ impl ::prost::Name for Manifest {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.Manifest".into()
+    }
+}
+/// Reference from the root manifest to one column-group manifest.
+/// (Unstable; see the Column-Group Manifest specification.)
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ColumnManifestRef {
+    /// Identifier of the group, unique within the dataset. The smallest
+    /// top-level field id in the group.
+    #[prost(uint32, tag = "1")]
+    pub group_id: u32,
+    /// Top-level field ids owned by this group.
+    #[prost(int32, repeated, tag = "2")]
+    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// Path of the group manifest relative to the dataset root, for example
+    /// "_column_manifests/ab/abcdef....manifest".
+    #[prost(string, tag = "3")]
+    pub manifest_path: ::prost::alloc::string::String,
+    /// If set, the group's manifest lives on this base path (see base_paths).
+    #[prost(uint32, optional, tag = "4")]
+    pub base_id: ::core::option::Option<u32>,
+    /// Size of the group manifest object in bytes, when known.
+    #[prost(uint64, optional, tag = "5")]
+    pub manifest_size: ::core::option::Option<u64>,
+}
+impl ::prost::Name for ColumnManifestRef {
+    const NAME: &'static str = "ColumnManifestRef";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnManifestRef".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnManifestRef".into()
+    }
+}
+/// Immutable manifest for one column group. (Unstable.)
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ColumnManifest {
+    #[prost(uint32, tag = "1")]
+    pub group_id: u32,
+    #[prost(int32, repeated, tag = "2")]
+    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// One entry per table fragment that has files for this group, ordered by
+    /// fragment id.
+    #[prost(message, repeated, tag = "3")]
+    pub fragments: ::prost::alloc::vec::Vec<ColumnFragmentData>,
+}
+impl ::prost::Name for ColumnManifest {
+    const NAME: &'static str = "ColumnManifest";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnManifest".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnManifest".into()
+    }
+}
+/// The files of one column group within one table fragment. The fragment
+/// itself (row count, deletion file, row ids) is described by the root
+/// manifest's DataFragment with the same fragment id. (Unstable.)
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ColumnFragmentData {
+    #[prost(uint64, tag = "1")]
+    pub fragment_id: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub files: ::prost::alloc::vec::Vec<DataFile>,
+}
+impl ::prost::Name for ColumnFragmentData {
+    const NAME: &'static str = "ColumnFragmentData";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnFragmentData".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnFragmentData".into()
     }
 }
 /// external dataset base path
