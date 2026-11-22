@@ -231,6 +231,11 @@ impl TableBuilder {
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
+        if !manifest.column_manifests.is_empty() {
+            return Err(Error::not_supported_source(
+                "a serialized column-group manifest must be reassembled with its group objects before it can be passed by bytes".into(),
+            ));
+        }
         self.manifest = Some(manifest);
         Ok(self)
     }
@@ -609,11 +614,18 @@ impl TableBuilder {
                 .resolve_version_location(&base.path, version, &object_store.inner)
                 .await?;
             let (manifest, transaction) = if base.branch.is_some() {
-                Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
-                    .await?
+                Table::load_tagged_manifest(
+                    &object_store,
+                    &mut location,
+                    &base.path,
+                    &base.uri,
+                    &session,
+                )
+                .await?
             } else {
                 (
-                    Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
+                    Table::get_manifest(&object_store, &location, &base.path, &base.uri, &session)
+                        .await?,
                     None,
                 )
             };
@@ -909,6 +921,7 @@ impl TableBuilder {
             let (manifest, prefetched_indices) = Table::get_manifest_with_tail(
                 &object_store,
                 &mut manifest_location,
+                &base_path,
                 &table_uri,
                 session.as_ref(),
                 prefetched_tail,

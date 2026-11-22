@@ -42,7 +42,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_root;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
@@ -844,10 +844,18 @@ impl Dataset {
     pub(crate) async fn load_manifest(
         object_store: &ObjectStore,
         manifest_location: &ManifestLocation,
+        base: &Path,
         uri: &str,
         session: &Session,
     ) -> Result<Manifest> {
-        Table::load_manifest(object_store, manifest_location, uri, &session.table_session).await
+        Table::load_manifest(
+            object_store,
+            manifest_location,
+            base,
+            uri,
+            &session.table_session,
+        )
+        .await
     }
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
@@ -4408,7 +4416,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
             continue;
         }
 
-        match read_manifest(object_store, &meta.location, Some(meta.size)).await {
+        match read_manifest_root(object_store, &meta.location, Some(meta.size)).await {
             Ok(_) => return Ok(true),
             // A file that only looks like a manifest proves nothing, so keep looking
             // rather than authorizing the delete. The reason is logged because a read

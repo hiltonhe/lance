@@ -178,6 +178,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         let source_manifest = Table::load_manifest(
             &source_store,
             &source_manifest_location,
+            &source_base_path,
             ref_path.as_str(),
             &session,
         )

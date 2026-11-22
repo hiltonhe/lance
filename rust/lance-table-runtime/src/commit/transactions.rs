@@ -164,6 +164,7 @@ async fn read_catch_up_manifest(
     let sections = Table::load_manifest_from_reader(
         &state.object_store,
         location,
+        &state.base,
         &state.uri,
         &state.session,
         reader,

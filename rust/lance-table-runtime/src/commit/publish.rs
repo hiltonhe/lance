@@ -7,13 +7,15 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, ensure_can_read_manifest,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
-    IndexMetadata, Manifest, ManifestBuildConfig, pb,
+    DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig, pb,
     storage_contract::finalize_manifest_storage_version,
 };
+use lance_table::io::column_manifest::{column_manifest_path, write_column_manifest};
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     write_manifest_file_to_path,
@@ -537,12 +539,64 @@ async fn publish_manifest(
 
     manifest.update_max_fragment_id();
 
-    match attempted {
+    // Persist the logical manifest as a root manifest plus immutable group
+    // manifests. The in-memory `manifest` stays complete, so every caller that
+    // already holds it keeps seeing all data files; only the bytes written to
+    // storage are split. A reader reassembles the groups on open.
+    let pack_size = manifest
+        .column_groups_pack_size()
+        .map_err(CommitError::OtherError)?
+        .or_else(|| {
+            (!manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
+        });
+    let mut storage_manifest = None;
+    if let Some(pack_size) = pack_size
+        && let Some(mut split) = manifest
+            .split_for_storage(pack_size)
+            .map_err(CommitError::OtherError)?
+    {
+        for (reference, group) in split
+            .root
+            .column_manifests
+            .iter_mut()
+            .zip(split.groups.iter())
+        {
+            let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
+            reference.manifest_path = path.to_string();
+            let unchanged = manifest.column_manifests.iter().any(|previous| {
+                previous.group_id == group.group_id
+                    && previous.field_ids == group.field_ids
+                    && previous.manifest_path == reference.manifest_path
+            });
+            if unchanged {
+                reference.manifest_size = manifest
+                    .column_manifests
+                    .iter()
+                    .find(|previous| previous.manifest_path == reference.manifest_path)
+                    .and_then(|previous| previous.manifest_size);
+            } else {
+                let (written, size) = write_column_manifest(object_store, base_path, group)
+                    .await
+                    .map_err(CommitError::OtherError)?;
+                debug_assert_eq!(written, path);
+                reference.manifest_size = Some(size);
+            }
+        }
+        if !split.groups.is_empty() {
+            split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+            split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
+        ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
+        storage_manifest = Some(split.root);
+    }
+
+    let write_target = storage_manifest.as_mut().unwrap_or(manifest);
+    let location = match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {
             *submitted = true;
             commit_handler
                 .commit_new_history(
-                    manifest,
+                    write_target,
                     indices,
                     base_path,
                     object_store,
@@ -560,7 +614,7 @@ async fn publish_manifest(
             *submitted = true;
             commit_handler
                 .commit_with_transaction_id(
-                    manifest,
+                    write_target,
                     indices,
                     base_path,
                     object_store,
@@ -575,7 +629,7 @@ async fn publish_manifest(
         None => {
             commit_handler
                 .commit(
-                    manifest,
+                    write_target,
                     indices,
                     base_path,
                     object_store,
@@ -585,5 +639,20 @@ async fn publish_manifest(
                 )
                 .await
         }
+    }?;
+
+    if let Some(root) = storage_manifest {
+        let was_grouped = !manifest.column_manifests.is_empty();
+        manifest.column_manifests = root.column_manifests;
+        if manifest.column_manifests.is_empty() {
+            if was_grouped {
+                manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+                manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+            }
+        } else {
+            manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+            manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
     }
+    Ok(location)
 }
