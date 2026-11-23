@@ -408,6 +408,26 @@ async fn add_column_reuses_unchanged_group_objects() {
 }
 
 #[tokio::test]
+async fn cleanup_keeps_column_group_data_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let latest = dataset.version().version;
+    let expected = single_column_values(&dataset, "label_17").await;
+
+    let policy = crate::dataset::cleanup::CleanupPolicy {
+        before_version: Some(latest),
+        ..Default::default()
+    };
+    crate::dataset::cleanup::cleanup_old_versions(&dataset, policy)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
 async fn grouped_root_refuses_plain_manifest_reader() {
     // `read_manifest` must refuse a root that it cannot reassemble, rather than
     // returning a manifest whose grouped files look absent.

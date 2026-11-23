@@ -209,6 +209,34 @@ pub async fn read_manifest_root(
     Ok(manifest)
 }
 
+/// Read a manifest and reassemble its column-group files. Unlike
+/// [`read_manifest`], this is the group-aware path for utilities such as GC and
+/// file enumeration that must see every data file.
+pub async fn read_manifest_with_groups(
+    object_store: &ObjectStore,
+    path: &Path,
+    base: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(manifest);
+    }
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let group_path = base.clone().join(reference.manifest_path.as_str());
+        groups.push(
+            crate::io::column_manifest::read_column_manifest(
+                object_store,
+                &group_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    manifest.reassemble_column_groups(&groups)
+}
+
 pub async fn read_manifest(
     object_store: &ObjectStore,
     path: &Path,

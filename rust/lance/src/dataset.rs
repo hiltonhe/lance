@@ -725,6 +725,22 @@ impl Dataset {
     /// # Ok(())
     /// # }
     /// ```
+    /// Branch and shallow-clone create a new dataset base; the immutable group
+    /// objects live under the source base, so copying the refs would leave the
+    /// new dataset pointing at objects outside its own root. Refuse for now
+    /// rather than create a dataset that fails on open.
+    fn refuse_column_group_copy(&self, operation: &str) -> Result<()> {
+        if !self.manifest.column_manifests.is_empty() {
+            return Err(Error::not_supported_source(
+                format!(
+                    "{operation} of a dataset with column-group manifests is not supported yet"
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn create_branch(
         &mut self,
         branch: &str,
@@ -767,6 +783,7 @@ impl Dataset {
         branch: &str,
         version: impl Into<refs::Ref>,
     ) -> Result<BranchReservation> {
+        self.refuse_column_group_copy("branch")?;
         refs::check_new_branch(branch)?;
 
         let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
@@ -818,6 +835,7 @@ impl Dataset {
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("branch")?;
         let branch = reservation.branch();
         let contents = self
             .branches()
@@ -4273,6 +4291,7 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("shallow clone")?;
         let store_params = match store_params {
             Some(params) => params,
             None => {
