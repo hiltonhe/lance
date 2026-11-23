@@ -205,7 +205,7 @@ impl<'a> TransactionRebase<'a> {
                     staged_replay: false,
                 })
             }
-            Operation::Merge { fragments, .. } => {
+            Operation::Merge { fragments, .. } | Operation::MergeDelta { fragments, .. } => {
                 let modified_fragment_ids = fragments.iter().map(|f| f.id).collect::<HashSet<_>>();
                 let initial_fragments =
                     initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)

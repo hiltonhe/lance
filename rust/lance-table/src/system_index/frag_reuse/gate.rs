@@ -318,6 +318,7 @@ pub fn classify(
         | Operation::Overwrite { .. }
         | Operation::Project { .. }
         | Operation::Merge { .. }
+        | Operation::MergeDelta { .. }
         | Operation::DataReplacement { .. }
         | Operation::UpdateBases { .. } => Ok(Admission::MovesNoRows),
         Operation::Restore { .. } => Ok(Admission::RestoresManifest),

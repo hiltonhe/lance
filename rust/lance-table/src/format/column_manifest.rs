@@ -237,10 +237,7 @@ impl Manifest {
     /// are chunked by `pack_size`; unlike the initial split policy this does
     /// not follow existing physical files, because a maintenance rewrite is
     /// allowed to rewrite them into per-group files.
-    pub fn column_group_field_sets_for_regroup(
-        &self,
-        pack_size: usize,
-    ) -> Result<Vec<Vec<i32>>> {
+    pub fn column_group_field_sets_for_regroup(&self, pack_size: usize) -> Result<Vec<Vec<i32>>> {
         if pack_size == 0 {
             return Err(Error::invalid_input(
                 "column group pack size must be at least 1",

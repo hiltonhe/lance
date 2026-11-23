@@ -2024,7 +2024,7 @@ pub struct Transaction {
     /// a newer writer, and must treat it as unknown rather than fail.
     #[prost(
         oneof = "transaction::Operation",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117"
     )]
     pub operation: ::core::option::Option<transaction::Operation>,
 }
@@ -2264,6 +2264,38 @@ pub mod transaction {
         }
         fn type_url() -> ::prost::alloc::string::String {
             "/lance.table.Transaction.Merge".into()
+        }
+    }
+    /// Add columns to existing fragments without carrying the full fragment list.
+    ///
+    /// Every entry names an existing fragment and lists only the data files added
+    /// to it; the builder merges those files into the fragment from the manifest
+    /// it builds on. New fragments must use Merge or Append. Requires the
+    /// column-group manifest capability; it is written only when the dataset
+    /// already uses column-group manifests. Writers that do not understand this
+    /// arm must refuse to write the dataset.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct MergeDelta {
+        #[prost(message, repeated, tag = "1")]
+        pub fragments: ::prost::alloc::vec::Vec<super::DataFragment>,
+        #[prost(message, repeated, tag = "2")]
+        pub schema: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
+        #[prost(map = "string, bytes", tag = "3")]
+        pub schema_metadata: ::std::collections::HashMap<
+            ::prost::alloc::string::String,
+            ::prost::alloc::vec::Vec<u8>,
+        >,
+        #[prost(bool, tag = "4")]
+        pub preserves_nullability: bool,
+    }
+    impl ::prost::Name for MergeDelta {
+        const NAME: &'static str = "MergeDelta";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.Transaction.MergeDelta".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.Transaction.MergeDelta".into()
         }
     }
     /// An operation that projects a subset of columns, altering the schema.
@@ -2699,6 +2731,8 @@ pub mod transaction {
         /// manifest field it ignores (#9482).
         #[prost(message, tag = "116")]
         CompositeOperation(crate::format::pb_actions::CompositeOperation),
+        #[prost(message, tag = "117")]
+        MergeDelta(MergeDelta),
     }
 }
 impl ::prost::Name for Transaction {

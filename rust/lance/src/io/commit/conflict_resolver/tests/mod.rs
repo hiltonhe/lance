@@ -193,7 +193,9 @@ fn modified_fragment_ids(operation: &Operation) -> Box<dyn Iterator<Item = u64> 
                 .iter()
                 .flat_map(|f| f.old_fragments.iter().map(|f| f.id)),
         ),
-        Operation::Merge { fragments, .. } => Box::new(fragments.iter().map(|f| f.id)),
+        Operation::Merge { fragments, .. } | Operation::MergeDelta { fragments, .. } => {
+            Box::new(fragments.iter().map(|f| f.id))
+        }
         Operation::Update {
             updated_fragments,
             removed_fragment_ids,

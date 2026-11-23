@@ -33,6 +33,7 @@ mod builder;
 mod conflicts;
 mod index_maintenance;
 mod manifest_build;
+pub mod merge_delta;
 mod operation;
 mod prepare;
 mod proto;

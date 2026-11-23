@@ -581,10 +581,26 @@ pub(super) async fn add_columns(
         )
         .await?;
 
-    let operation = Operation::Merge {
-        fragments,
-        schema,
-        preserves_nullability,
+    // On a column-group table the transaction only needs the files this
+    // operation adds. The builder expands it against the manifest it builds
+    // on, so a one-column change no longer carries every fragment's full file
+    // list through the transaction file.
+    let column_groups = dataset.manifest.column_groups_pack_size()?.is_some()
+        || !dataset.manifest.column_manifests.is_empty();
+    let operation = if column_groups {
+        let delta =
+            lance_table::transaction::merge_delta::delta_from_full(&dataset.manifest, &fragments)?;
+        Operation::MergeDelta {
+            fragments: delta,
+            schema,
+            preserves_nullability,
+        }
+    } else {
+        Operation::Merge {
+            fragments,
+            schema,
+            preserves_nullability,
+        }
     };
     let transaction = Transaction::new(dataset.manifest.version, operation, None);
     // Once the manifest commit has been attempted, an error does not prove

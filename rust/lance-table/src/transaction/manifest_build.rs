@@ -778,6 +778,39 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        // A delta merge is only a compact encoding of a full merge. Expand it
+        // against the manifest this attempt builds on, then reuse the ordinary
+        // merge path for id assignment, row ids, indices and validation.
+        if let Operation::MergeDelta {
+            fragments,
+            schema,
+            preserves_nullability,
+        } = &self.operation
+        {
+            let current = current_manifest.ok_or_else(|| {
+                Error::invalid_input("a delta merge requires an existing manifest")
+            })?;
+            let expanded = crate::transaction::merge_delta::apply_merge_delta(current, fragments)?;
+            let normalized = Self {
+                read_version: self.read_version,
+                uuid: self.uuid.clone(),
+                operation: Operation::Merge {
+                    fragments: expanded,
+                    schema: schema.clone(),
+                    preserves_nullability: *preserves_nullability,
+                },
+                tag: self.tag.clone(),
+                transaction_properties: self.transaction_properties.clone(),
+            };
+            return normalized.build_manifest_prepared(
+                current_manifest,
+                prepared,
+                transaction_file_path,
+                config,
+                read_version_state,
+            );
+        }
+
         // The production commit loop calls this path directly, so the only
         // operation that applies a definitions list has to be enforced here
         // rather than in the convenience wrapper: anything else would ignore
@@ -893,6 +926,7 @@ impl Transaction {
         let schema = match self.operation {
             Operation::Overwrite { ref schema, .. } => schema.clone(),
             Operation::Merge { ref schema, .. } => schema.clone(),
+            Operation::MergeDelta { ref schema, .. } => schema.clone(),
             Operation::Project { ref schema, .. } => schema.clone(),
             _ => {
                 if let Some(current_manifest) = current_manifest {
@@ -983,6 +1017,11 @@ impl Transaction {
                      and cannot be committed by this version",
                     self.uuid
                 )));
+            }
+            Operation::MergeDelta { .. } => {
+                return Err(Error::internal(
+                    "a delta merge must be normalized before building a manifest",
+                ));
             }
             Operation::Append { fragments } => {
                 final_fragments.extend(maybe_existing_fragments?.clone());
@@ -2420,6 +2459,7 @@ impl Transaction {
         };
         match &self.operation {
             Operation::Append { fragments } => Some(ids(fragments)),
+            Operation::MergeDelta { fragments, .. } => Some(ids(fragments)),
             Operation::Delete {
                 updated_fragments,
                 deleted_fragment_ids,

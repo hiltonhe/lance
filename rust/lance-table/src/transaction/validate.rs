@@ -43,7 +43,8 @@ pub fn resolve_arrow_field_ids(
         match operation {
             Operation::Overwrite { schema, .. }
             | Operation::Project { schema, .. }
-            | Operation::Merge { schema, .. } => {
+            | Operation::Merge { schema, .. }
+            | Operation::MergeDelta { schema, .. } => {
                 schema.try_set_field_id(None)?;
                 schema.validate()?;
                 schema.verify_primary_key()?;
@@ -71,6 +72,9 @@ pub fn resolve_arrow_field_ids(
             canonicalize_raw_project_schema(manifest, schema)?;
         }
         Operation::Merge {
+            schema, fragments, ..
+        }
+        | Operation::MergeDelta {
             schema, fragments, ..
         } => {
             let Some(manifest) = manifest else {
@@ -380,6 +384,23 @@ fn remap_fragment_field_ids(
 
 /// Validate the operation is valid for the given manifest.
 pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) -> Result<()> {
+    if let Operation::MergeDelta {
+        fragments,
+        schema,
+        preserves_nullability,
+    } = operation
+    {
+        let manifest = manifest
+            .ok_or_else(|| Error::invalid_input("a delta merge requires an existing manifest"))?;
+        let expanded = crate::transaction::merge_delta::apply_merge_delta(manifest, fragments)?;
+        let normalized = Operation::Merge {
+            fragments: expanded,
+            schema: schema.clone(),
+            preserves_nullability: *preserves_nullability,
+        };
+        return validate_operation(Some(manifest), &normalized);
+    }
+
     let manifest = match (manifest, operation) {
         (
             None,
@@ -418,6 +439,9 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             merge_schema_valid(manifest, schema, fragments)?;
             schema_fragments_valid(Some(manifest), schema, fragments)
         }
+        Operation::MergeDelta { .. } => Err(Error::internal(
+            "a delta merge must be normalized before validation",
+        )),
         Operation::Overwrite {
             fragments, schema, ..
         } => {

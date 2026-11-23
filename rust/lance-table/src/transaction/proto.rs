@@ -214,6 +214,19 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // nullable merge over-conflicts, which only retries.
                 preserves_nullability,
             },
+            Some(pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments,
+                schema,
+                schema_metadata: _schema_metadata,
+                preserves_nullability,
+            })) => Operation::MergeDelta {
+                fragments: fragments
+                    .into_iter()
+                    .map(Fragment::try_from)
+                    .collect::<Result<Vec<_>>>()?,
+                schema: Schema::try_from(&Fields(schema))?,
+                preserves_nullability,
+            },
             Some(pb::transaction::Operation::Restore(pb::transaction::Restore { version })) => {
                 Operation::Restore { version }
             }
@@ -610,6 +623,16 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 fragments: fragments.iter().map(pb::DataFragment::from).collect(),
                 schema: Fields::from(schema).0,
                 schema_metadata: Default::default(), // TODO: handle metadata
+                preserves_nullability: *preserves_nullability,
+            }),
+            Operation::MergeDelta {
+                fragments,
+                schema,
+                preserves_nullability,
+            } => pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                schema: Fields::from(schema).0,
+                schema_metadata: Default::default(),
                 preserves_nullability: *preserves_nullability,
             }),
             Operation::Restore { version } => {

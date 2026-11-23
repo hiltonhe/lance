@@ -193,6 +193,11 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
         root_bytes < plain_bytes,
         "grouped root object {root_bytes} should be smaller than plain {plain_bytes}"
     );
+    assert!(
+        root_bytes * 10 < plain_bytes,
+        "the delta transaction should keep the grouped manifest object an order of \
+         magnitude smaller ({root_bytes} vs {plain_bytes})"
+    );
 }
 
 #[tokio::test]
