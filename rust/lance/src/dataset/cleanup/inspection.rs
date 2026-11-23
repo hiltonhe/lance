@@ -16,7 +16,7 @@ use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_mani
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{read_manifest_indexes, read_manifest_with_groups};
 use object_store::path::Path;
 use std::future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,9 +39,11 @@ pub(super) fn is_removed_detached_version(
 async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
+    base: &Path,
     include_indexes: bool,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
-    let manifest = read_manifest(object_store, &location.path, location.size).await?;
+    let manifest =
+        read_manifest_with_groups(object_store, &location.path, base, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
@@ -63,7 +65,7 @@ pub(super) async fn read_listed_manifest(
     include_indexes: bool,
 ) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(object_store, &location, include_indexes).await {
+    match read_cleanup_manifest(object_store, &location, base, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -75,7 +77,7 @@ pub(super) async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_cleanup_manifest(object_store, &location, include_indexes).await;
+            let read = read_cleanup_manifest(object_store, &location, base, include_indexes).await;
             (location, read)
         }
         read => (location, read),
@@ -112,9 +114,10 @@ impl<'a> CleanupTask<'a> {
                         self.dataset.table_state.object_store.inner.as_ref(),
                     )
                     .await?;
-                let manifest = read_manifest(
+                let manifest = read_manifest_with_groups(
                     &self.dataset.table_state.object_store,
                     &location.path,
+                    &self.dataset.table_state.base,
                     location.size,
                 )
                 .await?;

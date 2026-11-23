@@ -32,7 +32,7 @@ use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{read_manifest_indexes, read_manifest_with_groups};
 use object_store::path::Path;
 
 use super::remove_prefix;
@@ -249,9 +249,10 @@ fn spawn_reader(
                             let object_store = object_store.clone();
                             let base = base.clone();
                             in_flight.push(Box::pin(async move {
-                                let manifest = read_manifest(
+                                let manifest = read_manifest_with_groups(
                                     &object_store,
                                     &location.path,
+                                    &base,
                                     location.size,
                                 )
                                 .await?;

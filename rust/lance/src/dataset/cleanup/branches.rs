@@ -20,7 +20,7 @@ use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_mani
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_with_groups;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -91,9 +91,14 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
-                        read_manifest(&state.object_store, &location.path, location.size)
-                            .await
-                            .map(Arc::new)
+                        read_manifest_with_groups(
+                            &state.object_store,
+                            &location.path,
+                            &state.base,
+                            location.size,
+                        )
+                        .await
+                        .map(Arc::new)
                     }
                     .await
                 };

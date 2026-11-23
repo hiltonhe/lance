@@ -676,6 +676,22 @@ impl Dataset {
     /// # Ok(())
     /// # }
     /// ```
+    /// Branch and shallow-clone create a new dataset base; the immutable group
+    /// objects live under the source base, so copying the refs would leave the
+    /// new dataset pointing at objects outside its own root. Refuse for now
+    /// rather than create a dataset that fails on open.
+    fn refuse_column_group_copy(&self, operation: &str) -> Result<()> {
+        if !self.manifest.column_manifests.is_empty() {
+            return Err(Error::not_supported_source(
+                format!(
+                    "{operation} of a dataset with column-group manifests is not supported yet"
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn create_branch(
         &mut self,
         branch: &str,
@@ -695,6 +711,7 @@ impl Dataset {
         store_params: Option<ObjectStoreParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("branch")?;
         let reservation = self
             .table_view()
             .reserve_branch_with_metadata(branch, version, metadata)
@@ -734,6 +751,7 @@ impl Dataset {
         branch: &str,
         version: impl Into<refs::Ref>,
     ) -> Result<BranchReservation> {
+        self.refuse_column_group_copy("branch")?;
         self.table_view().reserve_branch(branch, version).await
     }
 
@@ -755,6 +773,7 @@ impl Dataset {
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("branch")?;
         let branch = reservation.branch();
         let contents = self
             .branches()
@@ -3546,10 +3565,10 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("shallow clone")?;
         let source = self.checkout_version(version).await?;
         let version_number = source.manifest.version;
         refs::ensure_clone_source_attached(version_number)?;
-
         let store_params = match store_params {
             Some(params) => params,
             None => {
