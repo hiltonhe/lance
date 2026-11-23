@@ -15,7 +15,7 @@ use futures::TryStreamExt;
 use prost::Message;
 
 use crate::Dataset;
-use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::optimize::{CompactionOptions, compact_files, regroup_columns};
 use crate::dataset::{NewColumnTransform, WriteParams};
 
 const BASE_COLUMNS: usize = 8;
@@ -24,13 +24,17 @@ const FRAGMENTS: usize = 32;
 const ROWS: usize = 16;
 
 async fn build(uri: &str, grouped: bool) -> Dataset {
-    let fields = (0..BASE_COLUMNS)
+    build_sized(uri, grouped, BASE_COLUMNS, LABELS).await
+}
+
+async fn build_sized(uri: &str, grouped: bool, base_columns: usize, labels: usize) -> Dataset {
+    let fields = (0..base_columns)
         .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
         .collect::<Vec<_>>();
     let schema = Arc::new(ArrowSchema::new(fields));
     let mut batches = Vec::with_capacity(FRAGMENTS);
     for fragment in 0..FRAGMENTS {
-        let columns = (0..BASE_COLUMNS)
+        let columns = (0..base_columns)
             .map(|column| {
                 Arc::new(Int32Array::from_iter_values(
                     (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
@@ -54,7 +58,7 @@ async fn build(uri: &str, grouped: bool) -> Dataset {
             .unwrap();
     }
 
-    for label in 0..LABELS {
+    for label in 0..labels {
         dataset
             .add_columns(
                 NewColumnTransform::SqlExpressions(vec![(
@@ -192,7 +196,7 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
 }
 
 #[tokio::test]
-async fn compaction_falls_back_to_plain_root() {
+async fn compaction_regroups_rewritten_fragments() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = build(uri, true).await;
@@ -207,16 +211,90 @@ async fn compaction_falls_back_to_plain_root() {
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "col_3").await, expected);
+    let refs = &reopened.manifest().column_manifests;
     let total_files: usize = reopened
         .manifest()
         .fragments
         .iter()
         .map(|fragment| fragment.files.len())
         .sum();
-    assert!(total_files > 0);
     println!(
         "COLUMN_GROUP_COMPACT refs_after={} files={total_files}",
-        reopened.manifest().column_manifests.len()
+        refs.len()
+    );
+    // Compaction rewrote every column into one file; the automatic regroup
+    // must have split it again instead of dropping the column-group layout.
+    assert!(!refs.is_empty());
+    assert!(total_files >= refs.len());
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .any(|fragment| fragment.files.len() > 1),
+        "the compacted fragment should have been split into per-group files"
+    );
+    for fragment in reopened.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let matching = refs
+                .iter()
+                .filter(|reference| {
+                    file.fields
+                        .iter()
+                        .all(|field| reference.field_ids.contains(field))
+                })
+                .count();
+            assert_eq!(matching, 1, "file should belong to exactly one group");
+        }
+    }
+}
+
+#[tokio::test]
+async fn regroup_splits_oversized_base_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // 16 base columns in one physical file, but the target group size is 8:
+    // the initial split cannot break the base file, so it becomes one 16-column
+    // group. Regroup must split it into two without moving rows.
+    let mut dataset = build_sized(uri, true, 16, 16).await;
+    let before = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.len())
+        .collect::<Vec<_>>();
+    let values = single_column_values(&dataset, "col_15").await;
+
+    let metrics = regroup_columns(&mut dataset).await.unwrap().unwrap();
+    println!(
+        "COLUMN_GROUP_REGROUP fragments={} added={} removed={} before={before:?} after={:?}",
+        metrics.fragments,
+        metrics.files_added,
+        metrics.files_removed,
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| reference.field_ids.len())
+            .collect::<Vec<_>>()
+    );
+    assert!(before.iter().any(|size| *size > 8));
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.field_ids.len() <= 8)
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "col_15").await, values);
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
     );
 }
 
