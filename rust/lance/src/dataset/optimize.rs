@@ -96,6 +96,7 @@ pub(super) mod binary_copy;
 pub(crate) mod commit;
 pub(crate) mod execution;
 mod planning;
+mod regroup;
 pub mod remapping;
 mod repack;
 
@@ -111,6 +112,7 @@ pub use planning::{
     DefaultCompactionPlanner, IndexRemapMode, SourceBudgetLimit, SourceBudgetMode,
     SourceBudgetSummary, TaskData, plan_compaction,
 };
+pub use regroup::{RegroupMetrics, regroup_columns};
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 
 /// Compacts the files in the dataset without reordering them.
@@ -229,7 +231,23 @@ pub async fn compact_files_with_planner(
         .buffer_unordered(concurrency)
         .try_collect()
         .await?;
-    commit_compaction(dataset, results, remap_options, options).await
+    let mut metrics = commit_compaction(dataset, results, remap_options, options).await?;
+
+    // A fragment rewrite writes one all-column file per output fragment. That
+    // file spans every column group, so without this pass a routine compaction
+    // would either leave the file in the root or drop the column-group layout.
+    // Repacking the rewritten fragments restores per-group files without moving
+    // rows. This is a no-op for datasets without column groups.
+    if let Some(regroup) = regroup::regroup_columns_with_options(dataset, options).await? {
+        info!(
+            "Regrouped {} fragments into per-column-group files: +{} / -{} files",
+            regroup.fragments, regroup.files_added, regroup.files_removed
+        );
+        metrics.files_added += regroup.files_added;
+        metrics.files_removed += regroup.files_removed;
+    }
+
+    Ok(metrics)
 }
 
 #[cfg(test)]

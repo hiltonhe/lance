@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Rewrite the data files of a dataset into per-column-group files.
+//!
+//! A fragment rewrite (compaction, deletion cleanup, `add_columns` overflow)
+//! writes one file with every column. That file spans every column group and
+//! would either stay in the root manifest or force the column-group layout to
+//! be dropped. This module reuses the repack task to split those files without
+//! moving rows: fragment id, row addresses, deletion files, overlays, and index
+//! coverage are preserved.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use lance_core::Result;
+use lance_table::format::{ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment};
+
+use super::repack::execute_repack;
+use super::{
+    CompactionOptions, CompactionTaskKind, IgnoreRemap, RewriteResult, TaskData, commit_compaction,
+};
+use crate::Dataset;
+
+/// What a regroup pass did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegroupMetrics {
+    /// Fragments rewritten into per-group files.
+    pub fragments: usize,
+    /// Data files written.
+    pub files_added: usize,
+    /// Data files replaced.
+    pub files_removed: usize,
+}
+
+/// Split every fragment whose files span column groups into one file per group.
+///
+/// The operation is a no-op when the dataset has no column groups, when every
+/// fragment is already group-aligned, or when the fragments that need it cannot
+/// be repacked (legacy V1 files, blob columns, spilled row lineage). It commits
+/// at most one `DataReplacement` version.
+///
+/// Callers that rewrite fragments into all-column files (notably
+/// [`crate::dataset::optimize::compact_files`]) rely on this to keep the
+/// column-group layout instead of silently falling back to a plain manifest.
+pub async fn regroup_columns(dataset: &mut Dataset) -> Result<Option<RegroupMetrics>> {
+    let options = CompactionOptions::default();
+    regroup_columns_with_options(dataset, &options).await
+}
+
+pub(super) async fn regroup_columns_with_options(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    let Some(pack_size) = dataset.manifest.column_groups_pack_size()?.or_else(|| {
+        (!dataset.manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
+    }) else {
+        return Ok(None);
+    };
+
+    let groups = dataset
+        .manifest
+        .column_group_field_sets_for_regroup(pack_size)?;
+    if groups.is_empty() {
+        return Ok(None);
+    }
+
+    let mut field_to_group: HashMap<i32, usize> = HashMap::new();
+    for (group_idx, group) in groups.iter().enumerate() {
+        for field in group {
+            field_to_group.insert(*field, group_idx);
+        }
+    }
+
+    let mut planned: Vec<(Fragment, Vec<Vec<i32>>)> = Vec::new();
+    for fragment in dataset.manifest.fragments.iter() {
+        let Some(file_groups) = fragment_group_sets(fragment, &field_to_group, &groups) else {
+            continue;
+        };
+        if file_groups.is_empty() {
+            continue;
+        }
+        // Already aligned: every file lives in exactly one group.
+        let aligned = fragment.files.iter().all(|file| {
+            let mut file_group_ids = file
+                .fields
+                .iter()
+                .filter_map(|field| field_to_group.get(field));
+            let Some(first) = file_group_ids.next() else {
+                return true;
+            };
+            file_group_ids.all(|group| group == first)
+        });
+        if aligned {
+            continue;
+        }
+        planned.push((fragment.clone(), file_groups));
+    }
+
+    if planned.is_empty() {
+        return Ok(None);
+    }
+
+    let snapshot = dataset.clone();
+    let mut results: Vec<RewriteResult> = Vec::with_capacity(planned.len());
+    let mut files_added = 0usize;
+    let mut files_removed = 0usize;
+    for (fragment, files) in planned {
+        let task = TaskData {
+            fragments: vec![fragment.clone()],
+            kind: CompactionTaskKind::RepackColumns {
+                files: files.clone(),
+            },
+            output_clustering_id: None,
+            output_metadata: HashMap::new(),
+        };
+        match execute_repack(&snapshot, &task, &files, options).await {
+            Ok(result) => {
+                files_added += result.metrics.files_added;
+                files_removed += result.metrics.files_removed;
+                results.push(result);
+            }
+            Err(error) => {
+                // Legacy files, blob columns, or spilled lineage cannot be
+                // repacked. Leave those fragments in the root rather than
+                // failing the whole maintenance pass.
+                log::warn!(
+                    "regroup: leaving fragment {} in the root manifest: {}",
+                    fragment.id,
+                    error
+                );
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return Ok(None);
+    }
+
+    let fragments = results.len();
+    // The commit's storage split derives its groups from the refs on the
+    // manifest it starts with. Publish the regrouped field sets first so the
+    // commit does not fall back to the old (possibly oversized) groups.
+    let planned_refs = groups
+        .iter()
+        .map(|group| ColumnManifestRef {
+            group_id: group
+                .iter()
+                .copied()
+                .min()
+                .and_then(|field| u32::try_from(field).ok())
+                .unwrap_or(0),
+            field_ids: group.clone(),
+            manifest_path: String::new(),
+            base_id: None,
+            manifest_size: None,
+        })
+        .collect::<Vec<_>>();
+    let previous_refs = dataset.manifest.column_manifests.clone();
+    Arc::make_mut(&mut dataset.manifest).column_manifests = planned_refs;
+    if let Err(error) = commit_compaction(dataset, results, Arc::new(IgnoreRemap {}), options).await
+    {
+        // The planned refs were only an input to the storage split; put the
+        // caller's manifest back if the commit did not land.
+        Arc::make_mut(&mut dataset.manifest).column_manifests = previous_refs;
+        return Err(error);
+    }
+    Ok(Some(RegroupMetrics {
+        fragments,
+        files_added,
+        files_removed,
+    }))
+}
+
+/// The column sets a fragment should be split into, or `None` when the
+/// fragment cannot be regrouped without losing data.
+fn fragment_group_sets(
+    fragment: &Fragment,
+    field_to_group: &HashMap<i32, usize>,
+    groups: &[Vec<i32>],
+) -> Option<Vec<Vec<i32>>> {
+    if fragment.files.is_empty() {
+        return None;
+    }
+    let mut fragment_fields: HashSet<i32> = HashSet::new();
+    for file in &fragment.files {
+        for field in file.fields.iter() {
+            // Dropped columns and spilled-lineage files are not part of any
+            // schema group; rewriting the fragment would leave them behind.
+            if !field_to_group.contains_key(field) {
+                return None;
+            }
+            fragment_fields.insert(*field);
+        }
+    }
+    if fragment_fields.is_empty() {
+        return None;
+    }
+
+    let mut sets = Vec::with_capacity(groups.len());
+    let mut covered = HashSet::new();
+    for group in groups {
+        let subset: Vec<i32> = group
+            .iter()
+            .copied()
+            .filter(|field| fragment_fields.contains(field))
+            .collect();
+        if subset.is_empty() {
+            continue;
+        }
+        covered.extend(subset.iter().copied());
+        sets.push(subset);
+    }
+    if covered != fragment_fields {
+        return None;
+    }
+    Some(sets)
+}

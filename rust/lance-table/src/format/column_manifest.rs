@@ -230,6 +230,41 @@ impl Manifest {
         validate_refs(&self.schema, &self.column_manifests)
     }
 
+    /// The field sets a rewrite/regroup should produce.
+    ///
+    /// With refs, existing groups are kept and fields added since the last
+    /// commit are packed into them. Without refs, the schema's top-level fields
+    /// are chunked by `pack_size`; unlike the initial split policy this does
+    /// not follow existing physical files, because a maintenance rewrite is
+    /// allowed to rewrite them into per-group files.
+    pub fn column_group_field_sets_for_regroup(
+        &self,
+        pack_size: usize,
+    ) -> Result<Vec<Vec<i32>>> {
+        if pack_size == 0 {
+            return Err(Error::invalid_input(
+                "column group pack size must be at least 1",
+            ));
+        }
+        let groups = if !self.column_manifests.is_empty() {
+            groups_from_refs(self, pack_size)?
+        } else {
+            let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
+            fields.sort_unstable();
+            fields.chunks(pack_size).map(<[i32]>::to_vec).collect()
+        };
+        // A base group can be larger than the target because the initial split
+        // cannot break an existing data file. A regroup pass can, so split
+        // oversized groups here.
+        let mut result = Vec::with_capacity(groups.len());
+        for group in groups {
+            for chunk in group.chunks(pack_size) {
+                result.push(chunk.to_vec());
+            }
+        }
+        Ok(result)
+    }
+
     /// Split this manifest into a persistable root plus per-group manifests.
     ///
     /// Files whose fields are all inside one group move into that group. A file
