@@ -22,7 +22,7 @@ use lance_table::format::{
     RowDatasetVersionMeta, RowIdMeta, WriterVersion,
 };
 use lance_table::format::{pb, pb_actions};
-use lance_table::io::manifest::read_manifest_proto;
+use lance_table::io::manifest::{read_manifest_proto, read_manifest_with_groups};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
@@ -80,7 +80,20 @@ impl LanceToolManifest {
             read_manifest_proto(&source.object_store, &source.manifest_path, None).await?;
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
-        let manifest = Manifest::try_from(raw_manifest)?;
+        let manifest = if raw_manifest.column_manifests.is_empty() {
+            Manifest::try_from(raw_manifest)?
+        } else {
+            // The CLI prints fragments and files; a grouped root alone would
+            // show the grouped files as missing. Reassemble from the dataset
+            // base before displaying it.
+            let base = source.dataset_base.as_ref().ok_or_else(|| {
+                lance_core::Error::invalid_input(
+                    "cannot resolve the dataset base for this grouped manifest",
+                )
+            })?;
+            read_manifest_with_groups(&source.object_store, &source.manifest_path, base, None)
+                .await?
+        };
         let indices = load_indices(
             &source.object_store,
             &source.manifest_path,
@@ -929,6 +942,17 @@ fn write_transaction_operation(
                 indent,
                 "preserves_nullability",
                 &merge.preserves_nullability.to_string(),
+            )
+        }
+        pb::transaction::Operation::MergeDelta(delta) => {
+            write_kv(f, indent, "operation", "merge_delta")?;
+            write_pb_fragments(f, indent, "fragments", &delta.fragments)?;
+            write_kv(f, indent, "schema_fields", &delta.schema.len().to_string())?;
+            write_kv(
+                f,
+                indent,
+                "preserves_nullability",
+                &delta.preserves_nullability.to_string(),
             )
         }
         pb::transaction::Operation::Restore(restore) => {
@@ -1851,5 +1875,78 @@ mod tests {
                 manifest_paths.push(path);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reads_a_grouped_manifest_with_its_group_files() {
+        use crate::cli::LanceTableManifestArgs;
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance::Dataset;
+        use lance::dataset::{NewColumnTransform, WriteParams};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("col_0", DataType::Int32, true),
+            ArrowField::new("col_1", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..16)) as ArrayRef,
+                Arc::new(Int32Array::from_iter_values(0..16)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 16,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .update_config([("lance.column_groups.pack_size", "1")])
+            .await
+            .unwrap();
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "label".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!dataset.manifest().column_manifests.is_empty());
+
+        let location = dataset.manifest_location();
+        let file_name = location.path.filename().unwrap();
+        let source = dir
+            .path()
+            .join("_versions")
+            .join(file_name)
+            .to_str()
+            .unwrap()
+            .to_string();
+        let tool = LanceToolManifest::open(&LanceTableManifestArgs { source })
+            .await
+            .unwrap();
+        assert_eq!(tool.manifest.fragments.len(), 1);
+        assert_eq!(
+            tool.manifest.fragments[0].files.len(),
+            2,
+            "the CLI must show the root file and the group file"
+        );
+        let rendered = format!("{tool}");
+        assert!(rendered.contains("fragments: 1"));
     }
 }
