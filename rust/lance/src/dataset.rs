@@ -44,7 +44,8 @@ use lance_table::format::{
     populate_manifest_schema_dictionaries,
 };
 use lance_table::io::column_manifest::{
-    column_manifest_path, read_column_manifest, resolve_column_manifest_path, write_column_manifest,
+    column_manifest_path, read_column_manifest_checked, resolve_column_manifest_path,
+    write_column_manifest,
 };
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, CommitLock, ManifestLocation, ManifestNamingScheme,
@@ -1269,7 +1270,13 @@ impl Dataset {
             } else {
                 let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
                 let loaded = Arc::new(
-                    read_column_manifest(object_store, &path, reference.manifest_size).await?,
+                    read_column_manifest_checked(
+                        object_store,
+                        &path,
+                        &reference.manifest_path,
+                        reference.manifest_size,
+                    )
+                    .await?,
                 );
                 metadata_cache.insert_with_key(&key, loaded.clone()).await;
                 loaded
@@ -1326,7 +1333,13 @@ impl Dataset {
             } else {
                 let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
                 let loaded = Arc::new(
-                    read_column_manifest(object_store, &path, reference.manifest_size).await?,
+                    read_column_manifest_checked(
+                        object_store,
+                        &path,
+                        &reference.manifest_path,
+                        reference.manifest_size,
+                    )
+                    .await?,
                 );
                 metadata_cache.insert_with_key(&key, loaded.clone()).await;
                 loaded

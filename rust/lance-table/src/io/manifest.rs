@@ -229,9 +229,10 @@ pub async fn read_manifest_with_groups(
             reference.manifest_path.as_str(),
         );
         groups.push(
-            crate::io::column_manifest::read_column_manifest(
+            crate::io::column_manifest::read_column_manifest_checked(
                 object_store,
                 &group_path,
+                &reference.manifest_path,
                 reference.manifest_size,
             )
             .await?,

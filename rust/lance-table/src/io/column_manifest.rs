@@ -65,6 +65,27 @@ pub async fn write_column_manifest(
     Ok((path, result.size as u64))
 }
 
+/// Read a group manifest and verify that its content still hashes to the path
+/// the root references.
+///
+/// Group objects are content-addressed, so a path that does not match the
+/// decoded content means the object was replaced or the ref was tampered with.
+pub async fn read_column_manifest_checked(
+    object_store: &ObjectStore,
+    full_path: &Path,
+    relative_path: &str,
+    known_size: Option<u64>,
+) -> Result<ColumnManifest> {
+    let manifest = read_column_manifest(object_store, full_path, known_size).await?;
+    let expected = column_manifest_path(&manifest)?;
+    if expected.as_ref() != relative_path {
+        return Err(Error::invalid_input(format!(
+            "column-group manifest at '{relative_path}' hashes to '{expected}'"
+        )));
+    }
+    Ok(manifest)
+}
+
 /// Read a group manifest. `known_size` comes from the root reference and
 /// avoids a HEAD request; when absent the size is looked up.
 pub async fn read_column_manifest(
@@ -175,6 +196,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(back, manifest);
+    }
+
+    #[tokio::test]
+    async fn rejects_content_that_does_not_match_its_path() {
+        let store = ObjectStore::memory();
+        let base = Path::from("");
+        let manifest = sample();
+        let (path, size) = write_column_manifest(&store, &base, &manifest)
+            .await
+            .unwrap();
+        let full = resolve_column_manifest_path(&base, path.as_ref());
+        let err = read_column_manifest_checked(
+            &store,
+            &full,
+            "_column_manifests/00/not-the-hash.manifest",
+            Some(size),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("hashes to"), "{err}");
     }
 
     #[tokio::test]

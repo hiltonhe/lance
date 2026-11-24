@@ -919,7 +919,16 @@ impl Dataset {
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
-        let manifest_bytes = self.ds.manifest().serialized();
+        // This is the in-memory, fully reassembled manifest. Its group refs are
+        // a storage detail; the receiver rebuilds from bytes and cannot resolve
+        // them, so strip both the refs and the feature flag. The files are all
+        // present in `fragments`, so the round-trip stays complete.
+        let mut manifest = self.ds.manifest().as_ref().clone();
+        manifest.column_manifests.clear();
+        let flag = lance_table::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.reader_feature_flags &= !flag;
+        manifest.writer_feature_flags &= !flag;
+        let manifest_bytes = manifest.serialized();
         PyBytes::new(py, &manifest_bytes).into()
     }
 
