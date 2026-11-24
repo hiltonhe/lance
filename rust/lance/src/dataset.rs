@@ -75,6 +75,7 @@ mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
+pub mod lazy;
 pub mod mem_wal;
 mod merge_join;
 mod metadata;
@@ -165,6 +166,7 @@ use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 pub use lance_table_runtime::MissingRowPolicy;
+pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use projected::ProjectedDataset;
 pub use schema_evolution::{
@@ -877,6 +879,17 @@ impl Dataset {
             &session.table_session,
         )
         .await
+    }
+
+    /// Reassemble a projection from this root-only manifest.
+    ///
+    /// Used by [`crate::LazyDataset`]: the root is already in memory, so this
+    /// loads only the groups that intersect `columns`.
+    pub(crate) async fn load_projected_manifest(&self, columns: &[String]) -> Result<Manifest> {
+        self.table_view()
+            .to_table()
+            .load_projected_manifest(columns)
+            .await
     }
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.

@@ -15,8 +15,8 @@ use lance_io::utils::{
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
-    IndexMetadata, MAGIC, Manifest, pb, populate_manifest_schema_dictionaries,
-    storage_contract::check_manifest_storage_version,
+    ColumnManifest, ColumnManifestRef, IndexMetadata, MAGIC, Manifest, pb,
+    populate_manifest_schema_dictionaries, storage_contract::check_manifest_storage_version,
 };
 use lance_table::io::{
     column_manifest::{read_column_manifest_checked, resolve_column_manifest_path},
@@ -142,24 +142,43 @@ pub(crate) async fn get_manifest_projected(
     columns: &[String],
 ) -> Result<Arc<Manifest>> {
     let manifest = Table::load_manifest(object_store, location, base, uri, session).await?;
-    ensure_can_read_manifest(&manifest)?;
-    if manifest.column_manifests.is_empty() {
-        return Ok(Arc::new(manifest));
-    }
+    Ok(Arc::new(
+        assemble_projected_manifest(object_store, base, uri, session, manifest, columns).await?,
+    ))
+}
 
-    let mut wanted = HashSet::new();
-    for column in columns {
-        let field = manifest.schema.field(column).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "projection column '{column}' is not a top-level field of this dataset"
-            ))
-        })?;
-        wanted.insert(field.id);
-    }
+/// Read only the root manifest for a lazy dataset handle, deferring all group
+/// loads to per-scan projections. This bypasses the version-keyed manifest
+/// cache so the root-only snapshot cannot poison later full opens.
+pub(crate) async fn load_root_manifest(
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+    uri: &str,
+    session: &TableSession,
+) -> Result<Manifest> {
+    let mut location = location.clone();
+    Ok(Table::load_manifest_sections(
+        object_store,
+        &mut location,
+        uri,
+        session,
+        ManifestRead::Ordinary(OrdinaryManifestRead::Storage),
+    )
+    .await?
+    .manifest)
+}
 
+async fn load_column_groups_for_fields(
+    object_store: &ObjectStore,
+    base: &Path,
+    uri: &str,
+    session: &TableSession,
+    references: &[ColumnManifestRef],
+    wanted: &HashSet<i32>,
+) -> Result<Vec<ColumnManifest>> {
     let metadata_cache = session.metadata_cache().for_dataset(uri);
     let mut groups = Vec::new();
-    for reference in &manifest.column_manifests {
+    for reference in references {
         if !reference
             .field_ids
             .iter()
@@ -188,10 +207,44 @@ pub(crate) async fn get_manifest_projected(
         };
         groups.push(Arc::unwrap_or_clone(group));
     }
+    Ok(groups)
+}
 
+async fn assemble_projected_manifest(
+    object_store: &ObjectStore,
+    base: &Path,
+    uri: &str,
+    session: &TableSession,
+    manifest: Manifest,
+    columns: &[String],
+) -> Result<Manifest> {
+    ensure_can_read_manifest(&manifest)?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(manifest);
+    }
+
+    let mut wanted = HashSet::new();
+    for column in columns {
+        let field = manifest.schema.field(column).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "projection column '{column}' is not a top-level field of this dataset"
+            ))
+        })?;
+        wanted.insert(field.id);
+    }
+
+    let groups = load_column_groups_for_fields(
+        object_store,
+        base,
+        uri,
+        session,
+        &manifest.column_manifests,
+        &wanted,
+    )
+    .await?;
     let partial = manifest.assemble_projected(&groups, &wanted)?;
     ensure_can_read_manifest(&partial)?;
-    Ok(Arc::new(partial))
+    Ok(partial)
 }
 
 async fn collect_byte_stream(
@@ -1266,6 +1319,22 @@ impl Table {
         Self::get_manifest_with_tail(object_store, &mut location, base, uri, session, None)
             .await
             .map(|(manifest, _)| manifest)
+    }
+
+    /// Reassemble a projection from this root-only manifest.
+    ///
+    /// Used by the lazy dataset view: the root is already in memory, so this
+    /// loads only the groups that intersect `columns`.
+    pub async fn load_projected_manifest(&self, columns: &[String]) -> Result<Manifest> {
+        assemble_projected_manifest(
+            &self.state.object_store,
+            &self.state.base,
+            &self.state.uri,
+            &self.state.session,
+            (*self.manifest).clone(),
+            columns,
+        )
+        .await
     }
 }
 

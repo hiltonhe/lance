@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use super::refs::{Branches, Ref, Refs, check_valid_branch, normalize_branch, standardize_branch};
 use crate::branch_location::BranchLocation;
-use crate::manifest::get_manifest_projected;
+use crate::manifest::{get_manifest_projected, load_root_manifest};
 use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
 use crate::{Table, TableSession};
 use futures::{FutureExt, TryStreamExt};
@@ -59,6 +59,8 @@ pub struct TableBuilder {
     namespace_managed: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     /// When set, load only the column groups needed by these top-level fields.
     column_projection: Option<Vec<String>>,
+    /// When set, read only the root manifest and defer group loading.
+    defer_column_groups: bool,
 }
 
 impl std::fmt::Debug for TableBuilder {
@@ -81,6 +83,7 @@ impl std::fmt::Debug for TableBuilder {
             )
             .field("namespace_managed", &self.namespace_managed.is_some())
             .field("column_projection", &self.column_projection.is_some())
+            .field("defer_column_groups", &self.defer_column_groups)
             .finish()
     }
 }
@@ -101,6 +104,7 @@ impl TableBuilder {
             allow_external_blob_outside_bases: false,
             namespace_managed: None,
             column_projection: None,
+            defer_column_groups: false,
         }
     }
 
@@ -111,6 +115,16 @@ impl TableBuilder {
     /// dataset view rather than running arbitrary reads or writes on it.
     pub fn with_column_projection(mut self, columns: Vec<String>) -> Self {
         self.column_projection = Some(columns);
+        self
+    }
+
+    /// Read only the root manifest and defer group loading to the caller.
+    ///
+    /// The returned table is not a complete snapshot: grouped files are missing
+    /// from its fragments. Use it through the lazy dataset view, which
+    /// reassembles each projection at scan time.
+    pub fn with_defer_column_groups(mut self) -> Self {
+        self.defer_column_groups = true;
         self
     }
 
@@ -773,6 +787,7 @@ impl TableBuilder {
         let need_delay_checkout = branch.is_some() && !managed_store_active;
         let manifest = self.manifest.take();
         let column_projection = self.column_projection.take();
+        let defer_column_groups = self.defer_column_groups;
         let table_uri = self.table_uri;
 
         // Reject malformed branch names at the boundary (mirroring the branch
@@ -811,6 +826,7 @@ impl TableBuilder {
             session,
             manifest,
             column_projection,
+            defer_column_groups,
             self.file_reader_options,
             table_uri,
             load_version,
@@ -864,6 +880,7 @@ impl TableBuilder {
         session: Arc<TableSession>,
         manifest: Option<Manifest>,
         column_projection: Option<Vec<String>>,
+        defer_column_groups: bool,
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
@@ -875,6 +892,12 @@ impl TableBuilder {
         allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let projected = column_projection.is_some();
+        if defer_column_groups && (projected || manifest.is_some()) {
+            return Err(Error::invalid_input(
+                "deferring column groups cannot be combined with a projection or preloaded manifest",
+            ));
+        }
+        let skip_full_manifest = projected || defer_column_groups;
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             if projected {
@@ -894,7 +917,7 @@ impl TableBuilder {
             (Arc::new(manifest), location, None)
         } else {
             let should_fetch_tail = |version: u64| {
-                !projected
+                !skip_full_manifest
                     && !session.require_manifest_etag
                     && session.should_fuse_manifest_tail(&table_uri, version)
             };
@@ -943,7 +966,20 @@ impl TableBuilder {
                     })?,
             };
 
-            let (manifest, prefetched_indices) = if let Some(columns) = column_projection {
+            let (manifest, prefetched_indices) = if defer_column_groups {
+                (
+                    Arc::new(
+                        load_root_manifest(
+                            &object_store,
+                            &manifest_location,
+                            &table_uri,
+                            session.as_ref(),
+                        )
+                        .await?,
+                    ),
+                    None,
+                )
+            } else if let Some(columns) = column_projection {
                 (
                     get_manifest_projected(
                         &object_store,

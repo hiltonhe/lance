@@ -15,11 +15,11 @@ use futures::TryStreamExt;
 use prost::Message;
 
 use crate::Dataset;
-use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
+use crate::dataset::{LazyDataset, ProjectedDataset};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -662,6 +662,74 @@ async fn large_wide_table_metrics() {
 }
 
 #[tokio::test]
+async fn lazy_open_defers_groups_until_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    let expected = single_column_values(&full, "label_17").await;
+
+    let lazy = LazyDataset::open(uri).await.unwrap();
+    let open_bytes = lazy
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    assert_eq!(
+        lazy.count_rows().await.unwrap(),
+        full.count_rows(None).await.unwrap()
+    );
+
+    let scanner = lazy.scan(&["label_17"]).await.unwrap();
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+
+    let scanned_bytes = lazy
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!("COLUMN_GROUP_LAZY full={full_bytes} open={open_bytes} scanned={scanned_bytes}");
+    assert!(
+        open_bytes * 2 < full_bytes,
+        "lazy open read {open_bytes} bytes, full open read {full_bytes}"
+    );
+    assert!(
+        scanned_bytes < full_bytes,
+        "lazy scan read {scanned_bytes} bytes, full open read {full_bytes}"
+    );
+}
+
+#[tokio::test]
 async fn projected_open_reads_only_the_needed_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -807,9 +875,12 @@ async fn grouped_dataset_root_is_droppable() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let dataset = build(uri, true).await;
-    crate::dataset::validate_dataset_root_for_drop(dataset.object_store.as_ref(), &dataset.base)
-        .await
-        .unwrap();
+    crate::dataset::validate_dataset_root_for_drop(
+        dataset.table_state.object_store.as_ref(),
+        &dataset.table_state.base,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -824,8 +895,9 @@ async fn cleanup_keeps_column_group_data_files() {
     // may delete it once `delete_unverified` is set.
     use object_store::ObjectStoreExt;
     let live_ref = dataset.manifest().column_manifests[0].manifest_path.clone();
-    let live_path = resolve_column_manifest_path(&dataset.base, &live_ref);
+    let live_path = resolve_column_manifest_path(&dataset.table_state.base, &live_ref);
     let bytes = dataset
+        .table_state
         .object_store
         .inner
         .get(&live_path)
@@ -834,9 +906,12 @@ async fn cleanup_keeps_column_group_data_files() {
         .bytes()
         .await
         .unwrap();
-    let orphan_path =
-        resolve_column_manifest_path(&dataset.base, "_column_manifests/zz/orphan.manifest");
+    let orphan_path = resolve_column_manifest_path(
+        &dataset.table_state.base,
+        "_column_manifests/zz/orphan.manifest",
+    );
     dataset
+        .table_state
         .object_store
         .inner
         .put(&orphan_path, object_store::PutPayload::from(bytes.to_vec()))
@@ -856,7 +931,13 @@ async fn cleanup_keeps_column_group_data_files() {
         "the orphan group manifest should be removed"
     );
     assert!(
-        dataset.object_store.inner.head(&orphan_path).await.is_err(),
+        dataset
+            .table_state
+            .object_store
+            .inner
+            .head(&orphan_path)
+            .await
+            .is_err(),
         "orphan group manifest should be gone"
     );
 
@@ -937,8 +1018,18 @@ async fn data_overlay_on_grouped_dataset_is_visible() {
     let field_id = dataset.schema().field("label_17").unwrap().id;
 
     let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
-    let path = dataset.base.clone().join("data").join("overlay.lance");
-    let object_writer = dataset.object_store.create(&path).await.unwrap();
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join("data")
+        .join("overlay.lance");
+    let object_writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
     let mut writer = lance_file::versions::v2_1::create_writer(
         object_writer,
         overlay_schema,

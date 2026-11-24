@@ -222,6 +222,16 @@ impl DatasetBuilder {
         self
     }
 
+    /// Read only the root manifest and defer group loading to the caller.
+    ///
+    /// The returned dataset is not a complete snapshot: grouped files are
+    /// missing from its fragments. Use it through [`crate::LazyDataset`], which
+    /// reassembles the projection at scan time.
+    pub(crate) fn with_defer_column_groups(mut self) -> Self {
+        self.table = self.table.with_defer_column_groups();
+        self
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
@@ -481,6 +491,7 @@ impl DatasetBuilder {
             session.table_session.clone(),
             manifest,
             None,
+            false,
             file_reader_options,
             table_uri,
             version_number,
