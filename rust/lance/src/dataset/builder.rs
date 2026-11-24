@@ -232,6 +232,15 @@ impl DatasetBuilder {
         self
     }
 
+    /// Load a root-only, read-only [`crate::LazyDataset`] view.
+    ///
+    /// This is the configurable form of [`crate::Dataset::open_lazy`]: version,
+    /// session, object-store options, and branches set on this builder apply.
+    pub async fn load_lazy(self) -> Result<crate::dataset::LazyDataset> {
+        let dataset = self.with_defer_column_groups().load().await?;
+        Ok(crate::dataset::LazyDataset::from_dataset(dataset))
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
