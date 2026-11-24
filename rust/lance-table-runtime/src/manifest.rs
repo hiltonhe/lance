@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
@@ -119,6 +119,65 @@ pub(crate) async fn load_manifest_for_read(
 ) -> Result<Manifest> {
     let manifest = read_manifest_root(object_store, &location.path, location.size).await?;
     reassemble_column_groups(object_store, base, uri, session, manifest).await
+}
+
+/// Load the root manifest plus only the column groups serving `columns`.
+///
+/// Used by the projection-scoped view. The partial manifest is deliberately
+/// never stored in the version-keyed manifest cache, so a later full open
+/// cannot observe an incomplete fragment list.
+pub(crate) async fn get_manifest_projected(
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+    base: &Path,
+    uri: &str,
+    session: &TableSession,
+    columns: &[String],
+) -> Result<Arc<Manifest>> {
+    let manifest = Table::load_manifest(object_store, location, base, uri, session).await?;
+    ensure_can_read_manifest(&manifest)?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(Arc::new(manifest));
+    }
+
+    let mut wanted = HashSet::new();
+    for column in columns {
+        let field = manifest.schema.field(column).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "projection column '{column}' is not a top-level field of this dataset"
+            ))
+        })?;
+        wanted.insert(field.id);
+    }
+
+    let metadata_cache = session.metadata_cache().for_dataset(uri);
+    let mut groups = Vec::new();
+    for reference in &manifest.column_manifests {
+        if !reference
+            .field_ids
+            .iter()
+            .any(|field| wanted.contains(field))
+        {
+            continue;
+        }
+        let key = ColumnManifestKey {
+            path: &reference.manifest_path,
+        };
+        let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+            cached
+        } else {
+            let path = base.clone().join(reference.manifest_path.as_str());
+            let loaded =
+                Arc::new(read_column_manifest(object_store, &path, reference.manifest_size).await?);
+            metadata_cache.insert_with_key(&key, loaded.clone()).await;
+            loaded
+        };
+        groups.push(Arc::unwrap_or_clone(group));
+    }
+
+    let partial = manifest.assemble_projected(&groups, &wanted)?;
+    ensure_can_read_manifest(&partial)?;
+    Ok(Arc::new(partial))
 }
 
 async fn collect_byte_stream(

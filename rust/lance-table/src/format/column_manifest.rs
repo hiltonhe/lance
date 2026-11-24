@@ -390,6 +390,48 @@ impl Manifest {
         }))
     }
 
+    /// Build a partial manifest holding only the files that serve `field_ids`.
+    ///
+    /// Used by projection-scoped readers: the root keeps its fragments and
+    /// overlays, but `Fragment::files` is narrowed to root files that intersect
+    /// the projection plus the selected groups' files. The manifest is only
+    /// valid for reading those fields; write paths must not use it.
+    pub fn assemble_projected(
+        &self,
+        groups: &[ColumnManifest],
+        field_ids: &HashSet<i32>,
+    ) -> Result<Self> {
+        let mut fragments: Vec<Fragment> = Vec::with_capacity(self.fragments.len());
+        for previous in self.fragments.iter() {
+            let mut fragment = previous.clone();
+            let mut files = Vec::new();
+            for file in &previous.files {
+                if file.fields.iter().any(|field| field_ids.contains(field)) {
+                    files.push(file.clone());
+                }
+            }
+            for group in groups {
+                for data in &group.fragments {
+                    if data.fragment_id != fragment.id {
+                        continue;
+                    }
+                    for file in &data.files {
+                        if file.fields.iter().any(|field| field_ids.contains(field)) {
+                            files.push(file.clone());
+                        }
+                    }
+                }
+            }
+            files.sort_by(|left, right| left.path.cmp(&right.path));
+            files.dedup_by(|left, right| left.path == right.path);
+            fragment.files = files;
+            fragments.push(fragment);
+        }
+        let mut partial = self.clone();
+        partial.fragments = Arc::new(fragments);
+        Ok(partial)
+    }
+
     /// Rebuild the full in-memory manifest by merging the group files back into
     /// the root fragments.
     ///

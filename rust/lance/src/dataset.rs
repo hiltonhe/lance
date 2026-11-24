@@ -81,6 +81,7 @@ mod metadata;
 pub mod optimize;
 pub(crate) mod overlay;
 pub mod progress;
+pub mod projected;
 pub use lance_table_runtime::refs;
 pub mod retrieval;
 pub mod rowids;
@@ -165,6 +166,7 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 pub use lance_table_runtime::MissingRowPolicy;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
+pub use projected::ProjectedDataset;
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
 };

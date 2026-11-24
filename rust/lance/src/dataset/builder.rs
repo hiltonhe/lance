@@ -212,6 +212,16 @@ impl DatasetBuilder {
         Ok(self)
     }
 
+    /// Load only the column groups needed for these top-level fields.
+    ///
+    /// The resulting dataset is projection-scoped: its manifest only contains
+    /// data files for those fields. Use [`crate::dataset::ProjectedDataset`]
+    /// rather than running arbitrary reads on it.
+    pub(crate) fn with_column_projection(mut self, columns: Vec<String>) -> Self {
+        self.table = self.table.with_column_projection(columns);
+        self
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
@@ -470,6 +480,7 @@ impl DatasetBuilder {
         let table = TableBuilder::load_by_uri(
             session.table_session.clone(),
             manifest,
+            None,
             file_reader_options,
             table_uri,
             version_number,
