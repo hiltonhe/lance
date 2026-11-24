@@ -314,6 +314,16 @@ impl Manifest {
                 field_to_group.insert(*field, group_idx);
             }
         }
+        // Blob files carry sidecars and are not repackable yet. Leave them in
+        // the root rather than moving them into a group the reader cannot
+        // reconstruct from the same layout.
+        let blob_fields = self
+            .schema
+            .fields
+            .iter()
+            .filter(|field| field.is_blob() || field.is_blob_v2())
+            .map(|field| field.id)
+            .collect::<HashSet<_>>();
 
         let mut models: Vec<ColumnManifest> = groups
             .iter()
@@ -330,6 +340,10 @@ impl Manifest {
             let mut per_group: HashMap<usize, Vec<DataFile>> = HashMap::new();
             let mut root_files = Vec::with_capacity(fragment.files.len());
             for file in &fragment.files {
+                if file.fields.iter().any(|field| blob_fields.contains(field)) {
+                    root_files.push(file.clone());
+                    continue;
+                }
                 match group_of_file(file, &field_to_group) {
                     Some(group_idx) => {
                         per_group.entry(group_idx).or_default().push(file.clone());
@@ -926,6 +940,73 @@ mod tests {
             0
         );
         assert_eq!(split.root.fragments[0].files.len(), 1);
+    }
+
+    #[test]
+    fn lineage_files_stay_in_the_root() {
+        let m = manifest(
+            1,
+            vec![fragment(
+                0,
+                vec![file("lineage.lance", &[-1]), file("col.lance", &[0])],
+            )],
+        );
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "lineage.lance"),
+            "the spilled-lineage file must stay in the root"
+        );
+        assert!(
+            !split.groups.iter().any(|group| group
+                .fragments
+                .iter()
+                .flat_map(|data| data.files.iter())
+                .any(|file| file.path == "lineage.lance")),
+            "no group may reference the lineage file"
+        );
+    }
+
+    #[test]
+    fn blob_files_stay_in_the_root() {
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+
+        let mut blob =
+            lance_core::datatypes::Field::new_arrow("blob", DataType::LargeBinary, true).unwrap();
+        blob.metadata
+            .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::from(&blob),
+            ArrowField::new("col_0", DataType::Int32, true),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let mut m = manifest(
+            1,
+            vec![fragment(
+                0,
+                vec![file("blob.lance", &[0]), file("col.lance", &[1])],
+            )],
+        );
+        m.schema = schema;
+
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "blob.lance"),
+            "the blob file must stay in the root"
+        );
+        assert!(
+            !split.groups.iter().any(|group| group
+                .fragments
+                .iter()
+                .flat_map(|data| data.files.iter())
+                .any(|file| file.path == "blob.lance")),
+            "no group may reference the blob file"
+        );
     }
 
     #[test]

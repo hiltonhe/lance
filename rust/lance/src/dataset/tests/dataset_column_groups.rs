@@ -16,13 +16,20 @@ use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::ProjectedDataset;
+use crate::dataset::WriteDestination;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::transaction::{DataOverlayGroup, Operation};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_io::utils::CachedFileSize;
+use lance_table::format::DataFile;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::io::column_manifest::resolve_column_manifest_path;
+use roaring::RoaringBitmap;
 
 const BASE_COLUMNS: usize = 8;
 const LABELS: usize = 24;
@@ -837,6 +844,63 @@ async fn cleanup_keeps_column_group_data_files() {
     );
 
     let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn data_overlay_on_grouped_dataset_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let original = single_column_values(&dataset, "label_17").await;
+    let fragment_id = dataset.get_fragments()[0].id() as u64;
+    let field_id = dataset.schema().field("label_17").unwrap().id;
+
+    let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
+    let path = dataset.base.clone().join("data").join("overlay.lance");
+    let object_writer = dataset.object_store.create(&path).await.unwrap();
+    let mut writer = lance_file::versions::v2_1::create_writer(
+        object_writer,
+        overlay_schema,
+        FileWriterOptions::default(),
+    )
+    .unwrap();
+    writer
+        .write_column(0, Arc::new(Int32Array::from(vec![999])) as ArrayRef)
+        .await
+        .unwrap();
+    let summary = writer.finish().await.unwrap();
+    let mut data_file =
+        DataFile::new_unstarted("overlay.lance".to_string(), ConcreteFileVersion::V2_1);
+    data_file.fields = vec![field_id].into();
+    data_file.column_indices = vec![0].into();
+    data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+
+    let overlaid = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::DataOverlay {
+            groups: vec![DataOverlayGroup {
+                fragment_id,
+                overlays: vec![DataOverlayFile {
+                    data_file,
+                    coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                    committed_version: 0,
+                }],
+            }],
+        },
+        Some(dataset.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!overlaid.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut expected = original;
+    expected[0] = 999;
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);
 }
 
