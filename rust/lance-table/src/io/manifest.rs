@@ -224,7 +224,10 @@ pub async fn read_manifest_with_groups(
     }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let group_path = base.clone().join(reference.manifest_path.as_str());
+        let group_path = crate::io::column_manifest::resolve_column_manifest_path(
+            base,
+            reference.manifest_path.as_str(),
+        );
         groups.push(
             crate::io::column_manifest::read_column_manifest(
                 object_store,

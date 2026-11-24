@@ -21,6 +21,7 @@ use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_table::io::column_manifest::resolve_column_manifest_path;
 
 const BASE_COLUMNS: usize = 8;
 const LABELS: usize = 24;
@@ -193,6 +194,14 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
     );
     assert!(group_bytes > 0);
     assert!(group_count > 1);
+    for reference in &reopened.manifest().column_manifests {
+        let path = std::path::Path::new(grouped_uri).join(&reference.manifest_path);
+        assert!(
+            path.is_file(),
+            "group manifest {} must live at its dataset-relative path",
+            reference.manifest_path
+        );
+    }
     assert!(
         root_pb_len * 2 < plain_pb_len,
         "grouped root protobuf {root_pb_len} should be less than half of plain {plain_pb_len}"
@@ -775,13 +784,45 @@ async fn cleanup_keeps_column_group_data_files() {
     let latest = dataset.version().version;
     let expected = single_column_values(&dataset, "label_17").await;
 
-    let policy = crate::dataset::cleanup::CleanupPolicy {
-        before_version: Some(latest),
-        ..Default::default()
-    };
-    crate::dataset::cleanup::cleanup_old_versions(&dataset, policy)
+    // A fake orphan from a failed commit: no manifest references it, so cleanup
+    // may delete it once `delete_unverified` is set.
+    use object_store::ObjectStoreExt;
+    let live_ref = dataset.manifest().column_manifests[0].manifest_path.clone();
+    let live_path = resolve_column_manifest_path(&dataset.base, &live_ref);
+    let bytes = dataset
+        .object_store
+        .inner
+        .get(&live_path)
+        .await
+        .unwrap()
+        .bytes()
         .await
         .unwrap();
+    let orphan_path =
+        resolve_column_manifest_path(&dataset.base, "_column_manifests/zz/orphan.manifest");
+    dataset
+        .object_store
+        .inner
+        .put(&orphan_path, object_store::PutPayload::from(bytes.to_vec()))
+        .await
+        .unwrap();
+
+    let policy = crate::dataset::cleanup::CleanupPolicy {
+        before_version: Some(latest),
+        delete_unverified: true,
+        ..Default::default()
+    };
+    let stats = crate::dataset::cleanup::cleanup_old_versions(&dataset, policy)
+        .await
+        .unwrap();
+    assert!(
+        stats.column_manifests_removed > 0,
+        "the orphan group manifest should be removed"
+    );
+    assert!(
+        dataset.object_store.inner.head(&orphan_path).await.is_err(),
+        "orphan group manifest should be gone"
+    );
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);

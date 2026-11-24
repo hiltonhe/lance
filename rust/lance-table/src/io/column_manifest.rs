@@ -20,6 +20,17 @@ use lance_io::utils::read_message;
 use crate::format::column_manifest::{COLUMN_MANIFESTS_DIR, ColumnManifest};
 use crate::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION, pb};
 
+/// Resolve a dataset-root-relative group manifest path against `base`.
+///
+/// `object_store::path::Path::join` takes one path part, so joining a
+/// slash-separated string would percent-encode the separators. Append the
+/// parsed parts instead.
+pub fn resolve_column_manifest_path(base: &Path, relative: &str) -> Path {
+    let mut path = base.clone();
+    path.extend(Path::from(relative).parts());
+    path
+}
+
 /// Path of a group manifest relative to the dataset root, derived from the
 /// content so unchanged groups are stable and retries are idempotent.
 pub fn column_manifest_path(manifest: &ColumnManifest) -> Result<Path> {
@@ -42,7 +53,7 @@ pub async fn write_column_manifest(
 ) -> Result<(Path, u64)> {
     manifest.validate()?;
     let path = column_manifest_path(manifest)?;
-    let full_path = base.clone().join(path.as_ref());
+    let full_path = resolve_column_manifest_path(base, path.as_ref());
     let proto: pb::ColumnManifest = manifest.into();
 
     let mut writer = lance_io::object_writer::ObjectWriter::new(object_store, &full_path).await?;
@@ -135,7 +146,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path, path_again);
-        let full = base.clone().join(path.as_ref());
+        let full = resolve_column_manifest_path(&base, path.as_ref());
+        let back = read_column_manifest(&store, &full, Some(size))
+            .await
+            .unwrap();
+        assert_eq!(back, manifest);
+    }
+
+    #[tokio::test]
+    async fn resolves_a_nested_base_without_encoding_separators() {
+        let store = ObjectStore::memory();
+        let base = Path::from("datasets/wide");
+        let manifest = sample();
+        let (path, size) = write_column_manifest(&store, &base, &manifest)
+            .await
+            .unwrap();
+        let full = resolve_column_manifest_path(&base, path.as_ref());
+        assert!(
+            !full.as_ref().contains("%2F"),
+            "group path separators must not be percent-encoded: {full}"
+        );
+        assert!(
+            full.as_ref()
+                .starts_with("datasets/wide/_column_manifests/")
+        );
+        assert_eq!(full.parts().count(), 5);
         let back = read_column_manifest(&store, &full, Some(size))
             .await
             .unwrap();
