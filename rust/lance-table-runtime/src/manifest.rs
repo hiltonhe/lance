@@ -19,7 +19,7 @@ use lance_table::format::{
     storage_contract::check_manifest_storage_version,
 };
 use lance_table::io::{
-    column_manifest::{read_column_manifest, resolve_column_manifest_path},
+    column_manifest::{read_column_manifest_checked, resolve_column_manifest_path},
     commit::{ManifestLocation, ManifestSuffixRead, PrefetchedManifestTail, read_manifest_suffix},
     manifest::{read_manifest_root, read_manifest_with_size},
 };
@@ -96,8 +96,15 @@ pub(crate) async fn reassemble_column_groups(
             cached
         } else {
             let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
-            let loaded =
-                Arc::new(read_column_manifest(object_store, &path, reference.manifest_size).await?);
+            let loaded = Arc::new(
+                read_column_manifest_checked(
+                    object_store,
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
             metadata_cache.insert_with_key(&key, loaded.clone()).await;
             loaded
         };
@@ -167,8 +174,15 @@ pub(crate) async fn get_manifest_projected(
             cached
         } else {
             let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
-            let loaded =
-                Arc::new(read_column_manifest(object_store, &path, reference.manifest_size).await?);
+            let loaded = Arc::new(
+                read_column_manifest_checked(
+                    object_store,
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
             metadata_cache.insert_with_key(&key, loaded.clone()).await;
             loaded
         };

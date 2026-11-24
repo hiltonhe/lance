@@ -516,6 +516,12 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
     let mut field_ids = HashSet::new();
     let mut paths = HashSet::new();
     for reference in refs {
+        if reference.base_id.is_some() {
+            return Err(Error::invalid_input(format!(
+                "column group {} is stored on a non-primary base, which is not supported yet",
+                reference.group_id
+            )));
+        }
         if reference.field_ids.is_empty() {
             return Err(Error::invalid_input(
                 "column manifest ref must list at least one field id",
@@ -540,14 +546,35 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
                 )));
             }
         }
-        if !reference.manifest_path.is_empty() && !paths.insert(reference.manifest_path.clone()) {
-            return Err(Error::invalid_input(format!(
-                "duplicate column-group manifest path '{}'",
-                reference.manifest_path
-            )));
+        if !reference.manifest_path.is_empty() {
+            if !is_safe_group_path(&reference.manifest_path) {
+                return Err(Error::invalid_input(format!(
+                    "invalid column-group manifest path '{}': expected a relative path under {COLUMN_MANIFESTS_DIR}/",
+                    reference.manifest_path
+                )));
+            }
+            if !paths.insert(reference.manifest_path.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "duplicate column-group manifest path '{}'",
+                    reference.manifest_path
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// A group path comes from an untrusted manifest. Keep it relative and under
+/// the managed directory so `..` or an absolute path cannot escape the dataset.
+fn is_safe_group_path(path: &str) -> bool {
+    if path.starts_with('/') || path.contains('\\') {
+        return false;
+    }
+    let mut parts = path.split('/');
+    if parts.next() != Some(COLUMN_MANIFESTS_DIR) {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn top_level_field_ids(schema: &Schema) -> HashSet<i32> {
@@ -899,6 +926,36 @@ mod tests {
             0
         );
         assert_eq!(split.root.fragments[0].files.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unsafe_group_manifest_paths() {
+        let schema = schema(2);
+        let reference = |path: &str| ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: path.to_string(),
+            base_id: None,
+            manifest_size: None,
+        };
+        for path in [
+            "../outside.manifest",
+            "/absolute.manifest",
+            "_column_manifests/../outside.manifest",
+            "_column_manifests/./a.manifest",
+            "_column_manifests//a.manifest",
+            "other/a.manifest",
+            "_column_manifests\\a.manifest",
+        ] {
+            assert!(
+                validate_refs(&schema, &[reference(path)]).is_err(),
+                "path {path} should be rejected"
+            );
+        }
+        assert!(validate_refs(&schema, &[reference("_column_manifests/00/a.manifest")]).is_ok());
+        let mut external = reference("_column_manifests/00/a.manifest");
+        external.base_id = Some(1);
+        assert!(validate_refs(&schema, &[external]).is_err());
     }
 
     #[test]
