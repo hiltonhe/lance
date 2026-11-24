@@ -3316,4 +3316,39 @@ public class DatasetTest {
       }
     }
   }
+
+  @Test
+  void testColumnGroupManifestRoundtrip(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("column_group_roundtrip").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 10).close();
+
+      try (Dataset initial = testDataset.write(2, 10)) {
+        Map<String, String> config = new HashMap<>(initial.getConfig());
+        config.put("lance.column_groups.pack_size", "1");
+        UpdateMap updates = UpdateMap.builder().updates(config).replace(false).build();
+        Dataset grouped =
+            initial
+                .newTransactionBuilder()
+                .operation(UpdateConfig.builder().configUpdates(updates).build())
+                .build()
+                .commit();
+        try {
+          grouped.addColumns(
+              new SqlExpressions.Builder().withExpression("double_id", "id * 2").build(),
+              Optional.empty());
+          assertEquals(2, grouped.getFragments().get(0).metadata().getFiles().size());
+        } finally {
+          grouped.close();
+        }
+      }
+
+      try (Dataset reopened = Dataset.open().allocator(allocator).uri(datasetPath).build()) {
+        assertEquals(2, reopened.getFragments().get(0).metadata().getFiles().size());
+      }
+    }
+  }
 }
