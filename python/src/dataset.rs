@@ -924,11 +924,7 @@ impl Dataset {
         // a storage detail; the receiver rebuilds from bytes and cannot resolve
         // them, so strip both the refs and the feature flag. The files are all
         // present in `fragments`, so the round-trip stays complete.
-        let mut manifest = self.ds.manifest().clone();
-        manifest.column_manifests.clear();
-        let flag = lance_table::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
-        manifest.reader_feature_flags &= !flag;
-        manifest.writer_feature_flags &= !flag;
+        let manifest = self.ds.manifest().without_column_groups();
         let manifest_bytes = manifest.serialized();
         PyBytes::new(py, &manifest_bytes).into()
     }

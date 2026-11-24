@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
+use crate::feature_flags::{
+    COVERING_FLAGS, FLAG_COLUMN_GROUP_MANIFEST, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS,
+};
 use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -665,6 +667,19 @@ impl Manifest {
 
     /// Creates a serialized copy of the manifest, suitable for IPC or temp storage
     /// and can be used to create a dataset
+    /// Return a storage-complete copy with the column-group refs removed.
+    ///
+    /// This is for byte-oriented transports (bindings, IPC) that receive the
+    /// fully reassembled manifest: the group objects are a storage detail and
+    /// the receiver cannot resolve them. The copy keeps every fragment file.
+    pub fn without_column_groups(&self) -> Self {
+        let mut manifest = self.clone();
+        manifest.column_manifests.clear();
+        manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+        manifest
+    }
+
     pub fn serialized(&self) -> Vec<u8> {
         let pb_manifest: pb::Manifest = self.into();
         pb_manifest.encode_to_vec()
@@ -2374,5 +2389,41 @@ mod tests {
         //Just verify the transformation is OK
         let stats_map: BTreeMap<String, String> = deletion_summary.into();
         assert_eq!(stats_map.len(), 7)
+    }
+
+    #[test]
+    fn without_column_groups_keeps_files_but_drops_refs() {
+        let mut manifest = Manifest::new(
+            Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "col_0",
+                DataType::Int32,
+                true,
+            )]))
+            .unwrap(),
+            Arc::new(Vec::new()),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.column_manifests = vec![crate::format::ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/00/a.manifest".to_string(),
+            base_id: None,
+            manifest_size: None,
+        }];
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+
+        let stripped = manifest.without_column_groups();
+        assert!(stripped.column_manifests.is_empty());
+        assert_eq!(
+            stripped.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(
+            stripped.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(stripped.fragments.len(), manifest.fragments.len());
     }
 }
