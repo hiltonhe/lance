@@ -321,7 +321,7 @@ impl Manifest {
             .schema
             .fields
             .iter()
-            .filter(|field| field.is_blob() || field.is_blob_v2())
+            .filter(|field| field_contains_blob(field))
             .map(|field| field.id)
             .collect::<HashSet<_>>();
 
@@ -589,6 +589,12 @@ fn is_safe_group_path(path: &str) -> bool {
         return false;
     }
     parts.all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Blob columns can be nested inside structs; their sidecars are still not
+/// group-safe, so a top-level field containing one stays in the root.
+fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
 }
 
 fn top_level_field_ids(schema: &Schema) -> HashSet<i32> {
@@ -940,6 +946,45 @@ mod tests {
             0
         );
         assert_eq!(split.root.fragments[0].files.len(), 1);
+    }
+
+    #[test]
+    fn nested_blob_files_stay_in_the_root() {
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+
+        let mut blob =
+            lance_core::datatypes::Field::new_arrow("blob", DataType::LargeBinary, true).unwrap();
+        blob.metadata
+            .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        let nested = ArrowField::new(
+            "nested",
+            DataType::Struct(vec![ArrowField::from(&blob)].into()),
+            true,
+        );
+        let arrow_schema = ArrowSchema::new(vec![
+            nested,
+            ArrowField::new("col_0", DataType::Int32, true),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let mut m = manifest(1, vec![fragment(0, Vec::new())]);
+        m.schema = schema;
+        let nested_id = m.schema.field("nested").unwrap().id;
+        let col_id = m.schema.field("col_0").unwrap().id;
+        m.fragments = Arc::new(vec![fragment(
+            0,
+            vec![
+                file("nested.lance", &[nested_id]),
+                file("col.lance", &[col_id]),
+            ],
+        )]);
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "nested.lance"),
+            "a nested blob file must stay in the root"
+        );
     }
 
     #[test]
