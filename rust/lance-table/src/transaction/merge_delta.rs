@@ -127,3 +127,137 @@ pub fn delta_from_full(manifest: &Manifest, full: &[Fragment]) -> Result<Vec<Fra
     }
     Ok(delta)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_file::version::ConcreteFileVersion;
+
+    use super::*;
+    use crate::format::{ColumnManifestRef, DataFile, DataStorageFormat};
+
+    fn schema(columns: usize) -> lance_core::datatypes::Schema {
+        let fields = (0..columns)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        lance_core::datatypes::Schema::try_from(&ArrowSchema::new(fields)).unwrap()
+    }
+
+    fn file(path: &str, fields: &[i32]) -> DataFile {
+        DataFile::new(
+            path.to_string(),
+            fields.to_vec(),
+            (0..fields.len() as i32).collect(),
+            ConcreteFileVersion::V2_1,
+            None,
+            None,
+        )
+    }
+
+    fn fragment(id: u64, files: Vec<DataFile>) -> Fragment {
+        let mut fragment = Fragment::new(id);
+        fragment.physical_rows = Some(16);
+        fragment.files = files;
+        fragment
+    }
+
+    fn manifest(fragments: Vec<Fragment>) -> Manifest {
+        let mut manifest = Manifest::new(
+            schema(4),
+            Arc::new(fragments),
+            DataStorageFormat::default(),
+            Default::default(),
+        );
+        manifest.column_manifests = vec![ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0, 1, 2, 3],
+            manifest_path: "_column_manifests/test.manifest".to_string(),
+            base_id: None,
+            manifest_size: Some(1),
+        }];
+        manifest
+    }
+
+    #[test]
+    fn merges_into_fragment_zero() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut patch = Fragment::new(0);
+        patch.files = vec![file("b.lance", &[1])];
+        let merged = apply_merge_delta(&manifest, &[patch]).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].files.len(), 2);
+        assert_eq!(merged[0].physical_rows, Some(16));
+    }
+
+    #[test]
+    fn rejects_unknown_fragment() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut patch = Fragment::new(9);
+        patch.files = vec![file("b.lance", &[1])];
+        assert!(apply_merge_delta(&manifest, &[patch]).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_fragment() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut patch = Fragment::new(0);
+        patch.files = vec![file("b.lance", &[1])];
+        assert!(apply_merge_delta(&manifest, &[patch.clone(), patch]).is_err());
+    }
+
+    #[test]
+    fn rejects_overlay_and_duplicate_path() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut patch = Fragment::new(0);
+        patch.files = vec![file("a.lance", &[1])];
+        assert!(apply_merge_delta(&manifest, &[patch]).is_err());
+
+        let mut patch = Fragment::new(0);
+        patch.files = vec![file("b.lance", &[1])];
+        patch.overlays = vec![crate::format::overlay::DataOverlayFile {
+            data_file: file("c.lance", &[1]),
+            coverage: crate::format::overlay::OverlayCoverage::Shared(Arc::new(
+                roaring::RoaringBitmap::new(),
+            )),
+            committed_version: 1,
+        }];
+        assert!(apply_merge_delta(&manifest, &[patch]).is_err());
+    }
+
+    #[test]
+    fn rejects_field_already_present() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut patch = Fragment::new(0);
+        patch.files = vec![file("b.lance", &[0])];
+        assert!(apply_merge_delta(&manifest, &[patch]).is_err());
+    }
+
+    #[test]
+    fn delta_from_full_keeps_only_new_files() {
+        let manifest = manifest(vec![fragment(
+            0,
+            vec![file("a.lance", &[0]), file("b.lance", &[1])],
+        )]);
+        let full = vec![fragment(
+            0,
+            vec![
+                file("a.lance", &[0]),
+                file("b.lance", &[1]),
+                file("c.lance", &[2]),
+            ],
+        )];
+        let delta = delta_from_full(&manifest, &full).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].files.len(), 1);
+        assert_eq!(delta[0].files[0].path, "c.lance");
+    }
+
+    #[test]
+    fn delta_from_full_rejects_new_fragment() {
+        let manifest = manifest(vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let full = vec![fragment(1, vec![file("b.lance", &[1])])];
+        assert!(delta_from_full(&manifest, &full).is_err());
+    }
+}

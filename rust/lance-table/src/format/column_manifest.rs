@@ -911,4 +911,124 @@ mod tests {
         let back = Manifest::try_from(proto).unwrap();
         assert_eq!(back.column_manifests, root.column_manifests);
     }
+    fn reference(group_id: u32, fields: &[i32]) -> ColumnManifestRef {
+        ColumnManifestRef {
+            group_id,
+            field_ids: fields.to_vec(),
+            manifest_path: format!("_column_manifests/{group_id}.manifest"),
+            base_id: None,
+            manifest_size: Some(1),
+        }
+    }
+
+    #[test]
+    fn group_ids_are_min_field_ids() {
+        let manifest = manifest(
+            4,
+            vec![fragment(
+                0,
+                vec![
+                    file("a.lance", &[0]),
+                    file("b.lance", &[1]),
+                    file("c.lance", &[2]),
+                    file("d.lance", &[3]),
+                ],
+            )],
+        );
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        for group in &split.groups {
+            assert_eq!(
+                group.group_id,
+                *group.field_ids.iter().min().unwrap() as u32
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_fields_are_filtered_on_split() {
+        let mut manifest = manifest(1, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest.column_manifests = vec![reference(0, &[0, 1])];
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        assert_eq!(split.groups.len(), 1);
+        assert_eq!(split.groups[0].field_ids, vec![0]);
+    }
+
+    #[test]
+    fn new_from_previous_keeps_group_refs() {
+        let manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut previous = manifest.clone();
+        previous.column_manifests = vec![reference(0, &[0, 1])];
+        let next = Manifest::new_from_previous(
+            &previous,
+            previous.schema.clone(),
+            Arc::new(vec![fragment(0, vec![file("b.lance", &[1])])]),
+        );
+        assert_eq!(next.column_manifests, previous.column_manifests);
+    }
+
+    #[test]
+    fn pack_size_config_is_validated() {
+        let mut manifest = manifest(2, vec![]);
+        assert_eq!(manifest.column_groups_pack_size().unwrap(), None);
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "8".to_string());
+        assert_eq!(manifest.column_groups_pack_size().unwrap(), Some(8));
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "0".to_string());
+        assert!(manifest.column_groups_pack_size().is_err());
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "x".to_string());
+        assert!(manifest.column_groups_pack_size().is_err());
+    }
+
+    #[test]
+    fn regroup_splits_oversized_group() {
+        let mut manifest = manifest(16, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest.column_manifests = vec![reference(0, &(0..16).collect::<Vec<_>>())];
+        let groups = manifest.column_group_field_sets_for_regroup(8).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.len() == 8));
+    }
+
+    #[test]
+    fn split_keeps_overlays_in_root() {
+        use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+        let mut fragment = fragment(0, vec![file("a.lance", &[0]), file("b.lance", &[1])]);
+        fragment.overlays = vec![DataOverlayFile {
+            data_file: file("overlay.lance", &[0]),
+            coverage: OverlayCoverage::Shared(Arc::new(Default::default())),
+            committed_version: 1,
+        }];
+        let manifest = manifest(2, vec![fragment]);
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split.root.fragments[0].overlays.len(), 1);
+        assert!(
+            split
+                .groups
+                .iter()
+                .flat_map(|group| group.fragments.iter())
+                .flat_map(|fragment| fragment.files.iter())
+                .all(|file| file.path != "overlay.lance"),
+            "overlays stay on the root fragment"
+        );
+    }
+
+    #[test]
+    fn reassemble_rejects_duplicate_path() {
+        let manifest = manifest(
+            2,
+            vec![fragment(
+                0,
+                vec![file("a.lance", &[0]), file("b.lance", &[1])],
+            )],
+        );
+        let split = manifest.split_for_storage(1).unwrap().unwrap();
+        let mut groups = split.groups;
+        assert_eq!(groups.len(), 2);
+        groups[1].fragments[0].files[0].path = "a.lance".to_string();
+        assert!(split.root.reassemble_column_groups(&groups).is_err());
+    }
 }
