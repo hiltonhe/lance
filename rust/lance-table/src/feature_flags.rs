@@ -1226,6 +1226,31 @@ mod tests {
     }
 
     #[test]
+    fn column_group_flag_and_refs_must_agree() {
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_MANIFEST;
+        assert!(validate_column_group_manifest(&manifest).is_err());
+
+        let mut manifest = empty_manifest();
+        manifest.column_manifests.push(ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/x.manifest".to_string(),
+            base_id: None,
+            manifest_size: Some(1),
+        });
+        assert!(validate_column_group_manifest(&manifest).is_err());
+
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_MANIFEST;
+        validate_column_group_manifest(&manifest).unwrap();
+
+        manifest.column_manifests[0].manifest_path.clear();
+        assert!(validate_column_group_manifest(&manifest).is_err());
+    }
+
+    #[test]
     fn test_spilled_row_lineage_flag_is_stable() {
         assert_eq!(FLAG_SPILLED_ROW_LINEAGE, 2048);
         // Support must not depend on enabling unrelated experimental formats.

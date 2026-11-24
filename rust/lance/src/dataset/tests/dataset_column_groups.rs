@@ -408,6 +408,78 @@ async fn add_column_reuses_unchanged_group_objects() {
 }
 
 #[tokio::test]
+async fn delete_and_drop_on_grouped_dataset_keep_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let before = dataset.count_rows(None).await.unwrap();
+    dataset.delete("col_0 = 0").await.unwrap();
+    let after = dataset.count_rows(None).await.unwrap();
+    assert!(after < before, "delete should remove rows");
+
+    let mut reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.count_rows(None).await.unwrap(), after);
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    let label_field = reopened.schema().field("label_00").unwrap().id;
+    let values = single_column_values(&reopened, "label_17").await;
+
+    reopened.drop_columns(&["label_00"]).await.unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("label_00").is_none());
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| !reference.field_ids.contains(&label_field))
+    );
+    assert_eq!(single_column_values(&reopened, "label_17").await, values);
+}
+
+#[tokio::test]
+async fn append_then_regroup_restores_group_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let columns = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    dataset.append(reader, None).await.unwrap();
+
+    let metrics = regroup_columns(&mut dataset).await.unwrap().unwrap();
+    println!(
+        "COLUMN_GROUP_APPEND fragments={} added={} removed={}",
+        metrics.fragments, metrics.files_added, metrics.files_removed
+    );
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
+    );
+}
+
+#[tokio::test]
+async fn branch_of_grouped_dataset_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let error = dataset
+        .create_branch("grouped-branch", 1, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("column-group"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn cleanup_keeps_column_group_data_files() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
