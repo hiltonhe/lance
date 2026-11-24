@@ -15,6 +15,7 @@ use futures::TryStreamExt;
 use prost::Message;
 
 use crate::Dataset;
+use crate::dataset::ProjectedDataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, regroup_columns};
 use crate::dataset::{NewColumnTransform, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -539,6 +540,57 @@ async fn concurrent_add_columns_retry_keeps_both() {
     assert_eq!(
         single_column_values(&reopened, "concurrent_left").await,
         single_column_values(&reopened, "concurrent_right").await
+    );
+}
+
+#[tokio::test]
+async fn projected_open_reads_only_the_needed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full.object_store.as_ref().io_stats_snapshot().read_bytes;
+    let expected = single_column_values(&full, "label_17").await;
+
+    let projected = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_bytes = projected
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    assert_eq!(
+        projected.count_rows().await.unwrap(),
+        full.count_rows(None).await.unwrap()
+    );
+
+    let scanner = projected.scan(&["label_17"]).unwrap();
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+    assert!(projected.scan(&["label_00"]).is_err());
+    println!("COLUMN_GROUP_PROJECTED full={full_bytes} projected={projected_bytes}");
+    assert!(
+        projected_bytes * 2 < full_bytes,
+        "projection open read {projected_bytes} bytes, full open read {full_bytes}"
     );
 }
 

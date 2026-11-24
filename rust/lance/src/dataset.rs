@@ -90,6 +90,7 @@ mod metadata;
 pub mod optimize;
 pub(crate) mod overlay;
 pub mod progress;
+pub mod projected;
 pub mod refs;
 pub mod rowids;
 pub mod scanner;
@@ -176,6 +177,7 @@ use lance_table::feature_flags::{
 use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
+pub use projected::ProjectedDataset;
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
 };
@@ -1275,6 +1277,66 @@ impl Dataset {
             groups.push(Arc::unwrap_or_clone(group));
         }
         manifest.reassemble_column_groups(&groups)
+    }
+
+    /// Load only the column groups that serve `columns`.
+    ///
+    /// This is the projection-scoped open path: the root manifest is read as
+    /// usual, but group manifests for columns outside the projection are never
+    /// fetched. The returned manifest is only valid for scans over `columns`.
+    pub(crate) async fn get_manifest_projected(
+        object_store: &ObjectStore,
+        manifest_location: &ManifestLocation,
+        base: &Path,
+        uri: &str,
+        session: &Session,
+        columns: &[String],
+    ) -> Result<Arc<Manifest>> {
+        let manifest = Self::load_manifest(object_store, manifest_location, uri, session).await?;
+        ensure_can_read_manifest(&manifest)?;
+        if manifest.column_manifests.is_empty() {
+            return Ok(Arc::new(manifest));
+        }
+
+        let mut wanted = HashSet::new();
+        for column in columns {
+            let field = manifest.schema.field(column).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "projection column '{column}' is not a top-level field of this dataset"
+                ))
+            })?;
+            wanted.insert(field.id);
+        }
+
+        let metadata_cache = session.metadata_cache.for_dataset(uri);
+        let mut groups = Vec::new();
+        for reference in &manifest.column_manifests {
+            if !reference
+                .field_ids
+                .iter()
+                .any(|field| wanted.contains(field))
+            {
+                continue;
+            }
+            let key = ColumnManifestKey {
+                path: &reference.manifest_path,
+            };
+            let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+                cached
+            } else {
+                let path = base.clone().join(reference.manifest_path.as_str());
+                let loaded = Arc::new(
+                    read_column_manifest(object_store, &path, reference.manifest_size).await?,
+                );
+                metadata_cache.insert_with_key(&key, loaded.clone()).await;
+                loaded
+            };
+            groups.push(Arc::unwrap_or_clone(group));
+        }
+
+        let partial = manifest.assemble_projected(&groups, &wanted)?;
+        ensure_can_read_manifest(&partial)?;
+        Ok(Arc::new(partial))
     }
 
     /// Load a manifest for a caller that must not populate the version-keyed

@@ -60,6 +60,8 @@ pub struct DatasetBuilder {
     /// namespace request targets is derived per call from the base path the
     /// handler is handed.
     namespace_managed: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
+    /// When set, load only the column groups needed by these top-level fields.
+    column_projection: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for DatasetBuilder {
@@ -79,6 +81,7 @@ impl std::fmt::Debug for DatasetBuilder {
             )
             .field("base_store_params", &!self.base_store_params.is_empty())
             .field("namespace_managed", &self.namespace_managed.is_some())
+            .field("column_projection", &self.column_projection.is_some())
             .finish()
     }
 }
@@ -99,7 +102,18 @@ impl DatasetBuilder {
             storage_options_override: None,
             base_store_params: HashMap::new(),
             namespace_managed: None,
+            column_projection: None,
         }
+    }
+
+    /// Load only the column groups that serve `columns`.
+    ///
+    /// The resulting dataset is projection-scoped: its manifest only contains
+    /// data files for those fields. Use [`crate::dataset::ProjectedDataset`]
+    /// rather than running arbitrary reads on it.
+    pub(crate) fn with_column_projection(mut self, columns: Vec<String>) -> Self {
+        self.column_projection = Some(columns);
+        self
     }
 
     /// Create a DatasetBuilder from a LanceNamespace client
@@ -720,6 +734,7 @@ impl DatasetBuilder {
 
         // How do we detect which version scheme is in use?
         let manifest = self.manifest.take();
+        let column_projection = self.column_projection.take();
 
         let file_reader_options = self.file_reader_options.clone();
         let store_params = self.options.clone();
@@ -826,6 +841,7 @@ impl DatasetBuilder {
         let dataset = Self::load_by_uri(
             session,
             manifest,
+            column_projection,
             file_reader_options,
             table_uri,
             load_version,
@@ -881,6 +897,7 @@ impl DatasetBuilder {
     pub async fn load_by_uri(
         session: Arc<Session>,
         manifest: Option<Manifest>,
+        column_projection: Option<Vec<String>>,
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
@@ -890,6 +907,11 @@ impl DatasetBuilder {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Dataset> {
+        if column_projection.is_some() && manifest.is_some() {
+            return Err(lance_core::Error::invalid_input(
+                "a column projection cannot be combined with a preloaded manifest",
+            ));
+        }
         let (manifest, location) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             versions::check_manifest_storage_version(&mut manifest)?;
@@ -934,14 +956,26 @@ impl DatasetBuilder {
                     })?,
             };
 
-            let manifest = Dataset::get_manifest(
-                &object_store,
-                &manifest_location,
-                &base_path,
-                &table_uri,
-                session.as_ref(),
-            )
-            .await?;
+            let manifest = if let Some(columns) = column_projection {
+                Dataset::get_manifest_projected(
+                    &object_store,
+                    &manifest_location,
+                    &base_path,
+                    &table_uri,
+                    session.as_ref(),
+                    &columns,
+                )
+                .await?
+            } else {
+                Dataset::get_manifest(
+                    &object_store,
+                    &manifest_location,
+                    &base_path,
+                    &table_uri,
+                    session.as_ref(),
+                )
+                .await?
+            };
             (manifest, manifest_location)
         };
 
