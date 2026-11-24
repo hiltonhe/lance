@@ -90,6 +90,8 @@ struct ReferencedFiles {
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
     index_uuids: HashSet<String>,
+    /// Immutable column-group manifest objects (`_column_manifests/...`).
+    group_paths: HashSet<Path>,
     /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
@@ -119,6 +121,8 @@ pub struct RemovalStats {
     pub transaction_files_removed: u64,
     pub index_files_removed: u64,
     pub deletion_files_removed: u64,
+    /// Immutable column-group manifest objects removed.
+    pub column_manifests_removed: u64,
     /// Files that could not be deleted. They are not counted as removed; the next
     /// cleanup finds them again by listing.
     pub failed_deletes: u64,
@@ -175,6 +179,8 @@ pub struct CleanupReferencedBranch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupFileKind {
     Manifest,
+    /// An immutable column-group manifest object under `_column_manifests/`.
+    GroupManifest,
     Data,
     Transaction,
     Index,
@@ -216,6 +222,7 @@ impl RemovalStats {
         self.bytes_removed += file.size_bytes;
         match file.kind {
             CleanupFileKind::Manifest => self.old_versions += 1,
+            CleanupFileKind::GroupManifest => self.column_manifests_removed += 1,
             CleanupFileKind::Data => self.data_files_removed += 1,
             CleanupFileKind::Transaction => self.transaction_files_removed += 1,
             CleanupFileKind::Index => self.index_files_removed += 1,
@@ -227,6 +234,7 @@ impl RemovalStats {
     fn merge(&mut self, other: &Self) {
         self.bytes_removed += other.bytes_removed;
         self.old_versions += other.old_versions;
+        self.column_manifests_removed += other.column_manifests_removed;
         self.data_files_removed += other.data_files_removed;
         self.transaction_files_removed += other.transaction_files_removed;
         self.index_files_removed += other.index_files_removed;

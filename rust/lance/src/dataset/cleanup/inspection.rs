@@ -450,6 +450,11 @@ impl<'a> CleanupTask<'a> {
                 referenced_files.delete_paths.insert(relative_path);
             }
         }
+        for reference in &manifest.column_manifests {
+            referenced_files
+                .group_paths
+                .insert(Path::from(reference.manifest_path.as_str()));
+        }
         if let Some(relative_tx_path) = &manifest.transaction_file {
             referenced_files
                 .tx_paths

@@ -222,6 +222,14 @@ impl<'a> CleanupTask<'a> {
             // a retained-manifest cutoff can otherwise skip newer artifacts and lose
             // the proof when the old manifests are removed by this cleanup pass.
             build_listing_stream(self.dataset.indices_dir(), None),
+            build_listing_stream(
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                None,
+            ),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
         ];
         if collect_frag_reuse_maps {
@@ -255,6 +263,14 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
             (self.dataset.indices_dir(), CleanupFileKind::Index),
+            (
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                CleanupFileKind::GroupManifest,
+            ),
             (self.dataset.deletions_dir(), CleanupFileKind::Deletion),
             (
                 self.dataset.table_state.base.clone().join("_fri"),
@@ -348,7 +364,7 @@ impl<'a> CleanupTask<'a> {
                 };
                 let path_str = file.path.as_ref();
                 match file.kind {
-                    CleanupFileKind::Manifest => {
+                    CleanupFileKind::Manifest | CleanupFileKind::GroupManifest => {
                         info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_MANIFEST, path = path_str);
                     }
                     CleanupFileKind::Data => {
