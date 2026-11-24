@@ -17,6 +17,7 @@ use prost::Message;
 use crate::Dataset;
 use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
+use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
@@ -845,6 +846,69 @@ async fn cleanup_keeps_column_group_data_files() {
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn blob_v2_dataset_keeps_blob_files_in_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let blob_field = complete_blob_v2_field("blob", true);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("col_0", DataType::Int32, true),
+        blob_field,
+    ]));
+    let blob = complete_blob_v2_array(
+        (0..ROWS).map(|_| Some(b"hello".to_vec())).collect(),
+        vec![None; ROWS],
+        vec![None; ROWS],
+        vec![None; ROWS],
+        None,
+    );
+    let column = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
+    let batch = RecordBatch::try_new(schema.clone(), vec![column, blob]).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "8")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_blob".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_0").await,
+        (0..ROWS as i32).collect::<Vec<_>>()
+    );
+    let blob_batch = reopened
+        .scan()
+        .project(&["blob"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(blob_batch.num_rows(), ROWS);
 }
 
 #[tokio::test]
