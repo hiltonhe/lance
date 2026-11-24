@@ -43,7 +43,7 @@ use lance_table::format::{
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_with_groups;
 use lance_table::transaction::{
     FragReuseUpdate, PreparedIndices, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_detached_non_reusable_field_ids,
@@ -395,7 +395,7 @@ async fn try_read_manifest_at(
         Err(Error::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match read_manifest(object_store, &location.path, location.size).await {
+    match read_manifest_with_groups(object_store, &location.path, base_path, location.size).await {
         Ok(manifest) => Ok(Some((manifest, location))),
         Err(Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),

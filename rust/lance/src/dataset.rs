@@ -53,7 +53,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes, read_manifest_root};
+use lance_table::io::manifest::{read_manifest_indexes, read_manifest_root};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
@@ -5659,7 +5659,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
             continue;
         }
 
-        match read_manifest(object_store, &meta.location, Some(meta.size)).await {
+        match read_manifest_root(object_store, &meta.location, Some(meta.size)).await {
             Ok(_) => return Ok(true),
             // A file that only looks like a manifest proves nothing, so keep looking
             // rather than authorizing the delete. The reason is logged because a read

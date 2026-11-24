@@ -758,6 +758,16 @@ async fn branch_of_grouped_dataset_is_refused() {
 }
 
 #[tokio::test]
+async fn grouped_dataset_root_is_droppable() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    crate::dataset::validate_dataset_root_for_drop(dataset.object_store.as_ref(), &dataset.base)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn cleanup_keeps_column_group_data_files() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
