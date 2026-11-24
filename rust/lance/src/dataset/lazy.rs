@@ -69,6 +69,16 @@ impl LazyDataset {
         Self { dataset }
     }
 
+    /// Create a scanner for `columns` with a SQL filter.
+    ///
+    /// Filter columns must be part of `columns`; filtering a column outside the
+    /// scan fails at planning.
+    pub async fn scan_with_filter(&self, columns: &[&str], filter: &str) -> Result<Scanner> {
+        let mut scanner = self.scan(columns).await?;
+        scanner.filter(filter)?;
+        Ok(scanner)
+    }
+
     /// Number of visible rows; uses fragment row counts, not group files.
     pub async fn count_rows(&self) -> Result<usize> {
         self.dataset.count_rows(None).await

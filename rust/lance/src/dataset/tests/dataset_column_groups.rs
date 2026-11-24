@@ -706,6 +706,21 @@ async fn lazy_open_defers_groups_until_a_scan() {
         .as_ref()
         .io_stats_snapshot()
         .read_bytes;
+    let filtered = lazy
+        .scan_with_filter(&["label_17"], "label_17 >= 0")
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        values.len()
+    );
+
     println!("COLUMN_GROUP_LAZY full={full_bytes} open={open_bytes} scanned={scanned_bytes}");
     assert!(
         open_bytes * 2 < full_bytes,
