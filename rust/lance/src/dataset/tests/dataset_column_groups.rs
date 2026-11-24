@@ -19,6 +19,7 @@ use crate::dataset::ProjectedDataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
+use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_table::io::column_manifest::resolve_column_manifest_path;
@@ -686,6 +687,17 @@ async fn projected_open_reads_only_the_needed_group() {
         .collect::<Vec<_>>();
     assert_eq!(values, expected);
     assert!(projected.scan(&["label_00"]).is_err());
+    let outside_filter = projected
+        .scan(&["label_17"])
+        .unwrap()
+        .filter("label_00 = 0")
+        .unwrap()
+        .try_into_stream()
+        .await;
+    assert!(
+        outside_filter.is_err(),
+        "a filter on a non-projected column must fail at planning"
+    );
     println!("COLUMN_GROUP_PROJECTED full={full_bytes} projected={projected_bytes}");
     assert!(
         projected_bytes * 2 < full_bytes,
@@ -826,6 +838,140 @@ async fn cleanup_keeps_column_group_data_files() {
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn update_on_grouped_dataset_keeps_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let original = single_column_values(&dataset, "label_17").await;
+    let expected = original
+        .iter()
+        .map(|value| value + 1000)
+        .collect::<Vec<_>>();
+
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("col_0 >= 0")
+        .unwrap()
+        .set("label_17", "label_17 + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    let updated = Arc::try_unwrap(updated).unwrap_or_else(|dataset| dataset.as_ref().clone());
+    assert!(!updated.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn stable_row_ids_group_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fields = (0..8)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let columns = (0..8)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|row| (column * 10 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_stable".to_string(),
+                "col_3".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.manifest().uses_stable_row_ids());
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&reopened, "label_stable").await
+    );
+}
+
+#[tokio::test]
+async fn legacy_v1_files_group_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fields = (0..8)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let columns = (0..8)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|row| (column * 10 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("label_v1".to_string(), "col_3".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&reopened, "label_v1").await
+    );
 }
 
 #[tokio::test]

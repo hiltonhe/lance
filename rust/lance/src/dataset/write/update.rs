@@ -745,11 +745,21 @@ impl UpdateJob {
         };
 
         let transaction = Transaction::new(dataset.manifest.version, operation, None);
+        let had_column_groups = !dataset.manifest.column_manifests.is_empty();
 
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(update_data.affected_rows)
             .execute(transaction)
             .await?;
+
+        // An update rewrites whole fragments, so the new files span every
+        // column group and the storage split falls back to a plain root. Repair
+        // the layout while we still have the handle; otherwise one update
+        // silently disables grouping for all later versions.
+        let mut new_dataset = new_dataset;
+        if had_column_groups && new_dataset.manifest.column_manifests.is_empty() {
+            crate::dataset::optimize::regroup_columns(&mut new_dataset).await?;
+        }
 
         Ok(UpdateResult {
             new_dataset: Arc::new(new_dataset),
