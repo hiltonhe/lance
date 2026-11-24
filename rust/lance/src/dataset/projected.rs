@@ -87,7 +87,15 @@ impl ProjectedDataset {
                 )));
             }
         }
-        let mut scanner = self.dataset.scan();
+        // Scan against a schema narrowed to the projection. The files already
+        // only cover these fields; narrowing the schema makes a filter on a
+        // non-projected column fail during planning instead of silently reading
+        // nulls.
+        let mut dataset = self.dataset.clone();
+        let mut manifest = (*dataset.manifest).clone();
+        manifest.schema = manifest.schema.project(&self.columns)?;
+        dataset.manifest = Arc::new(manifest);
+        let mut scanner = dataset.scan();
         scanner.project(columns)?;
         Ok(scanner)
     }
