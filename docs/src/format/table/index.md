@@ -56,6 +56,14 @@ The manifest also has a `config` map for table-level configuration. Keys prefixe
 to recognize and honor them. See the [Table Config Specification](table_config.md) for
 the full list of known `lance.` configuration keys and their meanings.
 
+## Column-Group Manifests (Unstable)
+
+Wide tables can persist the root manifest plus immutable per-group manifests,
+referenced by `Manifest.column_manifests`. The logical manifest stays complete;
+only the persisted root is split. See the
+[Column-Group Manifest specification](column_group_manifest.md) for the wire
+format, split/read rules, maintenance, and current limitations.
+
 ## Schema & Fields
 
 The schema of the table is written as a series of fields, plus a schema metadata map.
