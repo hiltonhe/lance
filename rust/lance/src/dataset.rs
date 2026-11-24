@@ -1673,6 +1673,20 @@ impl Dataset {
         Ok(())
     }
 
+    /// Rewrite this dataset's cross-group data files into per-column-group
+    /// files.
+    ///
+    /// This is a no-op for a dataset without column groups, or when every
+    /// fragment already has per-group files. It uses the repack task, so rows
+    /// do not move and fragment ids, row addresses, deletions, overlays and
+    /// index coverage are preserved. See
+    /// [`crate::dataset::optimize::regroup_columns`] for the standalone form.
+    pub async fn regroup_column_groups(
+        &mut self,
+    ) -> Result<Option<crate::dataset::optimize::RegroupMetrics>> {
+        crate::dataset::optimize::regroup_columns(self).await
+    }
+
     /// Get the fully qualified URI of this dataset.
     pub fn uri(&self) -> &str {
         &self.uri
