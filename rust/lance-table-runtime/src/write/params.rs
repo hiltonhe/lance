@@ -203,6 +203,16 @@ pub struct WriteParams<S> {
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
 
+    /// For a dataset with column groups, rewrite newly appended fragments into
+    /// per-group files after the append commits.
+    ///
+    /// The normal writer emits one all-column file per fragment; on a grouped
+    /// dataset that file stays in the root manifest. Enabling this keeps new
+    /// data group-aligned at the cost of reading and rewriting the new rows
+    /// once more (and one extra commit). Default is false: appends stay cheap
+    /// and the caller can run the dataset's regroup helper later.
+    pub regroup_column_groups: bool,
+
     /// If true, this write's commit stores its transaction only inline in the
     /// manifest and skips the separate file under `_transactions/`, saving one
     /// object write per commit. The transaction is inlined regardless of its
@@ -297,6 +307,7 @@ impl<S> Default for WriteParams<S> {
             session: None,
             auto_cleanup: None,
             skip_auto_cleanup: false,
+            regroup_column_groups: false,
             disable_transaction_file: false,
             transaction_properties: None,
             initial_bases: None,
@@ -332,6 +343,7 @@ impl<S> WriteParams<S> {
             session,
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
+            regroup_column_groups: self.regroup_column_groups,
             disable_transaction_file: self.disable_transaction_file,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
