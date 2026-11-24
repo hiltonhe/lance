@@ -662,6 +662,11 @@ async fn lazy_open_defers_groups_until_a_scan() {
     let expected = single_column_values(&full, "label_17").await;
 
     let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let via_builder = crate::dataset::builder::DatasetBuilder::from_uri(uri)
+        .load_lazy()
+        .await
+        .unwrap();
+    assert_eq!(via_builder.version(), lazy.version());
     let open_bytes = lazy
         .dataset()
         .object_store

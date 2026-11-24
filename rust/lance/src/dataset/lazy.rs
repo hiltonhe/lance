@@ -64,6 +64,11 @@ impl LazyDataset {
         Ok(scanner)
     }
 
+    /// Build a lazy view around a root-only dataset handle.
+    pub(crate) fn from_dataset(dataset: Dataset) -> Self {
+        Self { dataset }
+    }
+
     /// Number of visible rows; uses fragment row counts, not group files.
     pub async fn count_rows(&self) -> Result<usize> {
         self.dataset.count_rows(None).await
