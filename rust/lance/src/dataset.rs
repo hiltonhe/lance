@@ -1713,6 +1713,16 @@ impl Dataset {
         crate::dataset::optimize::regroup_columns(self).await
     }
 
+    /// Open a lazy, read-only view of a dataset.
+    ///
+    /// Unlike [`Dataset::open`], this reads only the root manifest; each scan
+    /// loads the column groups its projection needs. Use it for wide tables
+    /// where a process opens more tables than it scans, or where only a few
+    /// columns are read per scan.
+    pub async fn open_lazy(uri: &str) -> Result<crate::dataset::LazyDataset> {
+        crate::dataset::LazyDataset::open(uri).await
+    }
+
     /// Get the fully qualified URI of this dataset.
     pub fn uri(&self) -> &str {
         &self.uri

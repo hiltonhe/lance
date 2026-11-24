@@ -15,11 +15,11 @@ use futures::TryStreamExt;
 use prost::Message;
 
 use crate::Dataset;
+use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
-use crate::dataset::{LazyDataset, ProjectedDataset};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -661,7 +661,7 @@ async fn lazy_open_defers_groups_until_a_scan() {
     let full_bytes = full.object_store.as_ref().io_stats_snapshot().read_bytes;
     let expected = single_column_values(&full, "label_17").await;
 
-    let lazy = LazyDataset::open(uri).await.unwrap();
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
     let open_bytes = lazy
         .dataset()
         .object_store
