@@ -20,7 +20,7 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     write_manifest_file_to_path,
 };
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_with_groups;
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
@@ -303,7 +303,7 @@ async fn try_read_manifest_at(
         Err(Error::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match read_manifest(object_store, &location.path, location.size).await {
+    match read_manifest_with_groups(object_store, &location.path, base_path, location.size).await {
         Ok(manifest) => Ok(Some((manifest, location))),
         Err(Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
