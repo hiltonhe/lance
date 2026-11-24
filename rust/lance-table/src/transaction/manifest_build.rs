@@ -36,7 +36,7 @@ use crate::format::{
 };
 use crate::io::{
     commit::CommitHandler,
-    manifest::{read_manifest, read_manifest_indexes},
+    manifest::{read_manifest_indexes, read_manifest_with_groups},
 };
 use crate::rowids::version::build_version_meta;
 use crate::rowids::{read_row_ids, write_row_ids};
@@ -251,7 +251,9 @@ impl Transaction {
         let location = commit_handler
             .resolve_version_location(base_path, version, &object_store.inner)
             .await?;
-        let mut manifest = read_manifest(object_store, &location.path, location.size).await?;
+        let mut manifest =
+            read_manifest_with_groups(object_store, &location.path, base_path, location.size)
+                .await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.

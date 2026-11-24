@@ -892,6 +892,42 @@ mod tests {
     use prost::Message;
     use rstest::rstest;
 
+    #[test]
+    fn merge_delta_roundtrips_through_pb() {
+        let mut fragment = Fragment::new(0);
+        fragment.files.push(DataFile::new(
+            "a.lance".to_string(),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_1,
+            None,
+            None,
+        ));
+        let transaction = Transaction::new(
+            1,
+            Operation::MergeDelta {
+                fragments: vec![fragment],
+                schema: Schema::default(),
+                preserves_nullability: true,
+            },
+            None,
+        );
+        let encoded = pb::Transaction::try_from(&transaction).unwrap();
+        let decoded = Transaction::try_from(encoded).unwrap();
+        match decoded.operation {
+            Operation::MergeDelta {
+                fragments,
+                preserves_nullability,
+                ..
+            } => {
+                assert_eq!(fragments.len(), 1);
+                assert_eq!(fragments[0].files[0].path, "a.lance");
+                assert!(preserves_nullability);
+            }
+            other => panic!("expected MergeDelta, got {other:?}"),
+        }
+    }
+
     #[rstest::rstest]
     #[case::suffix(CoveringContract::Suffix, vec![7, 11], vec![11], vec![7])]
     #[case::keys_only(CoveringContract::Independent, vec![7], vec![11], vec![7])]

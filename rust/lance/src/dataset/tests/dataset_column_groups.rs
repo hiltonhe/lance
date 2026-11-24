@@ -17,6 +17,9 @@ use prost::Message;
 use crate::Dataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, regroup_columns};
 use crate::dataset::{NewColumnTransform, WriteParams};
+use crate::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::scalar::ScalarIndexParams;
 
 const BASE_COLUMNS: usize = 8;
 const LABELS: usize = 24;
@@ -462,6 +465,64 @@ async fn append_then_regroup_restores_group_files() {
             .iter()
             .all(|fragment| fragment.files.len() >= 4)
     );
+}
+
+#[tokio::test]
+async fn index_and_filter_on_grouped_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    dataset
+        .create_index(
+            &["col_0"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    let batches = reopened
+        .scan()
+        .filter("col_0 = 0")
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert!(rows > 0, "the indexed filter should return rows");
+}
+
+#[tokio::test]
+async fn restore_grouped_version_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let v1 = dataset.version().version;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "restore_extra".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut old = dataset.checkout_version(v1).await.unwrap();
+    old.restore().await.unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("restore_extra").is_none());
+    assert!(!reopened.manifest().column_manifests.is_empty());
 }
 
 #[tokio::test]
