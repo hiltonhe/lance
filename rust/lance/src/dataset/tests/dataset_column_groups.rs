@@ -16,7 +16,7 @@ use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::ProjectedDataset;
-use crate::dataset::optimize::{CompactionOptions, compact_files, regroup_columns};
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_index::IndexType;
@@ -280,7 +280,7 @@ async fn regroup_splits_oversized_base_group() {
         .collect::<Vec<_>>();
     let values = single_column_values(&dataset, "col_15").await;
 
-    let metrics = regroup_columns(&mut dataset).await.unwrap().unwrap();
+    let metrics = dataset.regroup_column_groups().await.unwrap().unwrap();
     println!(
         "COLUMN_GROUP_REGROUP fragments={} added={} removed={} before={before:?} after={:?}",
         metrics.fragments,
