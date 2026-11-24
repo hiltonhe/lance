@@ -15,11 +15,11 @@ use futures::TryStreamExt;
 use prost::Message;
 
 use crate::Dataset;
-use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
+use crate::dataset::{LazyDataset, ProjectedDataset};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -648,6 +648,67 @@ async fn large_wide_table_metrics() {
     assert!(
         root_object * 3 < plain_object,
         "large fixture root {root_object} vs plain {plain_object}"
+    );
+}
+
+#[tokio::test]
+async fn lazy_open_defers_groups_until_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full.object_store.as_ref().io_stats_snapshot().read_bytes;
+    let expected = single_column_values(&full, "label_17").await;
+
+    let lazy = LazyDataset::open(uri).await.unwrap();
+    let open_bytes = lazy
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    assert_eq!(
+        lazy.count_rows().await.unwrap(),
+        full.count_rows(None).await.unwrap()
+    );
+
+    let scanner = lazy.scan(&["label_17"]).await.unwrap();
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+
+    let scanned_bytes = lazy
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!("COLUMN_GROUP_LAZY full={full_bytes} open={open_bytes} scanned={scanned_bytes}");
+    assert!(
+        open_bytes * 2 < full_bytes,
+        "lazy open read {open_bytes} bytes, full open read {full_bytes}"
+    );
+    assert!(
+        scanned_bytes < full_bytes,
+        "lazy scan read {scanned_bytes} bytes, full open read {full_bytes}"
     );
 }
 

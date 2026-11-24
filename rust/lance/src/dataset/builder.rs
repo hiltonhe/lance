@@ -62,6 +62,8 @@ pub struct DatasetBuilder {
     namespace_managed: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     /// When set, load only the column groups needed by these top-level fields.
     column_projection: Option<Vec<String>>,
+    /// When set, read only the root manifest and defer group loading.
+    defer_column_groups: bool,
 }
 
 impl std::fmt::Debug for DatasetBuilder {
@@ -82,6 +84,7 @@ impl std::fmt::Debug for DatasetBuilder {
             .field("base_store_params", &!self.base_store_params.is_empty())
             .field("namespace_managed", &self.namespace_managed.is_some())
             .field("column_projection", &self.column_projection.is_some())
+            .field("defer_column_groups", &self.defer_column_groups)
             .finish()
     }
 }
@@ -103,6 +106,7 @@ impl DatasetBuilder {
             base_store_params: HashMap::new(),
             namespace_managed: None,
             column_projection: None,
+            defer_column_groups: false,
         }
     }
 
@@ -113,6 +117,16 @@ impl DatasetBuilder {
     /// rather than running arbitrary reads on it.
     pub(crate) fn with_column_projection(mut self, columns: Vec<String>) -> Self {
         self.column_projection = Some(columns);
+        self
+    }
+
+    /// Read only the root manifest and defer group loading to the caller.
+    ///
+    /// The returned dataset is not a complete snapshot: grouped files are
+    /// missing from its fragments. Use it through [`crate::LazyDataset`], which
+    /// reassembles the projection at scan time.
+    pub(crate) fn with_defer_column_groups(mut self) -> Self {
+        self.defer_column_groups = true;
         self
     }
 
@@ -735,6 +749,7 @@ impl DatasetBuilder {
         // How do we detect which version scheme is in use?
         let manifest = self.manifest.take();
         let column_projection = self.column_projection.take();
+        let defer_column_groups = self.defer_column_groups;
 
         let file_reader_options = self.file_reader_options.clone();
         let store_params = self.options.clone();
@@ -842,6 +857,7 @@ impl DatasetBuilder {
             session,
             manifest,
             column_projection,
+            defer_column_groups,
             file_reader_options,
             table_uri,
             load_version,
@@ -898,6 +914,7 @@ impl DatasetBuilder {
         session: Arc<Session>,
         manifest: Option<Manifest>,
         column_projection: Option<Vec<String>>,
+        defer_column_groups: bool,
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
@@ -910,6 +927,11 @@ impl DatasetBuilder {
         if column_projection.is_some() && manifest.is_some() {
             return Err(lance_core::Error::invalid_input(
                 "a column projection cannot be combined with a preloaded manifest",
+            ));
+        }
+        if defer_column_groups && (column_projection.is_some() || manifest.is_some()) {
+            return Err(lance_core::Error::invalid_input(
+                "deferring column groups cannot be combined with a projection or preloaded manifest",
             ));
         }
         let (manifest, location) = if let Some(mut manifest) = manifest {
@@ -956,7 +978,17 @@ impl DatasetBuilder {
                     })?,
             };
 
-            let manifest = if let Some(columns) = column_projection {
+            let manifest = if defer_column_groups {
+                Arc::new(
+                    Dataset::load_manifest(
+                        &object_store,
+                        &manifest_location,
+                        &table_uri,
+                        session.as_ref(),
+                    )
+                    .await?,
+                )
+            } else if let Some(columns) = column_projection {
                 Dataset::get_manifest_projected(
                     &object_store,
                     &manifest_location,

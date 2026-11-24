@@ -38,6 +38,7 @@ use lance_io::utils::{
     CachedFileSize, read_last_block, read_message, read_metadata_offset, read_struct,
 };
 use lance_namespace::LanceNamespace;
+use lance_table::format::column_manifest::{ColumnManifest, ColumnManifestRef};
 use lance_table::format::{
     ClusteringDefinition, DEFAULT_COLUMN_GROUP_PACK_SIZE, DataFile, DataStorageFormat,
     DeletionFile, Fragment, IndexMetadata, MAGIC, Manifest, ManifestBuildConfig, RowIdMeta, pb,
@@ -86,6 +87,7 @@ pub mod fragment;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
+pub mod lazy;
 pub mod mem_wal;
 mod metadata;
 pub mod optimize;
@@ -177,6 +179,7 @@ use lance_table::feature_flags::{
 };
 use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
+pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use projected::ProjectedDataset;
 pub use schema_evolution::{
@@ -1286,6 +1289,38 @@ impl Dataset {
         manifest.reassemble_column_groups(&groups)
     }
 
+    /// Reassemble a projection from this root-only manifest.
+    ///
+    /// Used by [`crate::LazyDataset`]: the root is already in memory, so this
+    /// loads only the groups that intersect `columns`.
+    pub(crate) async fn load_projected_manifest(&self, columns: &[String]) -> Result<Manifest> {
+        ensure_can_read_manifest(&self.manifest)?;
+        if self.manifest.column_manifests.is_empty() {
+            return Ok((*self.manifest).clone());
+        }
+        let mut wanted = HashSet::new();
+        for column in columns {
+            let field = self.manifest.schema.field(column).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "projection column '{column}' is not a top-level field of this dataset"
+                ))
+            })?;
+            wanted.insert(field.id);
+        }
+        let groups = load_column_groups_for_fields(
+            &self.object_store,
+            &self.base,
+            &self.uri,
+            &self.session,
+            &self.manifest.column_manifests,
+            &wanted,
+        )
+        .await?;
+        let partial = self.manifest.assemble_projected(&groups, &wanted)?;
+        ensure_can_read_manifest(&partial)?;
+        Ok(partial)
+    }
+
     /// Load only the column groups that serve `columns`.
     ///
     /// This is the projection-scoped open path: the root manifest is read as
@@ -1315,37 +1350,15 @@ impl Dataset {
             wanted.insert(field.id);
         }
 
-        let metadata_cache = session.metadata_cache.for_dataset(uri);
-        let mut groups = Vec::new();
-        for reference in &manifest.column_manifests {
-            if !reference
-                .field_ids
-                .iter()
-                .any(|field| wanted.contains(field))
-            {
-                continue;
-            }
-            let key = ColumnManifestKey {
-                path: &reference.manifest_path,
-            };
-            let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
-                cached
-            } else {
-                let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
-                let loaded = Arc::new(
-                    read_column_manifest_checked(
-                        object_store,
-                        &path,
-                        &reference.manifest_path,
-                        reference.manifest_size,
-                    )
-                    .await?,
-                );
-                metadata_cache.insert_with_key(&key, loaded.clone()).await;
-                loaded
-            };
-            groups.push(Arc::unwrap_or_clone(group));
-        }
+        let groups = load_column_groups_for_fields(
+            object_store,
+            base,
+            uri,
+            session,
+            &manifest.column_manifests,
+            &wanted,
+        )
+        .await?;
 
         let partial = manifest.assemble_projected(&groups, &wanted)?;
         ensure_can_read_manifest(&partial)?;
@@ -5711,3 +5724,45 @@ async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<bool
 
 #[cfg(test)]
 mod tests;
+
+async fn load_column_groups_for_fields(
+    object_store: &ObjectStore,
+    base: &Path,
+    uri: &str,
+    session: &Session,
+    references: &[ColumnManifestRef],
+    wanted: &HashSet<i32>,
+) -> Result<Vec<ColumnManifest>> {
+    let metadata_cache = session.metadata_cache.for_dataset(uri);
+    let mut groups = Vec::new();
+    for reference in references {
+        if !reference
+            .field_ids
+            .iter()
+            .any(|field| wanted.contains(field))
+        {
+            continue;
+        }
+        let key = ColumnManifestKey {
+            path: &reference.manifest_path,
+        };
+        let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+            cached
+        } else {
+            let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
+            let loaded = Arc::new(
+                read_column_manifest_checked(
+                    object_store,
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
+            metadata_cache.insert_with_key(&key, loaded.clone()).await;
+            loaded
+        };
+        groups.push(Arc::unwrap_or_clone(group));
+    }
+    Ok(groups)
+}
