@@ -441,7 +441,7 @@ async fn delete_and_drop_on_grouped_dataset_keep_refs() {
 }
 
 #[tokio::test]
-async fn append_then_regroup_restores_group_files() {
+async fn append_with_regroup_option_keeps_group_files() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = build(uri, true).await;
@@ -451,13 +451,17 @@ async fn append_then_regroup_restores_group_files() {
         .collect::<Vec<_>>();
     let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
-    dataset.append(reader, None).await.unwrap();
+    dataset
+        .append(
+            reader,
+            Some(WriteParams {
+                regroup_column_groups: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
-    let metrics = regroup_columns(&mut dataset).await.unwrap().unwrap();
-    println!(
-        "COLUMN_GROUP_APPEND fragments={} added={} removed={}",
-        metrics.fragments, metrics.files_added, metrics.files_removed
-    );
     let reopened = Dataset::open(uri).await.unwrap();
     assert!(
         reopened

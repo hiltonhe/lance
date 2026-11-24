@@ -1429,8 +1429,17 @@ impl Dataset {
         if let Some(params) = &params {
             builder = builder.with_params(params);
         }
-        Box::pin(builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>))
-            .await
+        let mut dataset = Box::pin(
+            builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
+        )
+        .await?;
+        if params
+            .as_ref()
+            .is_some_and(|params| params.regroup_column_groups)
+        {
+            crate::dataset::optimize::regroup_columns(&mut dataset).await?;
+        }
+        Ok(dataset)
     }
 
     /// Write into a namespace client-managed table with automatic credential vending.
@@ -1656,6 +1665,10 @@ impl Dataset {
             .await?;
 
         *self = new_dataset;
+
+        if write_params.regroup_column_groups {
+            crate::dataset::optimize::regroup_columns(self).await?;
+        }
 
         Ok(())
     }
