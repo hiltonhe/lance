@@ -544,6 +544,39 @@ async fn concurrent_add_columns_retry_keeps_both() {
 }
 
 #[tokio::test]
+#[ignore = "large wide-table benchmark; run explicitly with --ignored"]
+async fn large_wide_table_metrics() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    let grouped = build_sized(grouped_uri, true, 512, 32).await;
+    let plain = build_sized(plain_uri, false, 512, 32).await;
+
+    let plain_version = plain.versions().await.unwrap().pop().unwrap();
+    let grouped_version = grouped.versions().await.unwrap().pop().unwrap();
+    let root_object = grouped_version.manifest_size.unwrap_or(0);
+    let plain_object = plain_version.manifest_size.unwrap_or(0);
+    let group_count = grouped.manifest().column_manifests.len();
+    let group_bytes: u64 = grouped
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    println!(
+        "COLUMN_GROUP_LARGE root_object={root_object} plain_object={plain_object} groups={group_bytes} group_count={group_count}"
+    );
+    assert!(group_count > 1);
+    // At 512 base columns the root still carries the O(columns) schema and the
+    // root transaction, so use a looser bound than the 32-column fixture.
+    assert!(
+        root_object * 3 < plain_object,
+        "large fixture root {root_object} vs plain {plain_object}"
+    );
+}
+
+#[tokio::test]
 async fn projected_open_reads_only_the_needed_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
