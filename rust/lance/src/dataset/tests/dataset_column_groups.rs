@@ -468,6 +468,81 @@ async fn append_then_regroup_restores_group_files() {
 }
 
 #[tokio::test]
+async fn concurrent_add_columns_retry_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let mut left = Dataset::open(uri).await.unwrap();
+    let mut right = Dataset::open(uri).await.unwrap();
+    let left_add = left.add_columns(
+        NewColumnTransform::SqlExpressions(vec![(
+            "concurrent_left".to_string(),
+            "col_0".to_string(),
+        )]),
+        None,
+        None,
+    );
+    let right_add = right.add_columns(
+        NewColumnTransform::SqlExpressions(vec![(
+            "concurrent_right".to_string(),
+            "col_0".to_string(),
+        )]),
+        None,
+        None,
+    );
+    let (left_result, right_result) = tokio::join!(left_add, right_add);
+    println!(
+        "COLUMN_GROUP_CONCURRENT left_ok={} right_ok={}",
+        left_result.is_ok(),
+        right_result.is_ok()
+    );
+    assert!(
+        left_result.is_ok() || right_result.is_ok(),
+        "at least one concurrent add should commit: {left_result:?} / {right_result:?}"
+    );
+
+    // The loser sees a retryable conflict; a client retries against the latest
+    // version. Both columns must survive and the group layout must stay valid.
+    let mut latest = Dataset::open(uri).await.unwrap();
+    if latest.schema().field("concurrent_left").is_none() {
+        latest
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "concurrent_left".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    if latest.schema().field("concurrent_right").is_none() {
+        latest
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "concurrent_right".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("concurrent_left").is_some());
+    assert!(reopened.schema().field("concurrent_right").is_some());
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "concurrent_left").await,
+        single_column_values(&reopened, "concurrent_right").await
+    );
+}
+
+#[tokio::test]
 async fn index_and_filter_on_grouped_dataset() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
