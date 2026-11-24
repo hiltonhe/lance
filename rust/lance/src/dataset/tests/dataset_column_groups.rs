@@ -17,7 +17,7 @@ use prost::Message;
 use crate::Dataset;
 use crate::dataset::ProjectedDataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, regroup_columns};
-use crate::dataset::{NewColumnTransform, WriteParams};
+use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
@@ -28,16 +28,22 @@ const FRAGMENTS: usize = 32;
 const ROWS: usize = 16;
 
 async fn build(uri: &str, grouped: bool) -> Dataset {
-    build_sized(uri, grouped, BASE_COLUMNS, LABELS).await
+    build_sized(uri, grouped, BASE_COLUMNS, LABELS, FRAGMENTS).await
 }
 
-async fn build_sized(uri: &str, grouped: bool, base_columns: usize, labels: usize) -> Dataset {
+async fn build_sized(
+    uri: &str,
+    grouped: bool,
+    base_columns: usize,
+    labels: usize,
+    fragments: usize,
+) -> Dataset {
     let fields = (0..base_columns)
         .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
         .collect::<Vec<_>>();
     let schema = Arc::new(ArrowSchema::new(fields));
-    let mut batches = Vec::with_capacity(FRAGMENTS);
-    for fragment in 0..FRAGMENTS {
+    let mut batches = Vec::with_capacity(fragments);
+    for fragment in 0..fragments {
         let columns = (0..base_columns)
             .map(|column| {
                 Arc::new(Int32Array::from_iter_values(
@@ -265,7 +271,7 @@ async fn regroup_splits_oversized_base_group() {
     // 16 base columns in one physical file, but the target group size is 8:
     // the initial split cannot break the base file, so it becomes one 16-column
     // group. Regroup must split it into two without moving rows.
-    let mut dataset = build_sized(uri, true, 16, 16).await;
+    let mut dataset = build_sized(uri, true, 16, 16, FRAGMENTS).await;
     let before = dataset
         .manifest()
         .column_manifests
@@ -473,6 +479,53 @@ async fn append_with_regroup_option_keeps_group_files() {
 }
 
 #[tokio::test]
+async fn overwrite_with_regroup_option_keeps_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    // Overwrite with the same widths so the schema/config stay comparable.
+    let full = Dataset::open(uri).await.unwrap();
+    let arrow_schema = Arc::new(ArrowSchema::from(full.schema()));
+    let columns = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            regroup_column_groups: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    println!(
+        "COLUMN_GROUP_OVERWRITE refs={} files={:?}",
+        reopened.manifest().column_manifests.len(),
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .collect::<Vec<_>>()
+    );
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
+    );
+}
+
+#[tokio::test]
 async fn concurrent_add_columns_retry_keeps_both() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -554,8 +607,8 @@ async fn large_wide_table_metrics() {
     let plain_dir = tempfile::tempdir().unwrap();
     let grouped_uri = grouped_dir.path().to_str().unwrap();
     let plain_uri = plain_dir.path().to_str().unwrap();
-    let grouped = build_sized(grouped_uri, true, 512, 32).await;
-    let plain = build_sized(plain_uri, false, 512, 32).await;
+    let grouped = build_sized(grouped_uri, true, 512, 32, 64).await;
+    let plain = build_sized(plain_uri, false, 512, 32, 64).await;
 
     let plain_version = plain.versions().await.unwrap().pop().unwrap();
     let grouped_version = grouped.versions().await.unwrap().pop().unwrap();
