@@ -1642,6 +1642,21 @@ def test_pickle(tmp_path: Path):
     assert dataset.to_table() == unpickled.to_table()
 
 
+def test_pickle_grouped_column_manifest(tmp_path: Path):
+    if os.environ.get("LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST") != "1":
+        pytest.skip("column-group manifests are an unstable feature")
+
+    table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
+    uri = str(tmp_path / "grouped.lance")
+    dataset = lance.write_dataset(table, uri)
+    dataset.update_config({"lance.column_groups.pack_size": "1"})
+    dataset.add_columns({"c": "a + 1"})
+
+    pickled = pickle.dumps(dataset)
+    unpickled = pickle.loads(pickled)
+    assert dataset.to_table() == unpickled.to_table()
+
+
 def test_nested_projection(tmp_path: Path):
     table = pa.Table.from_pydict(
         {
