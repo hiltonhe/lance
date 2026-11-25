@@ -13,10 +13,38 @@ format contract.
 | `LazyDataset::open(uri)` | Reads only the root manifest; loads groups per scan. |
 | `Dataset::open_lazy(uri)` | Convenience wrapper for `LazyDataset::open`. |
 | `DatasetBuilder::load_lazy()` | Configurable root-only open (version/session/options/branches). |
+| `DatasetBuilder::load_projected(columns)` | Configurable projection-scoped open; same settings as `load()`. |
 | `LazyDataset::scan_with_filter` | Filter columns must be part of the scan projection. |
+| `ProjectedDataset::scan_with_filter` | Same contract as the lazy variant. |
 
 Projection-scoped scans narrow the schema to the requested columns. A filter on
 any other column fails during planning instead of reading absent files as nulls.
+
+## Metadata cost (measured)
+
+The root manifest message and one group dominate a projected open. Measured on
+a 64-fragment fixture (`root_metadata_composition`):
+
+| Fixture | Root message | of which schema | One group | Full open | Projected open |
+|---|---:|---:|---:|---:|---:|
+| 544 columns | 21.4 KB | 18.3 KB (85%) | 42.3 KB | 299 KB | **63.7 KB (4.7×)** |
+| 1,056 columns | 40.9 KB | 35.7 KB (87%) | 42.3 KB | 451 KB | **83.2 KB (5.4×)** |
+
+Two consequences:
+
+- The **group object**, not the schema, is the largest part of a projected read
+  at this width. Its size is driven by the number of files per fragment: one
+  singleton file per added column means eight file entries for an eight-column
+  group. Writing one file per group would cut both the group object and the
+  data-file count by roughly the same factor.
+- The **schema** is 85–87% of the root message and grows with the column count.
+  Splitting field definitions into the group objects (and keeping a compact
+  field directory in the root) is the remaining column-direction work; a
+  compressed root schema is the low-risk interim step.
+
+The inline transaction in the manifest object is not read when a dataset is
+opened (the reader fetches the manifest message range), so moving it out of line
+does not change open cost.
 
 ## Write paths
 
