@@ -62,7 +62,9 @@ Wide tables can persist the root manifest plus immutable per-group manifests,
 referenced by `Manifest.column_manifests`. The logical manifest stays complete;
 only the persisted root is split. See the
 [Column-Group Manifest specification](column_group_manifest.md) for the wire
-format, split/read rules, maintenance, and current limitations.
+format, split/read rules, maintenance, and current limitations, and the
+[implementation notes](column_group_implementation_notes.md) for the current
+API/defaults/verification status.
 
 ## Schema & Fields
 
