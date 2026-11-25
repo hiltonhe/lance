@@ -32,19 +32,21 @@ impl ProjectedDataset {
     /// `columns` must be top-level field names. The resulting view can only
     /// scan fields listed here; it is not a general-purpose dataset handle.
     pub async fn open(uri: &str, columns: &[&str]) -> Result<Self> {
-        if columns.is_empty() {
-            return Err(lance_core::Error::invalid_input(
-                "a projected dataset needs at least one column",
-            ));
-        }
-        let columns = columns
-            .iter()
-            .map(|column| column.to_string())
-            .collect::<Vec<_>>();
+        let columns = normalize_columns(columns)?;
         let dataset = DatasetBuilder::from_uri(uri)
             .with_column_projection(columns.clone())
             .load()
             .await?;
+        Self::from_dataset(dataset, columns)
+    }
+
+    /// Build a projected view around a dataset that was loaded with
+    /// [`DatasetBuilder::with_column_projection`].
+    ///
+    /// The dataset must already be projection-scoped: its manifest only has the
+    /// files and schema needed for `columns`. Use
+    /// [`DatasetBuilder::load_projected`] to build this in one step.
+    pub(crate) fn from_dataset(dataset: Dataset, columns: Vec<String>) -> Result<Self> {
         let fields = columns
             .iter()
             .map(|column| {
@@ -100,6 +102,17 @@ impl ProjectedDataset {
         Ok(scanner)
     }
 
+    /// Create a scanner for `columns` with a SQL filter.
+    ///
+    /// Filter columns must be part of the projection; filtering a column
+    /// outside it fails during planning instead of reading absent files as
+    /// nulls.
+    pub fn scan_with_filter(&self, columns: &[&str], filter: &str) -> Result<Scanner> {
+        let mut scanner = self.scan(columns)?;
+        scanner.filter(filter)?;
+        Ok(scanner)
+    }
+
     /// Number of visible rows. Uses fragment row counts, so it does not need
     /// files for columns outside the projection.
     pub async fn count_rows(&self) -> Result<usize> {
@@ -117,4 +130,14 @@ impl ProjectedDataset {
     pub(crate) fn dataset(&self) -> &Dataset {
         &self.dataset
     }
+}
+
+/// Validate and normalize a projection column list.
+pub(crate) fn normalize_columns(columns: &[&str]) -> Result<Vec<String>> {
+    if columns.is_empty() {
+        return Err(lance_core::Error::invalid_input(
+            "a projected dataset needs at least one column",
+        ));
+    }
+    Ok(columns.iter().map(|column| column.to_string()).collect())
 }
