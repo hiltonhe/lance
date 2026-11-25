@@ -260,6 +260,21 @@ impl fmt::Display for LanceToolManifest {
             "branch",
             &format_optional(self.manifest.branch.as_ref()),
         )?;
+        if !self.manifest.column_manifests.is_empty() {
+            write_kv(
+                f,
+                2,
+                "column_groups",
+                &self.manifest.column_manifests.len().to_string(),
+            )?;
+            let group_bytes = self
+                .manifest
+                .column_manifests
+                .iter()
+                .filter_map(|reference| reference.manifest_size)
+                .sum::<u64>();
+            write_kv(f, 2, "column_group_bytes", &group_bytes.to_string())?;
+        }
         write_kv(
             f,
             2,
@@ -1948,5 +1963,6 @@ mod tests {
         );
         let rendered = format!("{tool}");
         assert!(rendered.contains("fragments: 1"));
+        assert!(rendered.contains("column_groups: 2"));
     }
 }
