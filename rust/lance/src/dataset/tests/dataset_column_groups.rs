@@ -1134,6 +1134,91 @@ async fn stable_row_ids_group_and_read() {
 }
 
 #[tokio::test]
+async fn manual_multifile_fragment_can_be_committed() {
+    use lance_file::versions::v2_1;
+    use lance_table::format::Fragment;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let full_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let mut columns = Vec::new();
+    for (idx, field) in full_schema.fields().iter().enumerate() {
+        let array: ArrayRef = match field.data_type() {
+            DataType::Int32 => Arc::new(Int32Array::from_iter_values([idx as i32])),
+            other => panic!("unexpected test column type {other:?}"),
+        };
+        columns.push(array);
+    }
+    let batch = RecordBatch::try_new(full_schema.clone(), columns).unwrap();
+
+    let mut files = Vec::new();
+    for (group_idx, reference) in dataset.manifest().column_manifests.iter().enumerate() {
+        let group_schema = dataset.schema().project_by_ids(&reference.field_ids, true);
+        let arrow_schema = Arc::new(ArrowSchema::from(&group_schema));
+        let arrays = reference
+            .field_ids
+            .iter()
+            .map(|field_id| {
+                let position = dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .position(|field| field.id == *field_id)
+                    .unwrap();
+                batch.column(position).clone()
+            })
+            .collect::<Vec<_>>();
+        let group_batch = RecordBatch::try_new(arrow_schema, arrays).unwrap();
+
+        let relative = format!("data/manual-group-{group_idx}.lance");
+        let path = dataset.base.clone().join(relative.as_str());
+        let object_writer = dataset.object_store.create(&path).await.unwrap();
+        let mut writer =
+            v2_1::create_writer(object_writer, group_schema, FileWriterOptions::default()).unwrap();
+        for (column_idx, array) in group_batch.columns().iter().enumerate() {
+            writer
+                .write_column(column_idx, array.clone())
+                .await
+                .unwrap();
+        }
+        let summary = writer.finish().await.unwrap();
+
+        let mut data_file = DataFile::new_unstarted(relative, ConcreteFileVersion::V2_1);
+        data_file.fields = reference.field_ids.clone().into();
+        data_file.column_indices = (0..reference.field_ids.len() as i32)
+            .collect::<Vec<_>>()
+            .into();
+        data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+        files.push(data_file);
+    }
+
+    let mut fragment = Fragment::new(0);
+    fragment.physical_rows = Some(1);
+    fragment.files = files;
+    let committed = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::Append {
+            fragments: vec![fragment],
+        },
+        Some(dataset.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!committed.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.count_rows(None).await.unwrap(),
+        ROWS * FRAGMENTS + 1
+    );
+}
+
+#[tokio::test]
 async fn legacy_v1_files_group_and_read() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
