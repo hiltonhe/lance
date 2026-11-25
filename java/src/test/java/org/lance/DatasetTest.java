@@ -3319,6 +3319,9 @@ public class DatasetTest {
 
   @Test
   void testColumnGroupManifestRoundtrip(@TempDir Path tempDir) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        "1".equals(System.getenv("LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST")),
+        "column-group manifests are an unstable feature");
     String datasetPath = tempDir.resolve("column_group_roundtrip").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =

@@ -568,6 +568,7 @@ fn cleanup_stats_to_java<'local>(
 fn cleanup_file_kind_to_java(kind: CleanupFileKind) -> &'static str {
     match kind {
         CleanupFileKind::Manifest => "manifest",
+        CleanupFileKind::GroupManifest => "column_manifest",
         CleanupFileKind::Data => "data",
         CleanupFileKind::Transaction => "transaction",
         CleanupFileKind::Index => "index",

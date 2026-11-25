@@ -1185,6 +1185,9 @@ fn convert_to_java_operation_inner<'local>(
                 ],
             )?)
         }
+        Operation::MergeDelta { .. } => Err(Error::input_error(
+            "MergeDelta is not exposed as a Java operation".to_string(),
+        )),
         Operation::Restore { version } => Ok(env.new_object(
             "org/lance/operation/Restore",
             "(J)V",
