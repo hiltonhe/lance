@@ -129,6 +129,23 @@ impl DatasetBuilder {
         Ok(crate::dataset::LazyDataset::from_dataset(dataset))
     }
 
+    /// Load only the column groups that serve `columns`.
+    ///
+    /// This is the configurable form of
+    /// [`ProjectedDataset::open`](crate::dataset::ProjectedDataset::open):
+    /// version, session, object-store options, and branches set on this builder
+    /// apply. The returned view is read-only and restricted to the projection;
+    /// use it for narrow queries on wide tables where a full
+    /// [`Dataset::open`](crate::Dataset) would load every column group.
+    pub async fn load_projected(
+        self,
+        columns: &[&str],
+    ) -> Result<crate::dataset::ProjectedDataset> {
+        let columns = crate::dataset::projected::normalize_columns(columns)?;
+        let dataset = self.with_column_projection(columns.clone()).load().await?;
+        crate::dataset::ProjectedDataset::from_dataset(dataset, columns)
+    }
+
     /// Read only the root manifest and defer group loading to the caller.
     ///
     /// The returned dataset is not a complete snapshot: grouped files are

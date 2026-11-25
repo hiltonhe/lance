@@ -651,6 +651,102 @@ async fn large_wide_table_metrics() {
     );
 }
 
+/// Break the persisted root manifest into its O(columns) and O(fragments)
+/// parts, and compare a full open with a projection-scoped open.
+///
+/// This is the measurement behind "schema sharding": once the schema dominates
+/// the root, moving field definitions into the group objects is what makes a
+/// narrow read cheap. Run explicitly:
+///
+/// ```text
+/// cargo test -p lance --lib root_metadata_composition -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "metadata composition measurement; run explicitly with --ignored --nocapture"]
+async fn root_metadata_composition() {
+    for (base_columns, fragments) in [(512usize, 64usize), (1024, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let dataset = build_sized(uri, true, base_columns, 32, fragments).await;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_object = version.manifest_size.unwrap_or(0);
+        let manifest = dataset.manifest();
+        let pb = lance_table::format::pb::Manifest::from(manifest);
+        let pb_total = pb.encoded_len();
+        let fields_bytes: usize = pb.fields.iter().map(|field| field.encoded_len()).sum();
+        let schema_metadata_bytes: usize = pb
+            .schema_metadata
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        let fragment_bytes: usize = pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.encoded_len())
+            .sum();
+        let ref_bytes: usize = pb
+            .column_manifests
+            .iter()
+            .map(|reference| reference.encoded_len())
+            .sum();
+        let config_bytes: usize = pb
+            .config
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        let group_count = manifest.column_manifests.len();
+        let group_bytes: u64 = manifest
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+
+        let full = Dataset::open(uri).await.unwrap();
+        let full_bytes = full.object_store.as_ref().io_stats_snapshot().read_bytes;
+        let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+        let projected_bytes = projected
+            .dataset()
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+
+        // The root-only manifest (no group reassembly) is what every open pays
+        // for before it can start loading groups.
+        let lazy = Dataset::open_lazy(uri).await.unwrap();
+        let root_pb = lance_table::format::pb::Manifest::from(lazy.dataset().manifest());
+        let root_total = root_pb.encoded_len();
+        let root_fields: usize = root_pb.fields.iter().map(|field| field.encoded_len()).sum();
+        let root_fragments: usize = root_pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.encoded_len())
+            .sum();
+        let root_refs: usize = root_pb
+            .column_manifests
+            .iter()
+            .map(|reference| reference.encoded_len())
+            .sum();
+        let root_files: usize = root_pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .sum();
+
+        println!(
+            "ROOT_COMPOSITION columns={} fragments={fragments} root_object={root_object} \
+             pb_total={pb_total} fields={fields_bytes} schema_metadata={schema_metadata_bytes} \
+             fragments_pb={fragment_bytes} refs={ref_bytes} config={config_bytes} \
+             group_count={group_count} group_bytes={group_bytes} \
+             full_open={full_bytes} projected_open={projected_bytes} \
+             root_pb_total={root_total} root_fields={root_fields} \
+             root_fragments={root_fragments} root_refs={root_refs} root_files={root_files}",
+            base_columns + 32
+        );
+    }
+}
+
 #[tokio::test]
 async fn lazy_open_defers_groups_until_a_scan() {
     let dir = tempfile::tempdir().unwrap();
@@ -802,6 +898,71 @@ async fn projected_open_reads_only_the_needed_group() {
     assert!(
         projected_bytes * 2 < full_bytes,
         "projection open read {projected_bytes} bytes, full open read {full_bytes}"
+    );
+}
+
+#[tokio::test]
+async fn projected_load_through_builder_is_projection_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let version = dataset.manifest().version;
+    let expected = single_column_values(&dataset, "label_17").await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full.object_store.as_ref().io_stats_snapshot().read_bytes;
+
+    // The builder form is the configurable entry point (version, session,
+    // storage options), so a projected view does not have to go through
+    // `ProjectedDataset::open` and lose those settings.
+    let projected = crate::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_version(version)
+        .load_projected(&["label_17"])
+        .await
+        .unwrap();
+    let projected_bytes = projected
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    assert!(projected_bytes < full_bytes);
+    assert_eq!(projected.dataset().manifest().version, version);
+
+    let batches = projected
+        .scan_with_filter(&["label_17"], "label_17 >= 0")
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+
+    // A filter on a column outside the projection must not resolve. The
+    // scanner parses the SQL eagerly but resolves columns during planning, so
+    // the failure surfaces when the stream is built (same contract as
+    // `ProjectedDataset::scan` + `filter`).
+    let outside = projected
+        .scan_with_filter(&["label_17"], "label_00 = 0")
+        .expect("SQL parse should succeed");
+    assert!(
+        outside.try_into_stream().await.is_err(),
+        "a filter on a non-projected column must fail before planning"
     );
 }
 
