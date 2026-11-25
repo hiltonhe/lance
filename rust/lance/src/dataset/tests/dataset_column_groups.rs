@@ -700,6 +700,17 @@ async fn lazy_open_defers_groups_until_a_scan() {
         .collect::<Vec<_>>();
     assert_eq!(values, expected);
 
+    let outside_filter = lazy
+        .scan_with_filter(&["label_17"], "label_00 = 0")
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await;
+    assert!(
+        outside_filter.is_err(),
+        "a lazy filter outside the scan projection must fail at planning"
+    );
+
     let scanned_bytes = lazy
         .dataset()
         .object_store
