@@ -1,0 +1,74 @@
+# Column-Group Manifest: Implementation Notes (Unstable)
+
+This page records the implementation status that accompanies the
+[format specification](column_group_manifest.md). It is not part of the stable
+format contract.
+
+## Read paths
+
+| API | Behavior |
+|---|---|
+| `Dataset::open` | Reassembles every group; the in-memory manifest is complete. |
+| `ProjectedDataset::open(uri, columns)` | Loads only groups intersecting `columns`; read-only. |
+| `LazyDataset::open(uri)` | Reads only the root manifest; loads groups per scan. |
+| `Dataset::open_lazy(uri)` | Convenience wrapper for `LazyDataset::open`. |
+| `DatasetBuilder::load_lazy()` | Configurable root-only open (version/session/options/branches). |
+| `LazyDataset::scan_with_filter` | Filter columns must be part of the scan projection. |
+
+Projection-scoped scans narrow the schema to the requested columns. A filter on
+any other column fails during planning instead of reading absent files as nulls.
+
+## Write paths
+
+- `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
+- `compaction` rewrites fragments and runs `regroup_columns` automatically.
+- `update` rewrites fragments and runs `regroup_columns` when it would otherwise
+  drop the groups.
+- `append` / `overwrite` keep all-column files in the root by default. Callers
+  can set `WriteParams::regroup_column_groups` or call
+  `Dataset::regroup_column_groups()` later.
+- Blob files, spilled-lineage files, and files with unknown/dropped field ids
+  stay in the root and are never moved into a group.
+- A manually written multi-file fragment (one file per group) is covered by a
+  test; the default writer still opens one file per fragment. Integrating a
+  `FragmentWriterSet` is the remaining writer work.
+
+## Cleanup / GC
+
+Cleanup lists `_column_manifests/`, records refs from retained and expiring
+manifests, and deletes objects that no retained manifest references. Objects
+referenced only by expiring manifests are deleted as verified files; orphaned
+objects follow the normal unverified-age rule. Removal counts are exposed as
+`RemovalStats::column_manifests_removed`.
+
+## Compatibility
+
+- Raw readers fail closed on a grouped root.
+- Branch and shallow clone of grouped data are refused.
+- Restore is group-aware.
+- Java, Python, namespace, and CLI round-trips are covered; Java/Python require
+  `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1` for release builds.
+- Non-primary `base_id` is refused.
+
+## Defaults
+
+Two defaults are intentionally not enabled:
+
+1. **Eager open remains the default.** `Dataset` has synchronous manifest
+   accessors; making it lazy by default would change the meaning of
+   `manifest()`, `count_rows`, and every maintenance API. The root-only view is
+   explicit (`LazyDataset`).
+2. **The writer still writes one all-column file per fragment.** A true
+   group-aware writer needs a multi-writer fragment abstraction; the design
+   review recommends doing that only after the format/proto/flag review settles.
+   Post-write regroup is the opt-in bridge.
+
+## Verification
+
+- `lance`: 11,147 passed
+- `lance-table`: 1,688 passed
+- `lance-tools`: 33 passed
+- `lance-namespace-impls`: 483 passed
+- Java grouped roundtrip: passed with the unstable flag
+- Python grouped pickle: passed with the unstable flag
+- `dataset_column_groups`: 23 e2e + 1 ignored large fixture
