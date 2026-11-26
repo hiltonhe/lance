@@ -309,6 +309,26 @@ pub struct CompactionOptions {
     /// [`FragmentColumnLayoutStats::live_file_count`]: crate::dataset::compaction_stats::FragmentColumnLayoutStats::live_file_count
     #[serde(default)]
     pub max_data_files_per_fragment: Option<usize>,
+    /// Consolidate the files of one column group within a fragment into one
+    /// file when that group holds at least this many files.
+    ///
+    /// Every `add_columns` backfill appends one file per fragment (one per
+    /// group once batching writes are group-aware), so a wide table that adds
+    /// columns one call at a time accumulates many singleton files per group.
+    /// A group at or above the limit is repacked into a single file covering
+    /// that group's columns in the fragment. The repack keeps rows, fragment
+    /// ids, deletion files, overlays, and index coverage (`data_change:
+    /// false`) and reads only the group's columns.
+    ///
+    /// Only an explicit [`compact_files`](super::compact_files) plans this:
+    /// writes never consolidate on their own, so the caller decides when the
+    /// flush happens. Groups with a single file are never rewritten, so
+    /// `Some(1)` behaves like `Some(2)`.
+    ///
+    /// Defaults to `Some(8)`. `None` disables consolidation. Also configurable
+    /// per dataset through `lance.compaction.max_data_files_per_column_group`.
+    #[serde(default)]
+    pub max_data_files_per_column_group: Option<usize>,
     /// Which kinds of task this run plans. Defaults to [`CompactionScope::All`].
     #[serde(default)]
     pub scope: CompactionScope,
@@ -386,6 +406,7 @@ impl Default for CompactionOptions {
             excluded_fragment_ids: Vec::new(),
             max_overlays_per_fragment: Some(10),
             max_data_files_per_fragment: None,
+            max_data_files_per_column_group: Some(8),
             scope: CompactionScope::All,
             data_storage_version: None,
             transaction_properties: None,
@@ -422,6 +443,7 @@ impl CompactionOptions {
     /// - `lance.compaction.source_budget_mode`
     /// - `lance.compaction.max_overlays_per_fragment`
     /// - `lance.compaction.max_data_files_per_fragment`
+    /// - `lance.compaction.max_data_files_per_column_group`
     /// - `lance.compaction.data_storage_version`
     pub fn from_dataset_config(config: &HashMap<String, String>) -> Result<Self> {
         let mut opts = Self::default();
@@ -589,6 +611,20 @@ impl CompactionOptions {
                         ))
                     })?);
                 }
+                "max_data_files_per_column_group" => {
+                    // The default is `Some(8)`, so an explicit "none" is the way
+                    // to disable consolidation through the manifest config.
+                    self.max_data_files_per_column_group =
+                        match value.to_ascii_lowercase().as_str() {
+                            "none" => None,
+                            _ => Some(value.parse().map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "Invalid value for {}: '{}' (expected a positive integer or 'none')",
+                                    key, value
+                                ))
+                            })?),
+                        };
+                }
                 _ => {
                     warn!("Ignoring unknown compaction config key: {}", key);
                 }
@@ -620,13 +656,22 @@ impl CompactionOptions {
                  (use None for no limit)",
             ));
         }
+        if self.max_data_files_per_column_group == Some(0) {
+            return Err(Error::invalid_input(
+                "CompactionOptions::max_data_files_per_column_group must be at least 1 \
+                 (use None to disable consolidation)",
+            ));
+        }
         // The file count is the only repack trigger, so these runs could
         // never plan a task.
         if self.scope == CompactionScope::RepackColumns {
-            if self.max_data_files_per_fragment.is_none() {
+            if self.max_data_files_per_fragment.is_none()
+                && self.max_data_files_per_column_group.is_none()
+            {
                 return Err(Error::invalid_input(
-                    "CompactionOptions::scope is RepackColumns but \
-                     max_data_files_per_fragment is not set, so no repack would be planned",
+                    "CompactionOptions::scope is RepackColumns but neither \
+                     max_data_files_per_fragment nor max_data_files_per_column_group is set, \
+                     so no repack would be planned",
                 ));
             }
             if matches!(self.compaction_mode(), CompactionMode::ForceBinaryCopy) {
@@ -1549,6 +1594,13 @@ impl DefaultCompactionPlanner {
                 .flat_map(|(task, _)| task.fragments.iter().map(|fragment| fragment.id))
                 .collect();
             all_tasks.extend(self.plan_repacks(dataset, &rewritten)?);
+            // Column-group consolidation runs on fragments no other task takes,
+            // so it also reduces metadata when there is no rewrite to do.
+            let already_planned: HashSet<u64> = all_tasks
+                .iter()
+                .flat_map(|(task, _)| task.fragments.iter().map(|fragment| fragment.id))
+                .collect();
+            all_tasks.extend(self.plan_column_group_consolidations(dataset, &already_planned)?);
         }
 
         let (tasks, source_budget) =
@@ -1870,6 +1922,97 @@ impl DefaultCompactionPlanner {
                 Some((TaskData::repack_columns(fragment.clone(), files), live_rows))
             })
             .collect();
+        Ok(tasks)
+    }
+
+    /// The tasks that consolidate one column group's files within a fragment.
+    ///
+    /// Only fragments that no rewrite or generic repack task takes are
+    /// considered. For each group present in the fragment, the files whose
+    /// fields are all in that group are counted; a group at or above
+    /// [`CompactionOptions::max_data_files_per_column_group`] is repacked into
+    /// a single file. The repack keeps rows, fragment ids, deletions, overlays,
+    /// and index coverage, and reads only that group's columns.
+    fn plan_column_group_consolidations(
+        &self,
+        dataset: &Dataset,
+        already_planned: &HashSet<u64>,
+    ) -> Result<Vec<(TaskData, usize)>> {
+        let Some(limit) = self.options.max_data_files_per_column_group else {
+            return Ok(Vec::new());
+        };
+        if dataset.manifest.column_manifests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema_ids: HashSet<i32> = dataset
+            .schema()
+            .fields_pre_order()
+            .map(|field| field.id)
+            .collect();
+        // Use the persisted group definitions. `column_group_field_sets_for_regroup`
+        // would split oversized groups, which would rewrite the base data into
+        // many small files instead of consolidating the current groups.
+        let groups: Vec<Vec<i32>> = dataset
+            .manifest
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                reference
+                    .field_ids
+                    .iter()
+                    .copied()
+                    .filter(|field| schema_ids.contains(field))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|group| !group.is_empty())
+            .collect();
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut field_to_group: HashMap<i32, usize> = HashMap::new();
+        for (index, group) in groups.iter().enumerate() {
+            for field in group {
+                field_to_group.insert(*field, index);
+            }
+        }
+        let mut tasks = Vec::new();
+        for fragment in dataset.manifest.fragments.iter() {
+            if already_planned.contains(&fragment.id)
+                || u32::try_from(fragment.id)
+                    .is_ok_and(|id| self.excluded_fragment_ids.contains(id))
+            {
+                continue;
+            }
+            // `None` means the fragment has a file spanning groups, a dropped
+            // field, or a file outside the schema groups; leave it to the
+            // post-commit regroup instead of rewriting it here.
+            let Some(sets) =
+                super::regroup::fragment_group_sets(fragment, &field_to_group, &groups)
+            else {
+                continue;
+            };
+            let chosen: Vec<Vec<i32>> = sets
+                .into_iter()
+                .filter(|set| {
+                    let files = fragment
+                        .files
+                        .iter()
+                        .filter(|file| {
+                            !file.fields.is_empty()
+                                && file.fields.iter().all(|field| set.contains(field))
+                        })
+                        .count();
+                    files >= limit && files > 1
+                })
+                .collect();
+            if !chosen.is_empty() {
+                let live_rows = fragment.num_rows().unwrap_or_default();
+                tasks.push((
+                    TaskData::repack_columns(fragment.clone(), chosen),
+                    live_rows,
+                ));
+            }
+        }
         Ok(tasks)
     }
 }

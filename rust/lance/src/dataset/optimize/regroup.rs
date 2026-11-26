@@ -174,7 +174,7 @@ pub(super) async fn regroup_columns_with_options(
 
 /// The column sets a fragment should be split into, or `None` when the
 /// fragment cannot be regrouped without losing data.
-fn fragment_group_sets(
+pub(super) fn fragment_group_sets(
     fragment: &Fragment,
     field_to_group: &HashMap<i32, usize>,
     groups: &[Vec<i32>],
