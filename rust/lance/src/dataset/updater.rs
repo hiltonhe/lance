@@ -49,6 +49,12 @@ impl Updater {
         self.inner.allow_external_blob_outside_bases();
     }
 
+    /// Split new columns into one output file per column group when adding
+    /// columns to a grouped dataset.
+    pub(super) fn enable_column_group_splits(&mut self) {
+        self.inner.enable_column_group_splits();
+    }
+
     /// Update one batch.
     ///
     /// An error leaves the updater in an unspecified state: the deletion restorer may

@@ -262,6 +262,24 @@ impl Manifest {
         Ok(result)
     }
 
+    /// The groups a commit that adds `new_top_level_field_ids` will use.
+    ///
+    /// A writer that splits a multi-column backfill into one file per group
+    /// needs the same field -> group assignment the storage split derives at
+    /// commit time. Returns an empty vector when no groups are persisted yet:
+    /// the first split derives groups from the files themselves, and a file
+    /// whose fields form one component already lands in a single group.
+    pub fn planned_column_groups(
+        &self,
+        pack_size: usize,
+        new_top_level_field_ids: &[i32],
+    ) -> Result<Vec<Vec<i32>>> {
+        if self.column_manifests.is_empty() {
+            return Ok(Vec::new());
+        }
+        groups_from_refs_with(self, pack_size, new_top_level_field_ids)
+    }
+
     /// Split this manifest into a persistable root plus per-group manifests.
     ///
     /// Files whose fields are all inside one group move into that group. A file
@@ -683,7 +701,19 @@ fn initial_groups(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>
 
 /// Extend persisted groups with fields added since the last commit.
 fn groups_from_refs(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>> {
-    let schema_ids = top_level_field_ids(&manifest.schema);
+    groups_from_refs_with(manifest, pack_size, &[])
+}
+
+/// Like [`groups_from_refs`], but `extra_top_level_field_ids` count as part of
+/// the schema. Writers use this to reserve the group a new column will land in
+/// before the field is committed.
+fn groups_from_refs_with(
+    manifest: &Manifest,
+    pack_size: usize,
+    extra_top_level_field_ids: &[i32],
+) -> Result<Vec<Vec<i32>>> {
+    let mut schema_ids = top_level_field_ids(&manifest.schema);
+    schema_ids.extend(extra_top_level_field_ids.iter().copied());
     let mut covered: HashSet<i32> = HashSet::new();
     let mut groups: Vec<Vec<i32>> = Vec::new();
 

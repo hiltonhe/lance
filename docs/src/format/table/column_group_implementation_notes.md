@@ -49,6 +49,8 @@ does not change open cost.
 ## Write paths
 
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
+  A single call that adds columns from several groups writes one file per
+  group, so no file spans groups and none falls back to the root.
 - `compaction` rewrites fragments and runs `regroup_columns` automatically.
 - `update` rewrites fragments and runs `regroup_columns` when it would otherwise
   drop the groups.
