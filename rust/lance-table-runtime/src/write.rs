@@ -34,7 +34,7 @@ pub use fragments::{FragmentWriteOptions, cleanup_data_fragments, write_fragment
 pub use insert::InsertBuilder;
 #[doc(hidden)]
 pub use params::WriteParams as WriteParamsWithSession;
-pub use params::{AutoCleanupParams, ExternalBlobMode, WriteMode};
+pub use params::{AutoCleanupParams, ColumnGroupMode, ExternalBlobMode, WriteMode};
 
 /// Options for writing a table with a [`crate::TableSession`].
 pub type WriteParams = WriteParamsWithSession<crate::TableSession>;

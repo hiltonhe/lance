@@ -15,6 +15,9 @@ use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
 use lance_table::format::Fragment;
+use lance_table::format::column_manifest::{
+    COLUMN_GROUPS_PACK_SIZE_KEY, default_column_group_pack_size,
+};
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
@@ -30,8 +33,8 @@ use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 use super::representation::TableRepresentation;
 use super::schema::{blob_write_comparison_schemas, schema_compare_options};
 use super::{
-    FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
-    WriteStats,
+    ColumnGroupMode, FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn,
+    WriteSeedHook, WriteStats,
 };
 use super::{
     cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
@@ -453,6 +456,21 @@ impl<'a> InsertBuilder<'a> {
                         format_duration(duration).to_string(),
                     );
                 }
+                match context.params.column_groups {
+                    ColumnGroupMode::Disabled => {}
+                    ColumnGroupMode::Auto => {
+                        upsert_values.insert(
+                            COLUMN_GROUPS_PACK_SIZE_KEY.to_string(),
+                            default_column_group_pack_size(&schema).to_string(),
+                        );
+                    }
+                    ColumnGroupMode::Fixed(pack_size) => {
+                        upsert_values.insert(
+                            COLUMN_GROUPS_PACK_SIZE_KEY.to_string(),
+                            pack_size.to_string(),
+                        );
+                    }
+                }
                 let config_upsert_values = if upsert_values.is_empty() {
                     None
                 } else {
@@ -524,6 +542,14 @@ impl<'a> InsertBuilder<'a> {
                 context.params.mode = WriteMode::Create;
             }
             _ => {}
+        }
+
+        if matches!(context.params.mode, WriteMode::Create)
+            && matches!(context.params.column_groups, ColumnGroupMode::Fixed(0))
+        {
+            return Err(Error::invalid_input(
+                "column group pack size must be positive",
+            ));
         }
 
         // Validate schema

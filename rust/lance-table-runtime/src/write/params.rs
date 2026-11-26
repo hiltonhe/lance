@@ -42,6 +42,24 @@ impl TryFrom<&str> for WriteMode {
     }
 }
 
+/// How a newly created dataset lays out its column-group manifests.
+///
+/// The chosen width is persisted as `lance.column_groups.pack_size` in the
+/// table config. Existing datasets keep their layout; this only applies to
+/// `WriteMode::Create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnGroupMode {
+    /// Do not enable column groups (the default).
+    #[default]
+    Disabled,
+    /// Derive a width from the schema at creation time. Wide tables get
+    /// wider groups; nested schemas are narrowed so a group does not expand
+    /// into too many physical columns.
+    Auto,
+    /// Use this many top-level columns per group.
+    Fixed(usize),
+}
+
 /// The strategy for handling external blob URIs on write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExternalBlobMode {
@@ -213,6 +231,13 @@ pub struct WriteParams<S> {
     /// and the caller can run the dataset's regroup helper later.
     pub regroup_column_groups: bool,
 
+    /// Column-group layout for a newly created dataset.
+    ///
+    /// Ignored when appending to or overwriting an existing dataset. `Auto`
+    /// derives the default pack size from the schema and persists it as the
+    /// table's `lance.column_groups.pack_size`.
+    pub column_groups: ColumnGroupMode,
+
     /// If true, this write's commit stores its transaction only inline in the
     /// manifest and skips the separate file under `_transactions/`, saving one
     /// object write per commit. The transaction is inlined regardless of its
@@ -308,6 +333,7 @@ impl<S> Default for WriteParams<S> {
             auto_cleanup: None,
             skip_auto_cleanup: false,
             regroup_column_groups: false,
+            column_groups: ColumnGroupMode::Disabled,
             disable_transaction_file: false,
             transaction_properties: None,
             initial_bases: None,
@@ -344,6 +370,7 @@ impl<S> WriteParams<S> {
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
             regroup_column_groups: self.regroup_column_groups,
+            column_groups: self.column_groups,
             disable_transaction_file: self.disable_transaction_file,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,

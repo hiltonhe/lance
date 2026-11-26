@@ -120,6 +120,24 @@ objects follow the normal unverified-age rule. Removal counts are exposed as
   `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1` for release builds.
 - Non-primary `base_id` is refused.
 
+## Group width at creation
+
+`WriteParams::column_groups` selects the width for a table created in
+`WriteMode::Create`:
+
+- `Disabled` (default): no `pack_size` config is written.
+- `Auto`: derives a width from the schema with
+  `default_column_group_pack_size`; the width is a power of two that targets
+  about 16 groups, narrowed when the average top-level column expands into many
+  physical columns, and clamped to 8..128.
+- `Fixed(n)`: uses `n` top-level columns per group.
+
+The value is persisted as `lance.column_groups.pack_size`. Creation also runs
+the post-write regroup, so the initial all-column files are rewritten into
+files of the chosen width instead of staying in one anchored group. The mode
+is ignored for appends and overwrites; changing the config on an existing
+dataset only affects groups created later, not the already-materialized ones.
+
 ## Defaults
 
 Two defaults are intentionally not enabled:
@@ -135,10 +153,10 @@ Two defaults are intentionally not enabled:
 
 ## Verification
 
-- `lance`: 11,147 passed
-- `lance-table`: 1,688 passed
+- `lance`: 11,156 passed
+- `lance-table`: 1,690 passed
 - `lance-tools`: 33 passed
 - `lance-namespace-impls`: 483 passed
 - Java grouped roundtrip: passed with the unstable flag
 - Python grouped pickle: passed with the unstable flag
-- `dataset_column_groups`: 23 e2e + 1 ignored large fixture
+- `dataset_column_groups`: 30 e2e + 2 ignored large fixtures
