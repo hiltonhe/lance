@@ -38,13 +38,34 @@ Two consequences:
   group. Writing one file per group would cut both the group object and the
   data-file count by roughly the same factor.
 - The **schema** is 85–87% of the root message and grows with the column count.
-  Splitting field definitions into the group objects (and keeping a compact
-  field directory in the root) is the remaining column-direction work; a
-  compressed root schema is the low-risk interim step.
+  `lance.column_groups.shard_schema=true` moves the field definitions into the
+  group objects and leaves an ordered top-level directory in the root (see
+  below).
 
 The inline transaction in the manifest object is not read when a dataset is
 opened (the reader fetches the manifest message range), so moving it out of line
 does not change open cost.
+
+## Schema sharding
+
+Set `lance.column_groups.shard_schema=true` on a grouped dataset. The next
+commit writes the root manifest with an ordered top-level `schema_directory`
+and no field definitions; each column-group manifest carries the definitions of
+its own fields. The commit sets `FLAG_COLUMN_GROUP_SCHEMA`, so a reader that
+does not understand the layout refuses the dataset.
+
+- `Dataset::open` loads every group and assembles the full schema. Total bytes
+  are similar to the unsharded layout; the root object itself shrinks.
+- `ProjectedDataset` and `LazyDataset` resolve column names through the
+  directory and assemble only the projected fields. On the 544-column fixture
+  the root manifest object drops from 45,959 B to 10,126 B, the root message
+  from 21,394 B to 2,063 B, and a projected open from 63,741 B to 52,658 B.
+  The remaining cost is the group's file table, which consolidation reduces.
+- Dictionary-encoded schemas keep the unsharded layout: their dictionaries are
+  populated from the manifest object before groups are read.
+- A later `add_columns`, `compact_files`, or `drop_columns` keeps the sharded
+  layout; the directory and the group definitions are rebuilt from the schema
+  each commit.
 
 ## Write paths
 

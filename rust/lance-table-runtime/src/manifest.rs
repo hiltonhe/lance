@@ -225,12 +225,17 @@ async fn assemble_projected_manifest(
 
     let mut wanted = HashSet::new();
     for column in columns {
-        let field = manifest.schema.field(column).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "projection column '{column}' is not a top-level field of this dataset"
-            ))
-        })?;
-        wanted.insert(field.id);
+        // A sharded root carries only the directory; fall back to the
+        // assembled schema for the unsharded layout.
+        let field_id = manifest
+            .directory_field_id(column)
+            .or_else(|| manifest.schema.field(column).map(|field| field.id))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "projection column '{column}' is not a top-level field of this dataset"
+                ))
+            })?;
+        wanted.insert(field_id);
     }
 
     let groups = load_column_groups_for_fields(

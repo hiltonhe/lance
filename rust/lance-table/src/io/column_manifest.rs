@@ -146,6 +146,7 @@ mod tests {
                     None,
                 )],
             }],
+            fields: Vec::new(),
         }
     }
 
