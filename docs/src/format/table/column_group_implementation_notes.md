@@ -51,8 +51,11 @@ does not change open cost.
 Set `lance.column_groups.shard_schema=true` on a grouped dataset. The next
 commit writes the root manifest with an ordered top-level `schema_directory`
 and no field definitions; each column-group manifest carries the definitions of
-its own fields. The commit sets `FLAG_COLUMN_GROUP_SCHEMA`, so a reader that
-does not understand the layout refuses the dataset.
+its own fields. The split is by top-level field: a group's `fields` is the flat,
+pre-order list of its top-level fields and all their descendants, and the root
+directory lists one `(name, id)` per top-level field. The commit sets
+`FLAG_COLUMN_GROUP_SCHEMA`, so a reader that does not understand the layout
+refuses the dataset.
 
 - `Dataset::open` loads every group and assembles the full schema. Total bytes
   are similar to the unsharded layout; the root object itself shrinks.

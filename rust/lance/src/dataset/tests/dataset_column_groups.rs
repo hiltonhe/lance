@@ -790,6 +790,38 @@ async fn sharded_schema_roundtrips_and_projects() {
 }
 
 #[tokio::test]
+async fn sharded_schema_preserves_struct_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "s".to_string(),
+                "named_struct('a', col_0, 'b', col_1)".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // The struct's children must survive the group-manifest field
+    // serialization; otherwise assembly would produce a leaf-only schema.
+    let reopened = Dataset::open(uri).await.unwrap();
+    let field = reopened.schema().field("s").expect("struct column");
+    assert_eq!(field.children.len(), 2);
+    assert_eq!(reopened.schema().fields.len(), 33);
+
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy.dataset().manifest().directory_field_id("s").is_some());
+}
+
+#[tokio::test]
 async fn delete_and_drop_on_grouped_dataset_keep_refs() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();

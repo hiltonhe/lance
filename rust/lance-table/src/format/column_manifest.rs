@@ -188,7 +188,14 @@ impl From<&ColumnManifest> for pb::ColumnManifest {
             group_id: m.group_id,
             field_ids: m.field_ids.clone(),
             fragments: m.fragments.iter().map(Into::into).collect(),
-            fields: m.fields.iter().map(Into::into).collect(),
+            // `fields` is a flat, pre-order protobuf list: a top-level field is
+            // followed by its descendants. Flatten each subtree, not just the
+            // top-level node.
+            fields: m
+                .fields
+                .iter()
+                .flat_map(|field| lance_file::datatypes::Fields::from(field).0)
+                .collect(),
         }
     }
 }
@@ -1304,6 +1311,37 @@ mod tests {
         let proto: pb::Manifest = (&root).into();
         let back = Manifest::try_from(proto).unwrap();
         assert_eq!(back.column_manifests, root.column_manifests);
+    }
+
+    #[test]
+    fn sharded_group_fields_keep_nested_children() {
+        use arrow_schema::{
+            DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
+        };
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("c0", DataType::Int32, true),
+            ArrowField::new(
+                "s",
+                DataType::Struct(ArrowFields::from(vec![
+                    ArrowField::new("a", DataType::Int32, true),
+                    ArrowField::new("b", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+        ]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let group = ColumnManifest {
+            group_id: u32::try_from(schema.fields[0].id).unwrap(),
+            field_ids: schema.fields.iter().map(|field| field.id).collect(),
+            fragments: Vec::new(),
+            fields: schema.fields.clone(),
+        };
+        let proto: pb::ColumnManifest = (&group).into();
+        // c0, s, s.a, s.b — the children must be flattened into the proto list.
+        assert_eq!(proto.fields.len(), 4);
+        let back = ColumnManifest::try_from(proto).unwrap();
+        assert_eq!(back, group);
+        assert_eq!(back.fields[1].children.len(), 2);
     }
     fn reference(group_id: u32, fields: &[i32]) -> ColumnManifestRef {
         ColumnManifestRef {
