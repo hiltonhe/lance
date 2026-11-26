@@ -283,6 +283,154 @@ async fn compaction_regroups_rewritten_fragments() {
 }
 
 #[tokio::test]
+async fn compact_files_consolidates_files_within_a_column_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "label_17").await;
+    let groups_before: Vec<Vec<i32>> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.clone())
+        .collect();
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+    assert!(
+        files_before > groups_before.len(),
+        "fixture should have several files per group per fragment"
+    );
+    let version_before = dataset.versions().await.unwrap().pop().unwrap();
+    let manifest_before = version_before.manifest_size.unwrap_or(0);
+    let group_before: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let projected_before = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_before_bytes = projected_before
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    // A target of one row leaves every fragment above the row target, so the
+    // plan holds no rewrite tasks and the only work is group consolidation.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: Some(8),
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options.clone(), None)
+        .await
+        .unwrap();
+    assert!(metrics.files_removed > 0);
+
+    let files_after = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+    let version_after = dataset.versions().await.unwrap().pop().unwrap();
+    let manifest_after = version_after.manifest_size.unwrap_or(0);
+    let group_after: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let projected_after = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_after_bytes = projected_after
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!(
+        "COLUMN_GROUP_CONSOLIDATE files_before={files_before} files_after={files_after} \
+         added={} removed={} group_before={group_before} group_after={group_after} \
+         manifest_before={manifest_before} manifest_after={manifest_after} \
+         projected_before={projected_before_bytes} projected_after={projected_after_bytes}",
+        metrics.files_added, metrics.files_removed
+    );
+    assert!(group_after < group_before);
+    assert!(projected_after_bytes < projected_before_bytes);
+    assert_eq!(
+        files_after,
+        groups_before.len(),
+        "each group should hold one file per fragment after consolidation"
+    );
+    let groups_after: Vec<Vec<i32>> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.clone())
+        .collect();
+    assert_eq!(
+        groups_before, groups_after,
+        "group definitions must not change"
+    );
+    assert_eq!(single_column_values(&dataset, "label_17").await, expected);
+
+    // A second pass has nothing left to consolidate.
+    let again = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(again.files_added, 0);
+    assert_eq!(again.files_removed, 0);
+}
+
+#[tokio::test]
+async fn compact_files_respects_column_group_consolidation_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+
+    // Eight files per group is below a threshold of sixteen; nothing moves.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: Some(16),
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.files_added, 0);
+    assert_eq!(metrics.files_removed, 0);
+    assert_eq!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .max()
+            .unwrap(),
+        files_before
+    );
+
+    // `None` disables consolidation entirely.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: None,
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.files_added, 0);
+}
+
+#[tokio::test]
 async fn regroup_splits_oversized_base_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();

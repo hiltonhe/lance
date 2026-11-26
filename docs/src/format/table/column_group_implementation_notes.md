@@ -61,6 +61,22 @@ does not change open cost.
   test; the default writer still opens one file per fragment. Integrating a
   `FragmentWriterSet` is the remaining writer work.
 
+## Consolidation
+
+Every `add_columns` backfill appends one file per fragment, so a table that adds
+columns one at a time accumulates many small files per group. An explicit
+`compact_files` call consolidates them: when a column group holds at least
+`CompactionOptions::max_data_files_per_column_group` files in a fragment
+(default 8), its files are repacked into one file for that group. The repack
+keeps rows, fragment ids, deletion files, overlays, and index coverage
+(`data_change: false`) and reads only that group's columns.
+
+The threshold is also a dataset config key,
+`lance.compaction.max_data_files_per_column_group`; `none` disables
+consolidation. Writes never consolidate on their own: the flush happens when the
+application calls `compact_files`, so the caller controls when the additional
+I/O happens. A group with one file is never rewritten.
+
 ## Cleanup / GC
 
 Cleanup lists `_column_manifests/`, records refs from retained and expiring
