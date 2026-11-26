@@ -50,6 +50,12 @@ pub struct Updater {
     writer: Option<Box<dyn GenericWriter>>,
     /// Write seeds for the columns of the data file being written.
     seeds: SeedCollector,
+    /// When a backfill's new columns span several column groups, one writer per
+    /// group so every output file lands in exactly one group.
+    group_writers: Option<Vec<ColumnGroupWriter>>,
+    /// Split new columns by column group. Only `add_columns` enables this: other
+    /// callers of [`Updater`] rely on one file per update.
+    split_by_column_group: bool,
 
     /// The final schema of the fragment after the update.
     final_schema: Option<Schema>,
@@ -68,6 +74,23 @@ pub struct Updater {
     /// A live output row that can supply fixed-width values for later blank-only
     /// batches. This keeps trailing deleted runs bounded without inventing values.
     blank_source: Option<RecordBatch>,
+}
+
+/// One output file of a multi-group column backfill.
+struct ColumnGroupWriter {
+    /// Positions of this group's columns in the new-column batch.
+    indices: Vec<usize>,
+    schema: Schema,
+    writer: Option<Box<dyn GenericWriter>>,
+    seeds: SeedCollector,
+}
+
+/// A group file's schema and the positions of its columns in the batch.
+type ColumnGroupPart = (Schema, Vec<usize>);
+
+/// Whether `field` or one of its descendants is a blob column.
+fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
+    field.is_blob() || field.children.iter().any(field_contains_blob)
 }
 
 impl Updater {
@@ -156,6 +179,8 @@ impl Updater {
             prefetched_input: None,
             writer: None,
             seeds: SeedCollector::disabled(),
+            group_writers: None,
+            split_by_column_group: false,
             write_schema,
             final_schema,
             allow_external_blob_outside_bases: false,
@@ -256,7 +281,123 @@ impl Updater {
         self.allow_external_blob_outside_bases = true;
     }
 
+    /// Split a multi-column backfill into one output file per column group.
+    ///
+    /// `add_columns` enables this; other callers keep the one-file-per-update
+    /// contract they rely on.
+    pub(super) fn enable_column_group_splits(&mut self) {
+        self.split_by_column_group = true;
+    }
+
+    /// Split the new-column schema into one output file per column group.
+    ///
+    /// Returns `None` when splitting is disabled, the dataset has no persisted
+    /// groups, all new columns land in one group, or a blob column is involved
+    /// (blob files stay in the root, so the single-file path is kept).
+    fn column_group_parts(&self, write_schema: &Schema) -> Result<Option<Vec<ColumnGroupPart>>> {
+        if !self.split_by_column_group {
+            return Ok(None);
+        }
+        let manifest = self.fragment.dataset().manifest();
+        let Some(pack_size) = manifest.column_groups_pack_size()? else {
+            return Ok(None);
+        };
+        if manifest.column_manifests.is_empty() || write_schema.fields.is_empty() {
+            return Ok(None);
+        }
+        if write_schema.fields.iter().any(field_contains_blob) {
+            return Ok(None);
+        }
+        let new_fields: Vec<i32> = write_schema.fields.iter().map(|field| field.id).collect();
+        let groups = manifest.planned_column_groups(pack_size, &new_fields)?;
+        if groups.len() < 2 {
+            return Ok(None);
+        }
+        let mut field_to_group: std::collections::HashMap<i32, usize> =
+            std::collections::HashMap::new();
+        for (index, group) in groups.iter().enumerate() {
+            for field in group {
+                field_to_group.insert(*field, index);
+            }
+        }
+        let mut buckets: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (position, field) in write_schema.fields.iter().enumerate() {
+            let Some(group) = field_to_group.get(&field.id) else {
+                return Ok(None);
+            };
+            buckets.entry(*group).or_default().push(position);
+        }
+        if buckets.len() < 2 {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(buckets.len());
+        for indices in buckets.into_values() {
+            let ids: Vec<i32> = indices
+                .iter()
+                .map(|position| write_schema.fields[*position].id)
+                .collect();
+            parts.push((write_schema.project_by_ids(&ids, true), indices));
+        }
+        Ok(Some(parts))
+    }
+
     async fn write_batches(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        // The data file writer and the seed collector must see the same
+        // representation: a Utf8View or BinaryView input is stored as its
+        // classic offset type, and the writer's own conversion never reaches
+        // the caller's batch, so normalize once here for both.
+        let batches = batches
+            .iter()
+            .map(|batch| SchemaAdapter::new(batch.schema()).to_physical_batch(batch.clone()))
+            .collect::<Result<Vec<_>>>()?;
+
+        if let Some(group_writers) = self.group_writers.as_mut() {
+            let dataset = self.fragment.dataset();
+            for group in group_writers.iter_mut() {
+                if group.writer.is_none() {
+                    group.seeds = SeedCollector::for_write(
+                        self.write_version,
+                        Some(dataset),
+                        &group.schema,
+                        true,
+                    )
+                    .await?;
+                    group.writer = Some(
+                        versions::open_update_writer(
+                            self.write_version,
+                            dataset,
+                            &group.schema,
+                            self.allow_external_blob_outside_bases,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            for group in group_writers.iter_mut() {
+                let projected = batches
+                    .iter()
+                    .map(|batch| {
+                        batch.project(&group.indices).map_err(|error| {
+                            Error::internal(format!(
+                                "Fragment Updater: cannot project a column group: {error}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                group
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| Error::internal("Fragment Updater: missing group writer"))?
+                    .write(&projected)
+                    .await?;
+                projected
+                    .iter()
+                    .try_for_each(|batch| group.seeds.observe(batch))?;
+            }
+            return Ok(());
+        }
+
         if self.writer.is_none() {
             let write_schema = self
                 .write_schema
@@ -273,14 +414,6 @@ impl Updater {
             self.writer = Some(self.new_writer(write_schema).await?);
         }
 
-        // The data file writer and the seed collector must see the same
-        // representation: a Utf8View or BinaryView input is stored as its
-        // classic offset type, and the writer's own conversion never reaches
-        // the caller's batch, so normalize once here for both.
-        let batches = batches
-            .iter()
-            .map(|batch| SchemaAdapter::new(batch.schema()).to_physical_batch(batch.clone()))
-            .collect::<Result<Vec<_>>>()?;
         self.writer
             .as_mut()
             .ok_or_else(|| Error::internal("Fragment Updater: missing writer"))?
@@ -388,6 +521,24 @@ impl Updater {
             .as_ref()
             .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))?
             .clone();
+
+        // A backfill that adds columns from several groups writes one file per
+        // group, so no file spans groups and the storage split can place every
+        // file in its group instead of leaving it in the root.
+        if self.writer.is_none() && self.group_writers.is_none() {
+            let parts = self.column_group_parts(&write_schema)?;
+            self.group_writers = parts.map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|(schema, indices)| ColumnGroupWriter {
+                        indices,
+                        schema,
+                        writer: None,
+                        seeds: SeedCollector::default(),
+                    })
+                    .collect()
+            });
+        }
 
         // Add back deletions that belong to this input batch. Blanks deferred by
         // earlier empty batches are emitted separately below so each write stays
@@ -533,7 +684,41 @@ impl Updater {
         // of stream while blanks were still owed.
         self.finished = true;
 
-        if let Some(writer) = self.writer.as_mut() {
+        if let Some(mut group_writers) = self.group_writers.take() {
+            let object_store = self.fragment.dataset().object_store.clone();
+            let base = self.fragment.dataset().base.clone();
+            let fragment_id = self.fragment.id() as u64;
+            let mut finished: Vec<DataFile> = Vec::with_capacity(group_writers.len());
+            for group in group_writers.iter_mut() {
+                let Some(mut writer) = group.writer.take() else {
+                    continue;
+                };
+                if let Err(error) = group.seeds.flush(writer.as_mut()).await {
+                    Self::cleanup_written_files(
+                        object_store.clone(),
+                        base.clone(),
+                        fragment_id,
+                        std::mem::take(&mut finished),
+                    )
+                    .await;
+                    return Err(error);
+                }
+                match writer.finish().await {
+                    Ok((_, data_file)) => finished.push(data_file),
+                    Err(error) => {
+                        Self::cleanup_written_files(
+                            object_store.clone(),
+                            base.clone(),
+                            fragment_id,
+                            std::mem::take(&mut finished),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
+            }
+            self.fragment.metadata.files.extend(finished);
+        } else if let Some(writer) = self.writer.as_mut() {
             self.seeds.flush(writer.as_mut()).await?;
             let (_, data_file) = writer.finish().await?;
             self.fragment.metadata.files.push(data_file);
@@ -546,8 +731,54 @@ impl Updater {
         Ok(self.fragment.metadata().clone())
     }
 
+    /// Remove data files a multi-group finish wrote before it failed.
+    async fn cleanup_written_files(
+        object_store: std::sync::Arc<lance_io::object_store::ObjectStore>,
+        base: object_store::path::Path,
+        fragment_id: u64,
+        files: Vec<DataFile>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let mut fragment = Fragment::new(fragment_id);
+        fragment.files = files;
+        cleanup_data_fragments(&object_store, &base, None, &[fragment]).await;
+    }
+
     /// Clean up any data file and blob sidecars created by the current unfinished writer.
     pub(super) async fn cleanup_unfinished_writer(&mut self) {
+        if let Some(group_writers) = self.group_writers.take() {
+            let mut fragment = Fragment::new(self.fragment.id() as u64);
+            for group in group_writers {
+                let Some(writer) = group.writer else {
+                    continue;
+                };
+                let (path, base_id) = writer.data_file_path();
+                let path = path.to_string();
+                drop(writer);
+                if !path.is_empty() {
+                    fragment.files.push(DataFile::new(
+                        path,
+                        vec![],
+                        vec![],
+                        self.write_version,
+                        None,
+                        base_id,
+                    ));
+                }
+            }
+            if !fragment.files.is_empty() {
+                cleanup_data_fragments(
+                    &self.dataset().object_store,
+                    &self.dataset().base,
+                    None,
+                    &[fragment],
+                )
+                .await;
+            }
+            return;
+        }
         let Some(writer) = self.writer.take() else {
             return;
         };

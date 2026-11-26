@@ -920,6 +920,9 @@ async fn add_columns_impl(
                 return Err(e);
             }
         };
+        // New columns that land in several column groups go into one file per
+        // group, so no file spans groups and none falls back to the root.
+        updater.enable_column_group_splits();
         let fragment_result = async {
             let mut batch_index = 0;
             // TODO: the structure of the updater prevents batch-level parallelism here,
@@ -1033,6 +1036,7 @@ async fn add_columns_from_stream(
                 return Err(e);
             }
         };
+        updater.enable_column_group_splits();
         let result: Result<Fragment> = async {
             while let Some(batch) = updater.next().await? {
                 debug_assert_eq!(batch.num_columns(), 1);

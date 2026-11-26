@@ -584,6 +584,62 @@ async fn add_column_reuses_unchanged_group_objects() {
 }
 
 #[tokio::test]
+async fn batch_add_columns_writes_one_file_per_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // Eight base columns fill one group; the next sixteen columns form two
+    // more groups of eight.
+    let mut dataset = build_sized(uri, true, 8, 0, FRAGMENTS).await;
+    let expected = single_column_values(&dataset, "col_0").await;
+
+    let expressions = (0..16)
+        .map(|index| (format!("batch_{index:02}"), "col_0".to_string()))
+        .collect::<Vec<_>>();
+    dataset
+        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .await
+        .unwrap();
+
+    let refs = dataset.manifest().column_manifests.clone();
+    assert_eq!(refs.len(), 3, "base group plus two batch groups");
+    for reference in &refs {
+        assert_eq!(reference.field_ids.len(), 8);
+    }
+
+    // The sixteen new columns span two groups. A single file would span both
+    // and stay in the root; the writer must emit one file per group instead.
+    let fragment = &dataset.manifest().fragments[0];
+    assert_eq!(
+        fragment.files.len(),
+        3,
+        "one base file plus one file per batch group"
+    );
+    for file in &fragment.files {
+        let matching = refs
+            .iter()
+            .filter(|reference| {
+                file.fields
+                    .iter()
+                    .all(|field| reference.field_ids.contains(field))
+            })
+            .count();
+        assert_eq!(matching, 1, "each file must belong to exactly one group");
+    }
+    // Every batch column lands in one of those files.
+    for index in [0usize, 7, 8, 15] {
+        assert_eq!(
+            single_column_values(&dataset, &format!("batch_{index:02}")).await,
+            expected
+        );
+    }
+
+    // Reopening reassembles the split files.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "batch_15").await, expected);
+    assert_eq!(reopened.manifest().column_manifests.len(), 3);
+}
+
+#[tokio::test]
 async fn delete_and_drop_on_grouped_dataset_keep_refs() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
