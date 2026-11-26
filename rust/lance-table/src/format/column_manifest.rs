@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
@@ -28,6 +28,11 @@ pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
 /// Manifest-config key that enables column groups and sets the target number of
 /// top-level fields per packed group.
 pub const COLUMN_GROUPS_PACK_SIZE_KEY: &str = "lance.column_groups.pack_size";
+
+/// Manifest-config key that moves field definitions out of the root manifest
+/// and into the column-group objects, leaving an ordered top-level field
+/// directory in the root. Only meaningful with column groups enabled.
+pub const COLUMN_GROUPS_SHARD_SCHEMA_KEY: &str = "lance.column_groups.shard_schema";
 
 /// Default packing when a dataset already has group refs but the config key is
 /// absent (for example a dataset written by a newer client that later removed
@@ -124,6 +129,10 @@ pub struct ColumnManifest {
     /// One entry per fragment that has files for this group, ordered by
     /// fragment id.
     pub fragments: Vec<ColumnFragmentData>,
+    /// Definitions of this group's top-level fields and their descendants when
+    /// the root omits the schema (schema sharding). Empty for the legacy
+    /// layout, where the root carries the full schema.
+    pub fields: Vec<Field>,
 }
 
 impl ColumnManifest {
@@ -160,6 +169,15 @@ impl ColumnManifest {
                 }
             }
         }
+        if !self.fields.is_empty() {
+            let top_level: HashSet<i32> = self.fields.iter().map(|field| field.id).collect();
+            if top_level != fields {
+                return Err(Error::invalid_input(format!(
+                    "column manifest {} carries field definitions {:?} that do not match its field ids {:?}",
+                    self.group_id, top_level, self.field_ids
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -170,6 +188,7 @@ impl From<&ColumnManifest> for pb::ColumnManifest {
             group_id: m.group_id,
             field_ids: m.field_ids.clone(),
             fragments: m.fragments.iter().map(Into::into).collect(),
+            fields: m.fields.iter().map(Into::into).collect(),
         }
     }
 }
@@ -178,6 +197,15 @@ impl TryFrom<pb::ColumnManifest> for ColumnManifest {
     type Error = Error;
 
     fn try_from(p: pb::ColumnManifest) -> Result<Self> {
+        let fields = if p.fields.is_empty() {
+            Vec::new()
+        } else {
+            let schema = Schema::try_from(lance_file::datatypes::FieldsWithMeta {
+                fields: lance_file::datatypes::Fields(p.fields),
+                metadata: Default::default(),
+            })?;
+            schema.fields
+        };
         let manifest = Self {
             group_id: p.group_id,
             field_ids: p.field_ids,
@@ -186,6 +214,7 @@ impl TryFrom<pb::ColumnManifest> for ColumnManifest {
                 .into_iter()
                 .map(ColumnFragmentData::try_from)
                 .collect::<Result<Vec<_>>>()?,
+            fields,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -221,6 +250,28 @@ impl Manifest {
             )));
         }
         Ok(Some(pack_size))
+    }
+
+    /// Whether the root manifest omits `fields` and carries only the top-level
+    /// field directory, with field definitions in the column-group objects.
+    pub fn column_groups_shard_schema(&self) -> bool {
+        self.config
+            .get(COLUMN_GROUPS_SHARD_SCHEMA_KEY)
+            .is_some_and(|value| value == "true")
+            // Dictionary-encoded fields need their dictionaries populated from
+            // the manifest object; that happens before groups are assembled, so
+            // keep the full schema when any are present.
+            && !self.schema.has_dictionary_types()
+    }
+
+    /// Look up a top-level field id by name in a sharded root's directory.
+    ///
+    /// Returns `None` on the legacy layout, where `schema` is authoritative.
+    pub fn directory_field_id(&self, name: &str) -> Option<i32> {
+        self.schema_directory
+            .iter()
+            .find(|(entry_name, _)| entry_name == name)
+            .map(|(_, id)| *id)
     }
 
     /// Validate the group refs against the schema: every field id belongs to at
@@ -343,12 +394,23 @@ impl Manifest {
             .map(|field| field.id)
             .collect::<HashSet<_>>();
 
+        let shard_schema = self.column_groups_shard_schema();
         let mut models: Vec<ColumnManifest> = groups
             .iter()
             .map(|group| ColumnManifest {
                 group_id: min_field_id(group).unwrap_or(0),
                 field_ids: group.clone(),
                 fragments: Vec::new(),
+                fields: if shard_schema {
+                    self.schema
+                        .fields
+                        .iter()
+                        .filter(|field| group.contains(&field.id))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
 
@@ -392,6 +454,8 @@ impl Manifest {
             root.column_manifests.clear();
             root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
             root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
+            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
             return Ok(Some(ColumnGroupSplit {
                 root,
                 groups: Vec::new(),
@@ -461,7 +525,42 @@ impl Manifest {
         }
         let mut partial = self.clone();
         partial.fragments = Arc::new(fragments);
+        if partial.schema.fields.is_empty() && !partial.schema_directory.is_empty() {
+            partial.schema = partial.assemble_projected_schema(groups, field_ids)?;
+        }
         Ok(partial)
+    }
+
+    /// Build the schema of a projection from the loaded group manifests.
+    fn assemble_projected_schema(
+        &self,
+        groups: &[ColumnManifest],
+        field_ids: &HashSet<i32>,
+    ) -> Result<Schema> {
+        let mut fields = Vec::new();
+        for (name, id) in &self.schema_directory {
+            if !field_ids.contains(id) {
+                continue;
+            }
+            let field = Self::group_field(groups, *id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "projected field '{name}' ({id}) has no definition in the loaded column groups"
+                ))
+            })?;
+            if &field.name != name {
+                return Err(Error::invalid_input(format!(
+                    "schema directory name '{name}' does not match field {id} ('{}')",
+                    field.name
+                )));
+            }
+            fields.push(field.clone());
+        }
+        let schema = Schema {
+            fields,
+            metadata: self.schema.metadata.clone(),
+        };
+        schema.validate()?;
+        Ok(schema)
     }
 
     /// Rebuild the full in-memory manifest by merging the group files back into
@@ -471,16 +570,22 @@ impl Manifest {
     /// unchanged group objects) and is byte-for-byte equivalent, in file
     /// content, to the manifest that was split.
     pub fn reassemble_column_groups(&self, groups: &[ColumnManifest]) -> Result<Self> {
-        self.validate_column_group_refs()?;
-        if groups.len() != self.column_manifests.len() {
+        let mut root = self.clone();
+        // A sharded root carries only the top-level directory; rebuild the full
+        // schema from the group definitions before any validation touches it.
+        if root.schema.fields.is_empty() && !root.schema_directory.is_empty() {
+            root.schema = root.assemble_schema_from_groups(groups)?;
+        }
+        root.validate_column_group_refs()?;
+        if groups.len() != root.column_manifests.len() {
             return Err(Error::invalid_input(format!(
                 "expected {} column-group manifests, got {}",
-                self.column_manifests.len(),
+                root.column_manifests.len(),
                 groups.len()
             )));
         }
 
-        let mut fragments: Vec<Fragment> = self.fragments.as_ref().clone();
+        let mut fragments: Vec<Fragment> = root.fragments.as_ref().clone();
         let fragment_index: HashMap<u64, usize> = fragments
             .iter()
             .enumerate()
@@ -493,7 +598,7 @@ impl Manifest {
             .collect();
 
         for group in groups {
-            let Some(reference) = self
+            let Some(reference) = root
                 .column_manifests
                 .iter()
                 .find(|r| r.group_id == group.group_id)
@@ -534,9 +639,42 @@ impl Manifest {
             }
         }
 
-        let mut full = self.clone();
+        let mut full = root;
         full.fragments = Arc::new(fragments);
         Ok(full)
+    }
+
+    /// Definitions of `id` from the loaded group manifests.
+    fn group_field(groups: &[ColumnManifest], id: i32) -> Option<&Field> {
+        groups
+            .iter()
+            .flat_map(|group| group.fields.iter())
+            .find(|field| field.id == id)
+    }
+
+    /// Rebuild the full schema from the group manifests and the root directory.
+    fn assemble_schema_from_groups(&self, groups: &[ColumnManifest]) -> Result<Schema> {
+        let mut fields = Vec::with_capacity(self.schema_directory.len());
+        for (name, id) in &self.schema_directory {
+            let field = Self::group_field(groups, *id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "schema directory field '{name}' ({id}) has no definition in any column-group manifest"
+                ))
+            })?;
+            if &field.name != name {
+                return Err(Error::invalid_input(format!(
+                    "schema directory name '{name}' does not match field {id} ('{}')",
+                    field.name
+                )));
+            }
+            fields.push(field.clone());
+        }
+        let schema = Schema {
+            fields,
+            metadata: self.schema.metadata.clone(),
+        };
+        schema.validate()?;
+        Ok(schema)
     }
 }
 
@@ -1142,6 +1280,7 @@ mod tests {
                 fragment_id: 1,
                 files: vec![file("x.lance", &[1])],
             }],
+            fields: Vec::new(),
         };
         assert!(bad.validate().is_err());
     }

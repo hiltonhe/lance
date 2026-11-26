@@ -328,7 +328,27 @@ message Manifest {
    */
   repeated ColumnManifestRef column_manifests = 27;
 
+  /* Ordered top-level field directory used when the root manifest omits
+   * `fields` (schema sharding; see feature flag 1 << 21).
+   *
+   * Each entry names one top-level field and its id. The field definition
+   * (type, nullability, children, metadata) lives in the column-group manifest
+   * whose `field_ids` contains that id. A reader that understands this field
+   * loads the referenced group manifests, assembles the full schema, and only
+   * then uses the dataset. A reader that does not understand the flag must
+   * refuse the dataset: an empty `fields` list would otherwise look like a
+   * table with no columns.
+   */
+  repeated SchemaFieldDirectory schema_directory = 28;
+
 } // Manifest
+
+/* One top-level field of a sharded root manifest. (Unstable.)
+ */
+message SchemaFieldDirectory {
+  string name = 1;
+  int32 id = 2;
+}
 
 /* Reference from the root manifest to one column-group manifest.
  * (Unstable; see the Column-Group Manifest specification.)
@@ -362,6 +382,12 @@ message ColumnManifest {
   // One entry per table fragment that has files for this group, ordered by
   // fragment id.
   repeated ColumnFragmentData fragments = 3;
+
+  /* Definitions of this group's top-level fields and their descendants, when
+   * the root omits `fields` (schema sharding, feature flag 1 << 21). Empty for
+   * the legacy layout, where the root carries the full schema.
+   */
+  repeated lance.file.Field fields = 4;
 }
 
 /* The files of one column group within one table fragment. The fragment

@@ -1023,6 +1023,18 @@ pub struct Manifest {
     /// (feature flag 1 << 20).
     #[prost(message, repeated, tag = "27")]
     pub column_manifests: ::prost::alloc::vec::Vec<ColumnManifestRef>,
+    /// Ordered top-level field directory used when the root manifest omits
+    /// `fields` (schema sharding; see feature flag 1 << 21).
+    ///
+    /// Each entry names one top-level field and its id. The field definition
+    /// (type, nullability, children, metadata) lives in the column-group manifest
+    /// whose `field_ids` contains that id. A reader that understands this field
+    /// loads the referenced group manifests, assembles the full schema, and only
+    /// then uses the dataset. A reader that does not understand the flag must
+    /// refuse the dataset: an empty `fields` list would otherwise look like a
+    /// table with no columns.
+    #[prost(message, repeated, tag = "28")]
+    pub schema_directory: ::prost::alloc::vec::Vec<SchemaFieldDirectory>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1114,6 +1126,24 @@ impl ::prost::Name for Manifest {
         "/lance.table.Manifest".into()
     }
 }
+/// One top-level field of a sharded root manifest. (Unstable.)
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SchemaFieldDirectory {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub id: i32,
+}
+impl ::prost::Name for SchemaFieldDirectory {
+    const NAME: &'static str = "SchemaFieldDirectory";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.SchemaFieldDirectory".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.SchemaFieldDirectory".into()
+    }
+}
 /// Reference from the root manifest to one column-group manifest.
 /// (Unstable; see the Column-Group Manifest specification.)
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1157,6 +1187,11 @@ pub struct ColumnManifest {
     /// fragment id.
     #[prost(message, repeated, tag = "3")]
     pub fragments: ::prost::alloc::vec::Vec<ColumnFragmentData>,
+    /// Definitions of this group's top-level fields and their descendants, when
+    /// the root omits `fields` (schema sharding, feature flag 1 << 21). Empty for
+    /// the legacy layout, where the root carries the full schema.
+    #[prost(message, repeated, tag = "4")]
+    pub fields: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
 }
 impl ::prost::Name for ColumnManifest {
     const NAME: &'static str = "ColumnManifest";

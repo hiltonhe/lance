@@ -148,8 +148,19 @@ pub const FLAG_INLINE_DELETIONS: u64 = 1 << 19;
 /// Unstable: debug builds always understand it, release builds only when
 /// [`ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV`] is set.
 pub const FLAG_COLUMN_GROUP_MANIFEST: u64 = 1 << 20;
+/// The root manifest omits the field definitions and only carries an ordered
+/// top-level field directory; each column-group manifest carries the
+/// definitions of the fields it owns.
+///
+/// A reader that does not understand this flag would see an empty schema and
+/// likely return no columns, so it must refuse the dataset. Writers must refuse
+/// it too: a commit that wrote a full schema into the root would leave the
+/// group objects and the directory disagreeing.
+///
+/// Unstable: gated the same way as [`FLAG_COLUMN_GROUP_MANIFEST`].
+pub const FLAG_COLUMN_GROUP_SCHEMA: u64 = 1 << 21;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 21;
+pub const FLAG_UNKNOWN: u64 = 1 << 22;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -171,8 +182,9 @@ const _: () = assert!(FLAG_OBJECT_METADATA < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_ROW_ADDR_INDICES < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_COLUMN_GROUP_MANIFEST < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_COLUMN_GROUP_SCHEMA < FLAG_UNKNOWN);
 // The unknown boundary sits directly above the highest allocated bit.
-const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_MANIFEST << 1);
+const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_SCHEMA << 1);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -390,6 +402,17 @@ pub fn apply_feature_flags(
     if !manifest.column_manifests.is_empty() {
         manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
         manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        // Purely a schema-layout flag: it only changes where field
+        // definitions live, not which files hold data.
+        if manifest
+            .config
+            .get(crate::format::column_manifest::COLUMN_GROUPS_SHARD_SCHEMA_KEY)
+            .is_some_and(|value| value == "true")
+            && !manifest.schema.has_dictionary_types()
+        {
+            manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_SCHEMA;
+            manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_SCHEMA;
+        }
     }
 
     let has_spilled_row_lineage = manifest
@@ -606,6 +629,11 @@ fn supported_flags_when(
         FLAG_COLUMN_GROUP_MANIFEST,
         column_group_manifest_enabled,
     );
+    mark_supported(
+        &mut supported,
+        FLAG_COLUMN_GROUP_SCHEMA,
+        column_group_manifest_enabled,
+    );
     // Reserved, not implemented: see the flag's doc comment.
     mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
@@ -664,6 +692,18 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
             "manifest carries column manifests without setting the column-group flag in both feature words",
         ));
     }
+    let schema_reader_bit = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA != 0;
+    let schema_writer_bit = manifest.writer_feature_flags & FLAG_COLUMN_GROUP_SCHEMA != 0;
+    if schema_reader_bit != schema_writer_bit {
+        return Err(Error::invalid_input(
+            "manifest sets the column-group schema flag in only one feature word",
+        ));
+    }
+    if (schema_reader_bit || schema_writer_bit) && !has_refs {
+        return Err(Error::invalid_input(
+            "manifest sets the column-group schema flag but carries no column manifests",
+        ));
+    }
     if has_refs {
         for reference in &manifest.column_manifests {
             if reference.manifest_path.is_empty() {
@@ -673,10 +713,17 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
                 )));
             }
         }
-        crate::format::column_manifest::validate_refs(
-            &manifest.schema,
-            &manifest.column_manifests,
-        )?;
+        // A sharded root has no field definitions yet, and a projection-scoped
+        // manifest has only a subset of them; both skip this check and let
+        // `reassemble_column_groups` validate the refs against the full schema.
+        let sharded = schema_reader_bit
+            && (manifest.schema.fields.is_empty() || !manifest.schema_directory.is_empty());
+        if !sharded {
+            crate::format::column_manifest::validate_refs(
+                &manifest.schema,
+                &manifest.column_manifests,
+            )?;
+        }
     }
     Ok(())
 }
@@ -944,7 +991,8 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 21);
+        assert_eq!(FLAG_UNKNOWN, 1 << 22);
+        assert_eq!(FLAG_COLUMN_GROUP_SCHEMA, 1 << 21);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 

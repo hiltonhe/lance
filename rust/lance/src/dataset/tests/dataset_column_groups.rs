@@ -640,6 +640,156 @@ async fn batch_add_columns_writes_one_file_per_group() {
 }
 
 #[tokio::test]
+async fn sharded_schema_roundtrips_and_projects() {
+    use lance_table::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "label_17").await;
+    let schema_fields = dataset.schema().fields.len();
+    let before_len = lance_table::format::pb::Manifest::from(dataset.manifest()).encoded_len();
+
+    // The same commit that enables sharding moves the field definitions into
+    // the group objects and leaves only the ordered directory in the root.
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    let after_len = lance_table::format::pb::Manifest::from(dataset.manifest()).encoded_len();
+    println!(
+        "COLUMN_GROUP_SHARD schema_fields={schema_fields} manifest_before={before_len} \
+         manifest_after={after_len}"
+    );
+    assert!(after_len < before_len);
+
+    // The root-only view carries no schema, only the directory.
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let root = lazy.dataset().manifest();
+    assert_ne!(root.reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA, 0);
+    assert!(root.schema.fields.is_empty());
+    assert_eq!(root.schema_directory.len(), schema_fields);
+    assert!(root.directory_field_id("label_17").is_some());
+
+    // Eager open rebuilds the full schema from the group shards.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.schema().fields.len(), schema_fields);
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+
+    // Projection-scoped open loads only the projected group's schema.
+    let projected = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    assert_eq!(projected.schema().fields.len(), 1);
+    assert_eq!(
+        projected.count_rows().await.unwrap(),
+        reopened.count_rows(None).await.unwrap()
+    );
+    let projected_values = projected
+        .scan(&["label_17"])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(projected_values, expected);
+
+    // Lazy scan resolves the name through the directory, then assembles only
+    // the projected schema.
+    let lazy_values = lazy
+        .scan(&["label_17"])
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lazy_values, expected);
+
+    // A later commit keeps the root sharded and the assembled schema complete.
+    let mut reopened = Dataset::open(uri).await.unwrap();
+    reopened
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "after_shard".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let after = Dataset::open(uri).await.unwrap();
+    assert_eq!(after.schema().fields.len(), schema_fields + 1);
+    assert_eq!(
+        single_column_values(&after, "after_shard").await,
+        single_column_values(&after, "col_0").await
+    );
+    let lazy_after = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy_after.dataset().manifest().schema.fields.is_empty());
+    assert_ne!(
+        lazy_after.dataset().manifest().reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA,
+        0
+    );
+
+    // Maintenance rewrites keep the sharded layout and the assembled schema.
+    let mut compacted = Dataset::open(uri).await.unwrap();
+    compact_files(
+        &mut compacted,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let after_compact = Dataset::open(uri).await.unwrap();
+    assert_eq!(after_compact.schema().fields.len(), schema_fields + 1);
+    assert_eq!(
+        single_column_values(&after_compact, "label_17").await,
+        expected
+    );
+    let lazy_compact = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy_compact.dataset().manifest().schema.fields.is_empty());
+
+    // Dropping a column removes it from the directory and from the groups.
+    let mut after_compact = Dataset::open(uri).await.unwrap();
+    after_compact.drop_columns(&["label_00"]).await.unwrap();
+    let after_drop = Dataset::open(uri).await.unwrap();
+    assert!(after_drop.schema().field("label_00").is_none());
+    assert_eq!(after_drop.schema().fields.len(), schema_fields);
+    assert_eq!(
+        single_column_values(&after_drop, "label_17").await,
+        expected
+    );
+}
+
+#[tokio::test]
 async fn delete_and_drop_on_grouped_dataset_keep_refs() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -871,7 +1021,7 @@ async fn root_metadata_composition() {
     for (base_columns, fragments) in [(512usize, 64usize), (1024, 64)] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let dataset = build_sized(uri, true, base_columns, 32, fragments).await;
+        let mut dataset = build_sized(uri, true, base_columns, 32, fragments).await;
 
         let version = dataset.versions().await.unwrap().pop().unwrap();
         let root_object = version.manifest_size.unwrap_or(0);
@@ -948,6 +1098,55 @@ async fn root_metadata_composition() {
              root_fragments={root_fragments} root_refs={root_refs} root_files={root_files}",
             base_columns + 32
         );
+
+        // Measure the same fixture after consolidating group files, then with
+        // the field definitions sharded into the group objects. Only the
+        // 544-column case keeps the run short.
+        if base_columns == 512 {
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+            let projected_consolidated = projected
+                .dataset()
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            println!(
+                "ROOT_COMPOSITION_CONSOLIDATED columns=544 projected_open={projected_consolidated}"
+            );
+
+            dataset
+                .update_config([("lance.column_groups.shard_schema", "true")])
+                .await
+                .unwrap();
+            let version = dataset.versions().await.unwrap().pop().unwrap();
+            let root_object = version.manifest_size.unwrap_or(0);
+            let lazy = Dataset::open_lazy(uri).await.unwrap();
+            let root_pb = lance_table::format::pb::Manifest::from(lazy.dataset().manifest());
+            let root_pb_len = root_pb.encoded_len();
+            let full = Dataset::open(uri).await.unwrap();
+            let full_sharded = full.object_store.as_ref().io_stats_snapshot().read_bytes;
+            let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+            let projected_sharded = projected
+                .dataset()
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            println!(
+                "ROOT_COMPOSITION_SHARDED_CONSOLIDATED columns=544 root_object={root_object} \
+                 root_pb={root_pb_len} full_open={full_sharded} projected_open={projected_sharded}"
+            );
+        }
     }
 }
 

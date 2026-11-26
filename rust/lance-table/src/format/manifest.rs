@@ -130,6 +130,12 @@ pub struct Manifest {
     /// that do not use column groups.
     pub column_manifests: Vec<ColumnManifestRef>,
 
+    /// Ordered top-level `(name, field id)` pairs when the persisted root
+    /// omits `fields` (schema sharding); the field definitions live in the
+    /// referenced group manifests. Empty for the legacy layout, where the root
+    /// carries the full schema.
+    pub schema_directory: Vec<(String, i32)>,
+
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
     encoded_fragments: EncodedFragmentCache,
@@ -237,6 +243,7 @@ impl Manifest {
             clustering: Vec::new(),
             max_clustering_id: 0,
             column_manifests: Vec::new(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -273,6 +280,7 @@ impl Manifest {
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
             column_manifests: previous.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -362,6 +370,7 @@ impl Manifest {
             // against the clone's own base, so clone/branch of a grouped
             // dataset is refused by the higher layers until that is modeled.
             column_manifests: self.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -1196,13 +1205,19 @@ impl TryFrom<pb::Manifest> for Manifest {
             Some(format) => DataStorageFormat::try_from(format)?,
         };
 
+        let shard_schema =
+            p.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
         let schema = Schema::try_from(fields_with_meta)?;
         let column_manifests = p
             .column_manifests
             .into_iter()
             .map(ColumnManifestRef::try_from)
             .collect::<Result<Vec<_>>>()?;
-        super::column_manifest::validate_refs(&schema, &column_manifests)?;
+        // A sharded root carries no field definitions; the group manifests
+        // supply them. Refs are validated again after assembly.
+        if !shard_schema {
+            super::column_manifest::validate_refs(&schema, &column_manifests)?;
+        }
 
         Ok(Self {
             schema,
@@ -1219,6 +1234,11 @@ impl TryFrom<pb::Manifest> for Manifest {
             max_allocated_field_id: p.max_allocated_field_id,
             fragments,
             column_manifests,
+            schema_directory: p
+                .schema_directory
+                .into_iter()
+                .map(|entry| (entry.name, entry.id))
+                .collect(),
             transaction_file: if p.transaction_file.is_empty() {
                 None
             } else {
@@ -1271,9 +1291,27 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             nanos: nanos as i32,
         })
     };
+    let shard_schema = m.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
     let fields_with_meta: FieldsWithMeta = (&m.schema).into();
+    // A sharded root stores an ordered top-level directory instead of the field
+    // definitions; each group manifest carries the definitions it owns.
+    let (fields, schema_directory) = if shard_schema {
+        (
+            Vec::new(),
+            m.schema
+                .fields
+                .iter()
+                .map(|field| pb::SchemaFieldDirectory {
+                    name: field.name.clone(),
+                    id: field.id,
+                })
+                .collect(),
+        )
+    } else {
+        (fields_with_meta.fields.0, Vec::new())
+    };
     pb::Manifest {
-        fields: fields_with_meta.fields.0,
+        fields,
         schema_metadata: m
             .schema
             .metadata
@@ -1296,6 +1334,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         fragments: vec![],
         fragment_tree: None,
         column_manifests: m.column_manifests.iter().map(Into::into).collect(),
+        schema_directory,
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),
