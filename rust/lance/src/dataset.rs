@@ -199,9 +199,9 @@ use crate::dataset::index::LanceIndexStoreExt;
 pub use write::update::{UpdateBuilder, UpdateJob};
 #[allow(deprecated)]
 pub use write::{
-    AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, write_fragments,
+    AutoCleanupParams, ColumnGroupMode, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder,
+    DeleteResult, ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, write_fragments,
 };
 
 pub(crate) const INDICES_DIR: &str = "_indices";
@@ -1468,10 +1468,19 @@ impl Dataset {
             builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
         )
         .await?;
-        if params
-            .as_ref()
-            .is_some_and(|params| params.regroup_column_groups)
-        {
+        // Asking for column groups at creation also applies the width to the
+        // initial all-column files, so the table starts with real per-group
+        // files instead of one anchored group. The explicit
+        // `regroup_column_groups` flag still works on its own.
+        let apply_column_groups = params.as_ref().is_some_and(|params| {
+            params.regroup_column_groups
+                || (matches!(params.mode, WriteMode::Create)
+                    && !matches!(
+                        params.column_groups,
+                        crate::dataset::ColumnGroupMode::Disabled
+                    ))
+        });
+        if apply_column_groups {
             crate::dataset::optimize::regroup_columns(&mut dataset).await?;
         }
         Ok(dataset)

@@ -29,6 +29,62 @@ pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
 /// top-level fields per packed group.
 pub const COLUMN_GROUPS_PACK_SIZE_KEY: &str = "lance.column_groups.pack_size";
 
+/// Target number of groups for a table created without an explicit width.
+pub const DEFAULT_COLUMN_GROUPS_TARGET: usize = 16;
+/// Smallest width the default derivation will pick.
+pub const MIN_DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 8;
+/// Largest width the default derivation will pick.
+pub const MAX_DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 128;
+/// Physical-column budget used to narrow wide nested groups.
+pub const DEFAULT_COLUMN_GROUP_LEAF_BUDGET: usize = 256;
+
+/// Pick a starting `pack_size` for a newly created table.
+///
+/// The width is a power of two that targets about
+/// [`DEFAULT_COLUMN_GROUPS_TARGET`] groups, narrowed when the average
+/// top-level column expands to many physical columns (structs/lists) so a
+/// group stays near [`DEFAULT_COLUMN_GROUP_LEAF_BUDGET`] leaves. This is a
+/// heuristic: the actual groups are defined by the `field_ids` of the
+/// committed column manifests and do not change when this value is changed.
+pub fn default_column_group_pack_size(schema: &Schema) -> usize {
+    let top_level = schema.fields.len().max(1);
+    let leaves = schema
+        .fields
+        .iter()
+        .map(leaf_column_count)
+        .sum::<usize>()
+        .max(1);
+    let raw = top_level.div_ceil(DEFAULT_COLUMN_GROUPS_TARGET).max(1);
+    let target = nearest_power_of_two(raw);
+    let average_leaves = leaves.div_ceil(top_level);
+    let leaf_bound = (DEFAULT_COLUMN_GROUP_LEAF_BUDGET / average_leaves).max(1);
+    target.min(leaf_bound).clamp(
+        MIN_DEFAULT_COLUMN_GROUP_PACK_SIZE,
+        MAX_DEFAULT_COLUMN_GROUP_PACK_SIZE,
+    )
+}
+
+fn leaf_column_count(field: &Field) -> usize {
+    if field.children.is_empty() {
+        1
+    } else {
+        field.children.iter().map(leaf_column_count).sum()
+    }
+}
+
+fn nearest_power_of_two(value: usize) -> usize {
+    if value <= 1 {
+        return 1;
+    }
+    let upper = value.next_power_of_two();
+    let lower = upper / 2;
+    if value - lower <= upper - value {
+        lower
+    } else {
+        upper
+    }
+}
+
 /// Manifest-config key that moves field definitions out of the root manifest
 /// and into the column-group objects, leaving an ordered top-level field
 /// directory in the root. Only meaningful with column groups enabled.
@@ -1462,5 +1518,26 @@ mod tests {
         assert_eq!(groups.len(), 2);
         groups[1].fragments[0].files[0].path = "a.lance".to_string();
         assert!(split.root.reassemble_column_groups(&groups).is_err());
+    }
+
+    #[test]
+    fn default_pack_size_scales_with_width_and_nesting() {
+        assert_eq!(default_column_group_pack_size(&schema(64)), 8);
+        assert_eq!(default_column_group_pack_size(&schema(128)), 8);
+        assert_eq!(default_column_group_pack_size(&schema(544)), 32);
+        assert_eq!(default_column_group_pack_size(&schema(1056)), 64);
+        assert_eq!(default_column_group_pack_size(&schema(2048)), 128);
+
+        // Four physical columns per top-level field: the leaf budget narrows
+        // the 2,048-column default from 128 to 64.
+        let mut nested = schema(2048);
+        for field in &mut nested.fields {
+            field.children = (0..4)
+                .map(|idx| {
+                    Field::new_arrow(&format!("child_{idx}"), DataType::Int32, true).unwrap()
+                })
+                .collect();
+        }
+        assert_eq!(default_column_group_pack_size(&nested), 64);
     }
 }

@@ -578,6 +578,24 @@ impl Default for AutoCleanupParams {
     }
 }
 
+/// How a newly created dataset lays out its column-group manifests.
+///
+/// The chosen width is persisted as `lance.column_groups.pack_size` in the
+/// table config. Existing datasets keep their layout; this only applies to
+/// `WriteMode::Create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnGroupMode {
+    /// Do not enable column groups (the default).
+    #[default]
+    Disabled,
+    /// Derive a width from the schema at creation time. Wide tables get
+    /// wider groups; nested schemas are narrowed so a group does not expand
+    /// into too many physical columns.
+    Auto,
+    /// Use this many top-level columns per group.
+    Fixed(usize),
+}
+
 /// Dataset Write Parameters
 #[derive(Debug, Clone)]
 pub struct WriteParams {
@@ -696,6 +714,13 @@ pub struct WriteParams {
     /// once more (and one extra commit). Default is false: appends stay cheap
     /// and the caller can run [`super::Dataset::regroup_column_groups`] later.
     pub regroup_column_groups: bool,
+    /// Column-group layout for a newly created dataset.
+    ///
+    /// Ignored when appending to or overwriting an existing dataset. `Auto`
+    /// derives [`lance_table::format::column_manifest::default_column_group_pack_size`]
+    /// from the schema and persists it as the table's
+    /// `lance.column_groups.pack_size`.
+    pub column_groups: ColumnGroupMode,
 
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
@@ -772,6 +797,7 @@ impl Default for WriteParams {
             auto_cleanup: None,
             skip_auto_cleanup: false,
             regroup_column_groups: false,
+            column_groups: ColumnGroupMode::Disabled,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,

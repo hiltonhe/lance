@@ -20,7 +20,7 @@ use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
-use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
+use crate::dataset::{ColumnGroupMode, NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
@@ -637,6 +637,69 @@ async fn batch_add_columns_writes_one_file_per_group() {
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "batch_15").await, expected);
     assert_eq!(reopened.manifest().column_manifests.len(), 3);
+}
+
+#[tokio::test]
+async fn create_dataset_derives_column_group_pack_size() {
+    fn wide_batch(columns: usize) -> (RecordBatch, Arc<ArrowSchema>) {
+        let fields = (0..columns)
+            .map(|idx| ArrowField::new(format!("c{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let arrays = (0..columns)
+            .map(|idx| Arc::new(Int32Array::from(vec![idx as i32; 4])) as ArrayRef)
+            .collect::<Vec<_>>();
+        (
+            RecordBatch::try_new(schema.clone(), arrays).unwrap(),
+            schema,
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (batch, schema) = wide_batch(64);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Auto,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // 64 top-level columns target 8 groups, so the derived width is 8, and
+    // creation applies it to the initial all-column files.
+    assert_eq!(
+        dataset.manifest().column_groups_pack_size().unwrap(),
+        Some(8)
+    );
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|group| group.field_ids.len() <= 8)
+    );
+
+    let fixed_dir = tempfile::tempdir().unwrap();
+    let fixed_uri = fixed_dir.path().to_str().unwrap();
+    let (batch, schema) = wide_batch(64);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        fixed_uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Fixed(16),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dataset.manifest().column_groups_pack_size().unwrap(),
+        Some(16)
+    );
 }
 
 #[tokio::test]
