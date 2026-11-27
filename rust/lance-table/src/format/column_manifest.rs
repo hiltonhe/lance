@@ -397,6 +397,31 @@ impl Manifest {
         Ok(result)
     }
 
+    /// The existing groups, extended with fields added since the last commit
+    /// but not split down to `pack_size`.
+    ///
+    /// Maintenance passes that run on their own (compaction, update) must not
+    /// reshuffle the layout: splitting an anchored base group would multiply
+    /// the group objects and undo the consolidation they just performed. An
+    /// explicit [`Self::column_group_field_sets_for_regroup`] stays free to
+    /// split.
+    pub fn column_group_field_sets_preserving_groups(
+        &self,
+        pack_size: usize,
+    ) -> Result<Vec<Vec<i32>>> {
+        if pack_size == 0 {
+            return Err(Error::invalid_input(
+                "column group pack size must be at least 1",
+            ));
+        }
+        if !self.column_manifests.is_empty() {
+            return groups_from_refs(self, pack_size);
+        }
+        let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
+        fields.sort_unstable();
+        Ok(fields.chunks(pack_size).map(<[i32]>::to_vec).collect())
+    }
+
     /// The groups a commit that adds `new_top_level_field_ids` will use.
     ///
     /// A writer that splits a multi-column backfill into one file per group
