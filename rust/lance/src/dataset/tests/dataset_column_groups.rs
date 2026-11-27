@@ -9,7 +9,8 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StructArray};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use prost::Message;
@@ -882,6 +883,262 @@ async fn sharded_schema_preserves_struct_columns() {
 
     let lazy = Dataset::open_lazy(uri).await.unwrap();
     assert!(lazy.dataset().manifest().directory_field_id("s").is_some());
+}
+
+fn nested_schema() -> ArrowSchema {
+    ArrowSchema::new(vec![
+        ArrowField::new("c0", DataType::Int32, true),
+        ArrowField::new("c1", DataType::Int32, true),
+        ArrowField::new(
+            "s",
+            DataType::Struct(arrow_schema::Fields::from(vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("b", DataType::Int32, true),
+            ])),
+            true,
+        ),
+        ArrowField::new(
+            "l",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+            true,
+        ),
+    ])
+}
+
+fn nested_batch(rows: usize) -> RecordBatch {
+    let schema = Arc::new(nested_schema());
+    let c0: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+    let c1: ArrayRef = Arc::new(Int32Array::from_iter_values(
+        (0..rows as i32).map(|v| v * 10),
+    ));
+    let a = Int32Array::from_iter_values((0..rows as i32).map(|v| v * 2));
+    let b = Int32Array::from_iter_values((0..rows as i32).map(|v| v * 3));
+    let s = StructArray::new(
+        arrow_schema::Fields::from(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]),
+        vec![Arc::new(a) as ArrayRef, Arc::new(b) as ArrayRef],
+        None,
+    );
+    let values = Arc::new(Int32Array::from_iter_values(0..(rows * 2) as i32)) as ArrayRef;
+    let l = ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat(2).take(rows)),
+        values,
+        None,
+    );
+    RecordBatch::try_new(schema, vec![c0, c1, Arc::new(s), Arc::new(l)]).unwrap()
+}
+
+async fn write_nested(uri: &str, column_groups: ColumnGroupMode) -> Dataset {
+    let batch = nested_batch(ROWS * 4);
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+fn assert_same_batches(actual: &RecordBatch, expected: &RecordBatch) {
+    assert_eq!(actual.num_rows(), expected.num_rows());
+    assert_eq!(actual.num_columns(), expected.num_columns());
+    for (actual, expected) in actual.columns().iter().zip(expected.columns()) {
+        assert_eq!(actual.to_data(), expected.to_data());
+    }
+}
+
+#[tokio::test]
+async fn create_with_nested_schema_groups_the_nested_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_nested(uri, ColumnGroupMode::Fixed(2)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    drop(dataset);
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let manifest = reopened.manifest();
+    assert!(!manifest.column_manifests.is_empty());
+    assert_eq!(reopened.schema().field("s").unwrap().children.len(), 2);
+
+    // Every top-level field, nested ones included, belongs to exactly one group.
+    let mut grouped: Vec<i32> = manifest
+        .column_manifests
+        .iter()
+        .flat_map(|reference| reference.field_ids.iter().copied())
+        .collect();
+    grouped.sort_unstable();
+    let mut top_level: Vec<i32> = reopened
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.id)
+        .collect();
+    top_level.sort_unstable();
+    assert_eq!(grouped, top_level);
+    assert!(
+        manifest
+            .column_manifests
+            .iter()
+            .all(|reference| reference.field_ids.len() <= 2),
+        "the fixed width should cap each group"
+    );
+
+    // The initial write is one file per fragment covering every column, so
+    // nothing may stay in the persisted root once groups are derived from the
+    // files. `open_lazy` exposes the root without reassembling the groups.
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let root = lazy.dataset().manifest();
+    assert!(
+        root.fragments
+            .iter()
+            .all(|fragment| fragment.files.is_empty()),
+        "nested columns must move into their groups, not stay in the root"
+    );
+    assert_eq!(root.column_manifests.len(), 2);
+
+    let actual = reopened.scan().try_into_batch().await.unwrap();
+    assert_same_batches(&actual, &expected);
+
+    // A projection of the struct reads the struct's group only.
+    let projected = ProjectedDataset::open(uri, &["s"]).await.unwrap();
+    let batch = projected
+        .scan(&["s"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.column(0).to_data(), expected.column(2).to_data());
+}
+
+#[tokio::test]
+async fn sharded_nested_table_reopens_and_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_nested(uri, ColumnGroupMode::Fixed(2)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    drop(dataset);
+
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    // Commit once more so the storage split writes the sharded root.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("c2".to_string(), "c0 + 1".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let struct_field = reopened.schema().field("s").expect("struct column");
+    assert_eq!(struct_field.children.len(), 2);
+    assert!(reopened.schema().field("l").is_some());
+
+    let manifest = reopened.manifest();
+    assert!(!manifest.column_manifests.is_empty());
+    // The sharded root carries one directory entry per top-level field.
+    assert_eq!(
+        manifest.schema_directory.len(),
+        reopened.schema().fields.len()
+    );
+    assert!(
+        manifest
+            .schema_directory
+            .iter()
+            .any(|(name, _)| name == "s")
+    );
+
+    let actual = reopened
+        .scan()
+        .project(&["c0", "c1", "s", "l"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_same_batches(&actual, &expected);
+}
+
+#[tokio::test]
+async fn compact_files_consolidates_nested_column_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_nested(uri, ColumnGroupMode::Fixed(4)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    // Two struct backfills land in the same new group, so that group ends with
+    // two files per fragment until compaction merges them.
+    for column in ["s2", "s3"] {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    column.to_string(),
+                    "named_struct('a', c0, 'b', c1)".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(files_before, 3, "two add_columns append one file each");
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            max_data_files_per_column_group: Some(2),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.files_removed > 0,
+        "the nested group was consolidated"
+    );
+
+    let group_count = dataset.manifest().column_manifests.len();
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == group_count),
+        "each fragment should hold one file per column group"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.schema().field("s2").unwrap().children.len(), 2);
+    let actual = reopened
+        .scan()
+        .project(&["c0", "c1", "s", "l"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_same_batches(&actual, &expected);
 }
 
 #[tokio::test]

@@ -185,15 +185,23 @@ pub struct ColumnManifest {
     /// One entry per fragment that has files for this group, ordered by
     /// fragment id.
     pub fragments: Vec<ColumnFragmentData>,
-    /// Definitions of this group's top-level fields and their descendants when
-    /// the root omits the schema (schema sharding). Empty for the legacy
-    /// layout, where the root carries the full schema.
+    /// Definitions of this group's top-level fields and their descendants.
+    ///
+    /// Present when the root omits the schema (schema sharding) or when the
+    /// group owns a struct or list, whose files store leaf column ids that
+    /// cannot be resolved to the group without the definitions. Empty for a
+    /// flat group in the legacy layout, where the root carries the schema.
     pub fields: Vec<Field>,
 }
 
 impl ColumnManifest {
     /// Structural validation: field ids present, fragments strictly ordered by
     /// id, and every file covers only this group's fields.
+    ///
+    /// A file records physical column ids, so when the group carries its field
+    /// definitions they are resolved to the owning top-level field first. The
+    /// legacy layout (definitions in the root) only groups flat columns, whose
+    /// ids are already top-level.
     pub fn validate(&self) -> Result<()> {
         if self.field_ids.is_empty() {
             return Err(Error::invalid_input(
@@ -215,13 +223,26 @@ impl ColumnManifest {
             }
         }
         let fields: HashSet<i32> = self.field_ids.iter().copied().collect();
+        let owners = (!self.fields.is_empty()).then(|| top_level_owner_map(&self.fields));
         for fragment in &self.fragments {
             for file in &fragment.files {
-                if !file.fields.iter().all(|f| fields.contains(f)) {
-                    return Err(Error::invalid_input(format!(
-                        "file '{}' covers fields {:?} outside column group {}",
-                        file.path, file.fields, self.group_id
-                    )));
+                for field in file.fields.iter() {
+                    let owner = match &owners {
+                        Some(owners) => *owners.get(field).ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "file '{}' covers field {field}, which is not defined in column \
+                                 group {}",
+                                file.path, self.group_id
+                            ))
+                        })?,
+                        None => *field,
+                    };
+                    if !fields.contains(&owner) {
+                        return Err(Error::invalid_input(format!(
+                            "file '{}' covers fields {:?} outside column group {}",
+                            file.path, file.fields, self.group_id
+                        )));
+                    }
                 }
             }
         }
@@ -457,14 +478,28 @@ impl Manifest {
             .map(|field| field.id)
             .collect::<HashSet<_>>();
 
+        let owners = top_level_owner_map(&self.schema.fields);
+
         let shard_schema = self.column_groups_shard_schema();
+        // A group that owns a struct or list stores leaf column ids in its
+        // files. Carry its field definitions either way so the group manifest
+        // can resolve those ids without the root schema.
+        let nested_top_level: HashSet<i32> = self
+            .schema
+            .fields
+            .iter()
+            .filter(|field| !field.children.is_empty())
+            .map(|field| field.id)
+            .collect();
+        let carry_definitions =
+            |group: &Vec<i32>| shard_schema || group.iter().any(|id| nested_top_level.contains(id));
         let mut models: Vec<ColumnManifest> = groups
             .iter()
             .map(|group| ColumnManifest {
                 group_id: min_field_id(group).unwrap_or(0),
                 field_ids: group.clone(),
                 fragments: Vec::new(),
-                fields: if shard_schema {
+                fields: if carry_definitions(group) {
                     self.schema
                         .fields
                         .iter()
@@ -483,11 +518,17 @@ impl Manifest {
             let mut per_group: HashMap<usize, Vec<DataFile>> = HashMap::new();
             let mut root_files = Vec::with_capacity(fragment.files.len());
             for file in &fragment.files {
-                if file.fields.iter().any(|field| blob_fields.contains(field)) {
+                // Blob sidecars are not repackable, and a file covering a
+                // top-level nested field inherits that field's blob status.
+                let Some(tops) = file_top_level_fields(file, &owners) else {
+                    root_files.push(file.clone());
+                    continue;
+                };
+                if tops.iter().any(|field| blob_fields.contains(field)) {
                     root_files.push(file.clone());
                     continue;
                 }
-                match group_of_file(file, &field_to_group) {
+                match group_of_file(file, &field_to_group, &owners) {
                     Some(group_idx) => {
                         per_group.entry(group_idx).or_default().push(file.clone());
                         moved_files += 1;
@@ -560,12 +601,29 @@ impl Manifest {
         groups: &[ColumnManifest],
         field_ids: &HashSet<i32>,
     ) -> Result<Self> {
+        // Resolve physical column ids to their top-level owner: a struct or
+        // list file carries leaf ids, not the projected field id. A sharded
+        // root has no schema of its own, so the loaded groups supply it.
+        let owners = if self.schema.fields.is_empty() {
+            let mut owners = HashMap::new();
+            for group in groups {
+                owners.extend(top_level_owner_map(&group.fields));
+            }
+            owners
+        } else {
+            top_level_owner_map(&self.schema.fields)
+        };
+        let serves_projection = |file: &DataFile| {
+            file_known_top_level_fields(file, &owners)
+                .iter()
+                .any(|field| field_ids.contains(field))
+        };
         let mut fragments: Vec<Fragment> = Vec::with_capacity(self.fragments.len());
         for previous in self.fragments.iter() {
             let mut fragment = previous.clone();
             let mut files = Vec::new();
             for file in &previous.files {
-                if file.fields.iter().any(|field| field_ids.contains(field)) {
+                if serves_projection(file) {
                     files.push(file.clone());
                 }
             }
@@ -575,7 +633,7 @@ impl Manifest {
                         continue;
                     }
                     for file in &data.files {
-                        if file.fields.iter().any(|field| field_ids.contains(field)) {
+                        if serves_projection(file) {
                             files.push(file.clone());
                         }
                     }
@@ -685,12 +743,6 @@ impl Manifest {
                     )));
                 };
                 for file in &fragment_data.files {
-                    if !file.fields.iter().all(|f| group.field_ids.contains(f)) {
-                        return Err(Error::invalid_input(format!(
-                            "file '{}' covers fields outside column group {}",
-                            file.path, group.group_id
-                        )));
-                    }
                     if !seen_paths.insert(file.path.clone()) {
                         return Err(Error::invalid_input(format!(
                             "data file '{}' appears more than once across the root and column groups",
@@ -820,6 +872,56 @@ fn top_level_field_ids(schema: &Schema) -> HashSet<i32> {
     schema.fields.iter().map(|field| field.id).collect()
 }
 
+/// Map every field id in `fields` to the id of the top-level field that owns it.
+///
+/// A data file records the ids of the physical columns it stores. A flat column
+/// uses its own id, but a struct or list is stored as its leaf columns, so the
+/// ids in `DataFile::fields` are descendants of the top-level field a reader
+/// projects. Column-group membership is decided on top-level fields, so every
+/// check that reads a file's field ids translates them through this map first.
+pub fn top_level_owner_map(fields: &[Field]) -> HashMap<i32, i32> {
+    fn walk(field: &Field, top: i32, owners: &mut HashMap<i32, i32>) {
+        owners.insert(field.id, top);
+        for child in &field.children {
+            walk(child, top, owners);
+        }
+    }
+    let mut owners = HashMap::new();
+    for field in fields {
+        walk(field, field.id, &mut owners);
+    }
+    owners
+}
+
+/// The distinct top-level fields a data file covers.
+///
+/// Returns `None` when the file names a field id the schema does not contain: a
+/// dropped column or spilled row lineage, both of which keep the file in the
+/// root manifest.
+pub fn file_top_level_fields(file: &DataFile, owners: &HashMap<i32, i32>) -> Option<Vec<i32>> {
+    if file.fields.iter().any(|field| !owners.contains_key(field)) {
+        return None;
+    }
+    Some(file_known_top_level_fields(file, owners))
+}
+
+/// The top-level fields a file covers, ignoring ids the schema does not know.
+///
+/// Projection filtering uses this variant: a file that mixes projected columns
+/// with a dropped column or spilled lineage must still be readable.
+fn file_known_top_level_fields(file: &DataFile, owners: &HashMap<i32, i32>) -> Vec<i32> {
+    let mut tops = HashSet::with_capacity(file.fields.len());
+    for field in file.fields.iter() {
+        if let Some(top) = owners.get(field) {
+            tops.insert(*top);
+        }
+    }
+    let mut tops = tops.into_iter().collect::<Vec<_>>();
+    // Sorted so the union-find in `initial_groups` is deterministic.
+    tops.sort_unstable();
+    tops
+}
+
 fn min_field_id(fields: &[i32]) -> Option<u32> {
     fields
         .iter()
@@ -828,11 +930,16 @@ fn min_field_id(fields: &[i32]) -> Option<u32> {
         .and_then(|field| u32::try_from(field).ok())
 }
 
-fn group_of_file(file: &DataFile, field_to_group: &HashMap<i32, usize>) -> Option<usize> {
-    let mut fields = file.fields.iter();
-    let first = *fields.next()?;
+fn group_of_file(
+    file: &DataFile,
+    field_to_group: &HashMap<i32, usize>,
+    owners: &HashMap<i32, i32>,
+) -> Option<usize> {
+    let tops = file_top_level_fields(file, owners)?;
+    let mut tops = tops.iter();
+    let first = *tops.next()?;
     let group = *field_to_group.get(&first)?;
-    if fields.all(|field| field_to_group.get(field) == Some(&group)) {
+    if tops.all(|field| field_to_group.get(field) == Some(&group)) {
         Some(group)
     } else {
         None
@@ -846,19 +953,17 @@ fn group_of_file(file: &DataFile, field_to_group: &HashMap<i32, usize>) -> Optio
 /// valid when all of its fields belong to that group. Remaining single-column
 /// files are packed by field id.
 fn initial_groups(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>> {
-    let schema_ids = top_level_field_ids(&manifest.schema);
+    let owners = top_level_owner_map(&manifest.schema.fields);
     let mut union_find = UnionFind::default();
     let mut singles: HashSet<i32> = HashSet::new();
 
     for fragment in manifest.fragments.iter() {
         for file in &fragment.files {
-            if file.fields.is_empty() || !file.fields.iter().all(|field| schema_ids.contains(field))
-            {
-                // Unknown field ids (dropped columns, spilled lineage) stay in
-                // the root; they cannot be assigned to a schema group.
+            // Unknown field ids (dropped columns, spilled lineage) stay in the
+            // root; they cannot be assigned to a schema group.
+            let Some(fields) = file_top_level_fields(file, &owners) else {
                 continue;
-            }
-            let fields: Vec<i32> = file.fields.iter().copied().collect();
+            };
             if fields.len() == 1 {
                 singles.insert(fields[0]);
             } else {

@@ -1975,6 +1975,7 @@ impl DefaultCompactionPlanner {
                 field_to_group.insert(*field, index);
             }
         }
+        let owners = lance_table::format::top_level_owner_map(&dataset.schema().fields);
         let mut tasks = Vec::new();
         for fragment in dataset.manifest.fragments.iter() {
             if already_planned.contains(&fragment.id)
@@ -1987,7 +1988,7 @@ impl DefaultCompactionPlanner {
             // field, or a file outside the schema groups; leave it to the
             // post-commit regroup instead of rewriting it here.
             let Some(sets) =
-                super::regroup::fragment_group_sets(fragment, &field_to_group, &groups)
+                super::regroup::fragment_group_sets(fragment, &field_to_group, &groups, &owners)
             else {
                 continue;
             };
@@ -1998,8 +1999,11 @@ impl DefaultCompactionPlanner {
                         .files
                         .iter()
                         .filter(|file| {
-                            !file.fields.is_empty()
-                                && file.fields.iter().all(|field| set.contains(field))
+                            lance_table::format::file_top_level_fields(file, &owners).is_some_and(
+                                |tops| {
+                                    !tops.is_empty() && tops.iter().all(|field| set.contains(field))
+                                },
+                            )
                         })
                         .count();
                     files >= limit && files > 1

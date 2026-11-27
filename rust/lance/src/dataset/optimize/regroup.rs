@@ -14,7 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::Result;
-use lance_table::format::{ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment};
+use lance_table::format::{
+    ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment, file_top_level_fields,
+    top_level_owner_map,
+};
 
 use super::repack::execute_repack;
 use super::{
@@ -72,20 +75,24 @@ pub(super) async fn regroup_columns_with_options(
         }
     }
 
+    let owners = top_level_owner_map(&dataset.schema().fields);
     let mut planned: Vec<(Fragment, Vec<Vec<i32>>)> = Vec::new();
     for fragment in dataset.manifest.fragments.iter() {
-        let Some(file_groups) = fragment_group_sets(fragment, &field_to_group, &groups) else {
+        let Some(file_groups) = fragment_group_sets(fragment, &field_to_group, &groups, &owners)
+        else {
             continue;
         };
         if file_groups.is_empty() {
             continue;
         }
-        // Already aligned: every file lives in exactly one group.
+        // Already aligned: every file lives in exactly one group. A nested
+        // file names leaf columns, so the check resolves each file to the
+        // top-level fields it belongs to before comparing groups.
         let aligned = fragment.files.iter().all(|file| {
-            let mut file_group_ids = file
-                .fields
-                .iter()
-                .filter_map(|field| field_to_group.get(field));
+            let Some(tops) = file_top_level_fields(file, &owners) else {
+                return true;
+            };
+            let mut file_group_ids = tops.iter().filter_map(|field| field_to_group.get(field));
             let Some(first) = file_group_ids.next() else {
                 return true;
             };
@@ -178,19 +185,23 @@ pub(super) fn fragment_group_sets(
     fragment: &Fragment,
     field_to_group: &HashMap<i32, usize>,
     groups: &[Vec<i32>],
+    owners: &HashMap<i32, i32>,
 ) -> Option<Vec<Vec<i32>>> {
     if fragment.files.is_empty() {
         return None;
     }
     let mut fragment_fields: HashSet<i32> = HashSet::new();
     for file in &fragment.files {
-        for field in file.fields.iter() {
+        // Resolve the file's physical ids to top-level fields: a struct or list
+        // is stored as leaves, and a rewrite must not leave them behind.
+        let tops = file_top_level_fields(file, owners)?;
+        for field in tops {
             // Dropped columns and spilled-lineage files are not part of any
             // schema group; rewriting the fragment would leave them behind.
-            if !field_to_group.contains_key(field) {
+            if !field_to_group.contains_key(&field) {
                 return None;
             }
-            fragment_fields.insert(*field);
+            fragment_fields.insert(field);
         }
     }
     if fragment_fields.is_empty() {
