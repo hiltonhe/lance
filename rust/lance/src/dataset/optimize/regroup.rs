@@ -51,9 +51,30 @@ pub async fn regroup_columns(dataset: &mut Dataset) -> Result<Option<RegroupMetr
     regroup_columns_with_options(dataset, &options).await
 }
 
+/// Restore per-group files without changing the group width.
+///
+/// Used by maintenance that runs on its own (compaction, update repair). The
+/// explicit [`regroup_columns`] may split an oversized group; this variant
+/// keeps the persisted groups as they are so a routine compaction does not
+/// multiply the group objects behind the caller's back.
+pub(super) async fn regroup_columns_preserving_groups(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    regroup_columns_with_mode(dataset, options, false).await
+}
+
 pub(super) async fn regroup_columns_with_options(
     dataset: &mut Dataset,
     options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    regroup_columns_with_mode(dataset, options, true).await
+}
+
+async fn regroup_columns_with_mode(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+    split_oversized: bool,
 ) -> Result<Option<RegroupMetrics>> {
     let Some(pack_size) = dataset.manifest.column_groups_pack_size()?.or_else(|| {
         (!dataset.manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
@@ -61,9 +82,15 @@ pub(super) async fn regroup_columns_with_options(
         return Ok(None);
     };
 
-    let groups = dataset
-        .manifest
-        .column_group_field_sets_for_regroup(pack_size)?;
+    let groups = if split_oversized {
+        dataset
+            .manifest
+            .column_group_field_sets_for_regroup(pack_size)?
+    } else {
+        dataset
+            .manifest
+            .column_group_field_sets_preserving_groups(pack_size)?
+    };
     if groups.is_empty() {
         return Ok(None);
     }

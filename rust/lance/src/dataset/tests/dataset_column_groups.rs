@@ -1143,6 +1143,75 @@ async fn compact_files_consolidates_nested_column_groups() {
 }
 
 #[tokio::test]
+async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build_sized(uri, false, 16, 0, FRAGMENTS).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    // The first split anchors the all-column file, so the base group is wider
+    // than the requested width; only an explicit regroup may split it.
+    for column in ["e1", "e2"] {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(column.to_string(), "col_0".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let widest = |dataset: &Dataset| {
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| reference.field_ids.len())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(widest(&dataset) > 4, "the anchored base group is wider");
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            max_data_files_per_column_group: Some(2),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(metrics.files_removed > 0);
+    assert!(
+        widest(&dataset) > 4,
+        "routine compaction must not split the anchored group"
+    );
+
+    // An explicit regroup is allowed to split it down to the target width.
+    dataset.regroup_column_groups().await.unwrap().unwrap();
+    assert!(
+        widest(&dataset) <= 4,
+        "explicit regroup splits the oversized group"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let actual = reopened
+        .scan()
+        .project(&["col_0", "col_15", "e1", "e2"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual.num_rows(), expected.num_rows());
+}
+
+#[tokio::test]
 async fn all_null_columns_get_a_group_before_schema_sharding() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();

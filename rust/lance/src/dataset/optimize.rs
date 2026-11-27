@@ -115,6 +115,17 @@ pub use planning::{
 pub use regroup::{RegroupMetrics, regroup_columns};
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 
+/// Restore per-group files without changing the group width.
+///
+/// Compaction and update repair use this so routine maintenance does not split
+/// an anchored group; the explicit [`regroup_columns`] keeps that freedom.
+pub(crate) async fn regroup_columns_preserving_groups(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    regroup::regroup_columns_preserving_groups(dataset, options).await
+}
+
 /// Compacts the files in the dataset without reordering them.
 ///
 /// By default, this does a few things:
@@ -238,7 +249,7 @@ pub async fn compact_files_with_planner(
     // would either leave the file in the root or drop the column-group layout.
     // Repacking the rewritten fragments restores per-group files without moving
     // rows. This is a no-op for datasets without column groups.
-    if let Some(regroup) = regroup::regroup_columns_with_options(dataset, options).await? {
+    if let Some(regroup) = regroup::regroup_columns_preserving_groups(dataset, options).await? {
         info!(
             "Regrouped {} fragments into per-column-group files: +{} / -{} files",
             regroup.fragments, regroup.files_added, regroup.files_removed

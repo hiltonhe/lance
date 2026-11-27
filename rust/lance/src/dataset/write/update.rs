@@ -758,7 +758,11 @@ impl UpdateJob {
         // silently disables grouping for all later versions.
         let mut new_dataset = new_dataset;
         if had_column_groups && new_dataset.manifest.column_manifests.is_empty() {
-            crate::dataset::optimize::regroup_columns(&mut new_dataset).await?;
+            crate::dataset::optimize::regroup_columns_preserving_groups(
+                &mut new_dataset,
+                &crate::dataset::optimize::CompactionOptions::default(),
+            )
+            .await?;
         }
 
         Ok(UpdateResult {

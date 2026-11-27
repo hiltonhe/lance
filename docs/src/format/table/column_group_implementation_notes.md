@@ -99,7 +99,10 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
   A single call that adds columns from several groups writes one file per
   group, so no file spans groups and none falls back to the root.
-- `compaction` rewrites fragments and runs `regroup_columns` automatically.
+- `compaction` rewrites fragments and runs `regroup_columns` automatically. That
+  pass keeps the persisted group width: it only repacks files whose fields span
+  groups. Splitting an oversized (anchored) group is left to the explicit
+  `Dataset::regroup_column_groups()`, which targets the configured width.
 - `update` rewrites fragments and runs `regroup_columns` when it would otherwise
   drop the groups.
 - `append` / `overwrite` keep all-column files in the root by default. Callers
