@@ -429,11 +429,28 @@ impl Manifest {
                 "column group pack size must be at least 1",
             ));
         }
-        let groups = if self.column_manifests.is_empty() {
+        let mut groups = if self.column_manifests.is_empty() {
             initial_groups(self, pack_size)?
         } else {
             groups_from_refs(self, pack_size)?
         };
+        // A top-level field with no data file (an all-null column added as
+        // metadata) has no anchor and no single file to pack, but a sharded
+        // root still lists it in `schema_directory` and needs a group that
+        // carries its definition. Give every uncovered field a slot.
+        let covered: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let mut missing: Vec<i32> = self
+            .schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .filter(|field| !covered.contains(field))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            pack_fields_into_groups(&mut groups, &missing, pack_size);
+            groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+        }
         if groups.is_empty() {
             return Ok(None);
         }
@@ -1010,6 +1027,29 @@ fn groups_from_refs(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32
     groups_from_refs_with(manifest, pack_size, &[])
 }
 
+/// Fill groups that have room with `fields`, then open new groups for the rest.
+fn pack_fields_into_groups(groups: &mut Vec<Vec<i32>>, fields: &[i32], pack_size: usize) {
+    let mut cursor = 0usize;
+    while cursor < fields.len() {
+        let candidate = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.len() < pack_size)
+            .max_by_key(|(_, group)| min_field_id(group).unwrap_or(u32::MIN))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = candidate {
+            let room = pack_size - groups[idx].len();
+            let take = room.min(fields.len() - cursor);
+            groups[idx].extend_from_slice(&fields[cursor..cursor + take]);
+            cursor += take;
+        } else {
+            let take = pack_size.min(fields.len() - cursor);
+            groups.push(fields[cursor..cursor + take].to_vec());
+            cursor += take;
+        }
+    }
+}
+
 /// Like [`groups_from_refs`], but `extra_top_level_field_ids` count as part of
 /// the schema. Writers use this to reserve the group a new column will land in
 /// before the field is committed.
@@ -1050,26 +1090,7 @@ fn groups_from_refs_with(
         .collect();
     new_fields.sort_unstable();
 
-    let mut cursor = 0usize;
-    while cursor < new_fields.len() {
-        let candidate = groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| group.len() < pack_size)
-            .max_by_key(|(_, group)| min_field_id(group).unwrap_or(u32::MIN))
-            .map(|(idx, _)| idx);
-        if let Some(idx) = candidate {
-            let room = pack_size - groups[idx].len();
-            let take = room.min(new_fields.len() - cursor);
-            groups[idx].extend_from_slice(&new_fields[cursor..cursor + take]);
-            cursor += take;
-        } else {
-            let take = pack_size.min(new_fields.len() - cursor);
-            groups.push(new_fields[cursor..cursor + take].to_vec());
-            cursor += take;
-        }
-    }
-
+    pack_fields_into_groups(&mut groups, &new_fields, pack_size);
     groups.retain(|group| !group.is_empty());
     groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
     Ok(groups)
@@ -1164,6 +1185,41 @@ mod tests {
             .collect();
         fragments.sort();
         fragments
+    }
+
+    #[test]
+    fn split_covers_a_field_without_files() {
+        // Column 1 has no data file (an all-null column added as metadata), but
+        // a sharded root lists every top-level field in its directory, so the
+        // field needs a group that carries its definition.
+        let mut manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "1".to_string());
+        manifest.config.insert(
+            COLUMN_GROUPS_SHARD_SCHEMA_KEY.to_string(),
+            "true".to_string(),
+        );
+
+        let split = manifest.split_for_storage(1).unwrap().unwrap();
+        let mut grouped: Vec<i32> = split
+            .root
+            .column_manifests
+            .iter()
+            .flat_map(|reference| reference.field_ids.iter().copied())
+            .collect();
+        grouped.sort_unstable();
+        assert_eq!(grouped, vec![0, 1]);
+
+        let group = split
+            .groups
+            .iter()
+            .find(|group| group.field_ids.contains(&1))
+            .expect("the file-less field has a group");
+        assert_eq!(group.fields.len(), 1);
+
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.schema.fields.len(), 2);
     }
 
     #[test]

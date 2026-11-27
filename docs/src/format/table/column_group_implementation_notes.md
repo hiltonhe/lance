@@ -89,6 +89,11 @@ Flat groups keep the legacy empty-`fields` layout, so the persisted bytes of a
 flat table are unchanged. `compact_files` consolidation and `regroup` use the
 same mapping, so a nested group is merged and repacked like a flat one.
 
+Every top-level field ends up in a group, including one with no data file: an
+all-null column added as metadata has nothing to derive a group from, so the
+first split packs any field the files do not cover into the remaining room (or a
+new group). A sharded root's `schema_directory` therefore always resolves.
+
 ## Write paths
 
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.

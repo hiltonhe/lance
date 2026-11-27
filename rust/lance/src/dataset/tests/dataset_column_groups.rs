@@ -7,6 +7,7 @@
 //! split. These tests reopen the dataset (which reassembles the groups) and
 //! compare it with a plain dataset built by the same operations.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StructArray};
@@ -1139,6 +1140,74 @@ async fn compact_files_consolidates_nested_column_groups() {
         .await
         .unwrap();
     assert_same_batches(&actual, &expected);
+}
+
+#[tokio::test]
+async fn all_null_columns_get_a_group_before_schema_sharding() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, false).await;
+
+    // An all-null column is metadata-only: no fragment holds a file for it, so
+    // it cannot be derived from the physical layout.
+    let null_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "nn",
+        DataType::Int32,
+        true,
+    )]));
+    dataset
+        .add_columns(NewColumnTransform::AllNulls(null_schema), None, None)
+        .await
+        .unwrap();
+
+    // Enabling grouping and sharding in one commit takes the first-split path,
+    // where groups are derived from files: the null column has no file.
+    dataset
+        .update_config([
+            ("lance.column_groups.pack_size", "8"),
+            ("lance.column_groups.shard_schema", "true"),
+        ])
+        .await
+        .unwrap();
+    // A data commit takes the first split against the new config.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("extra".to_string(), "col_0".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let null_field = reopened.schema().field("nn").expect("null column").id;
+    let grouped: HashSet<i32> = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .flat_map(|reference| reference.field_ids.iter().copied())
+        .collect();
+    assert!(
+        grouped.contains(&null_field),
+        "every top-level field needs a group once the schema is sharded"
+    );
+
+    let batches = reopened
+        .scan()
+        .project(&["nn"])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let total: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    let nulls: usize = batches
+        .iter()
+        .map(|batch| batch.column(0).null_count())
+        .sum();
+    assert_eq!(total, nulls, "the column reads back as all nulls");
 }
 
 #[tokio::test]
