@@ -70,6 +70,25 @@ refuses the dataset.
   layout; the directory and the group definitions are rebuilt from the schema
   each commit.
 
+## Nested columns
+
+Group membership is decided on **top-level** fields: a group's `field_ids` and
+the root `schema_directory` only ever list top-level ids. Data files record
+physical column ids, so a struct or list file stores its leaf ids (`s.a`, `s.b`)
+rather than `s`. Before a file is placed, its ids are mapped to the top-level
+field that owns them:
+
+- a file covering a single top-level field moves into that field's group, even
+  when the field is a struct or list;
+- a file covering fields from several groups stays in the root, as before;
+- a file naming a dropped column or spilled lineage stays in the root.
+
+The mapping needs the field tree, so a group that owns a struct or list carries
+its field definitions (`ColumnManifest.fields`) even when schema sharding is off.
+Flat groups keep the legacy empty-`fields` layout, so the persisted bytes of a
+flat table are unchanged. `compact_files` consolidation and `regroup` use the
+same mapping, so a nested group is merged and repacked like a flat one.
+
 ## Write paths
 
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.

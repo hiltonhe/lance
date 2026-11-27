@@ -2204,6 +2204,7 @@ impl DefaultCompactionPlanner {
                 field_to_group.insert(*field, index);
             }
         }
+        let owners = lance_table::format::top_level_owner_map(&dataset.schema().fields);
         let mut tasks = Vec::new();
         for fragment in dataset.manifest.fragments.iter() {
             if already_planned.contains(&fragment.id)
@@ -2215,7 +2216,8 @@ impl DefaultCompactionPlanner {
             // `None` means the fragment has a file spanning groups, a dropped
             // field, or a file outside the schema groups; leave it to the
             // post-commit regroup instead of rewriting it here.
-            let Some(sets) = fragment_group_sets(fragment, &field_to_group, &groups) else {
+            let Some(sets) = fragment_group_sets(fragment, &field_to_group, &groups, &owners)
+            else {
                 continue;
             };
             let chosen: Vec<Vec<i32>> = sets
@@ -2225,8 +2227,11 @@ impl DefaultCompactionPlanner {
                         .files
                         .iter()
                         .filter(|file| {
-                            !file.fields.is_empty()
-                                && file.fields.iter().all(|field| set.contains(field))
+                            lance_table::format::file_top_level_fields(file, &owners).is_some_and(
+                                |tops| {
+                                    !tops.is_empty() && tops.iter().all(|field| set.contains(field))
+                                },
+                            )
                         })
                         .count();
                     files >= limit && files > 1
@@ -2250,19 +2255,23 @@ fn fragment_group_sets(
     fragment: &Fragment,
     field_to_group: &HashMap<i32, usize>,
     groups: &[Vec<i32>],
+    owners: &HashMap<i32, i32>,
 ) -> Option<Vec<Vec<i32>>> {
     if fragment.files.is_empty() {
         return None;
     }
     let mut fragment_fields: HashSet<i32> = HashSet::new();
     for file in &fragment.files {
-        for field in file.fields.iter() {
+        // Resolve the file's physical ids to top-level fields: a struct or list
+        // is stored as leaves, and a rewrite must not leave them behind.
+        let tops = lance_table::format::file_top_level_fields(file, owners)?;
+        for field in tops {
             // Dropped columns and spilled-lineage files are not part of any
             // schema group; rewriting the fragment would leave them behind.
-            if !field_to_group.contains_key(field) {
+            if !field_to_group.contains_key(&field) {
                 return None;
             }
-            fragment_fields.insert(*field);
+            fragment_fields.insert(field);
         }
     }
     if fragment_fields.is_empty() {
