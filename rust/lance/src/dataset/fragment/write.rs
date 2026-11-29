@@ -263,6 +263,9 @@ impl<'a> FragmentCreateBuilder<'a> {
             None,
             false,
             None,
+            // This builder writes ad-hoc fragments; grouped output is only
+            // produced by the dataset write path.
+            None,
         )
         .await
     }

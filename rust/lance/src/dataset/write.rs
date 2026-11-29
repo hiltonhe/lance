@@ -999,6 +999,27 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
         .collect()
 }
 
+/// Clean up a failed write, including files a grouped writer finished before a
+/// later group failed.
+async fn cleanup_failed_write(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    cleanup_bases: Option<&[TargetBaseInfo]>,
+    fragments: &[Fragment],
+    writer: &mut Option<Box<dyn FragmentWriter>>,
+) {
+    let mut owned: Vec<Fragment> = fragments.to_vec();
+    if let Some(writer) = writer.as_mut() {
+        let finished = writer.take_finished();
+        if !finished.is_empty() {
+            let mut fragment = Fragment::new(0);
+            fragment.files = finished;
+            owned.push(fragment);
+        }
+    }
+    cleanup_data_fragments(object_store, base_dir, cleanup_bases, &owned).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     dataset: Option<&Dataset>,
@@ -1015,6 +1036,7 @@ pub(super) async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     preassigned_data_file_name: Option<Arc<String>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
+    write_groups: Option<Vec<Vec<i32>>>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -1036,8 +1058,9 @@ where
         open_writer,
         target_bases_info,
         options,
+        write_groups,
     );
-    let mut writer: Option<Box<dyn GenericWriter>> = None;
+    let mut writer: Option<Box<dyn FragmentWriter>> = None;
     let mut num_rows_in_current_file = 0;
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut bytes_completed: u64 = 0;
@@ -1096,7 +1119,12 @@ where
                     reached_dictionary_limit = admission.is_full;
                 }
                 let mut reached_planned_file_boundary = false;
+                // A zero-row chunk continues before reading these, so the
+                // initializers are only there to satisfy the type checker.
+                #[allow(unused_assignments)]
                 let mut current_file_bytes = 0;
+                #[allow(unused_assignments)]
+                let mut largest_file_bytes = 0;
                 // Nothing is admitted when the next batch would overflow a dictionary of
                 // the current file; finish the file without writing.
                 if rows_to_take > 0 {
@@ -1187,11 +1215,13 @@ where
                         false
                     };
 
-                    current_file_bytes = writer
+                    let (written, largest_file) = writer
                         .as_mut()
                         .ok_or_else(|| Error::internal("Writer disappeared after writing a batch"))?
-                        .tell()
+                        .sizes()
                         .await?;
+                    current_file_bytes = written;
+                    largest_file_bytes = largest_file;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
                             bytes_written: bytes_completed + current_file_bytes,
@@ -1206,7 +1236,7 @@ where
                 } else {
                     num_rows_in_current_file >= params.max_rows_per_file
                 };
-                let reached_byte_limit = current_file_bytes >= params.max_bytes_per_file as u64;
+                let reached_byte_limit = largest_file_bytes >= params.max_bytes_per_file as u64;
 
                 if reached_row_limit || reached_byte_limit || reached_dictionary_limit {
                     if has_file_row_counts {
@@ -1236,18 +1266,34 @@ where
                     let mut w = writer.take().ok_or_else(|| {
                         Error::internal("Writer disappeared before completing a file")
                     })?;
-                    seeds.flush(w.as_mut()).await?;
-                    let (num_rows, data_file) = w.finish().await?;
-                    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                    let finished = async {
+                        w.flush_seeds(&mut seeds).await?;
+                        w.finish().await
+                    }
+                    .await;
+                    let (num_rows, data_files) = match finished {
+                        Ok(finished) => finished,
+                        Err(error) => {
+                            // Keep the writer so any file it finished can be
+                            // cleaned up by the caller.
+                            writer = Some(w);
+                            return Err(error);
+                        }
+                    };
                     debug_assert_eq!(num_rows as usize, num_rows_in_current_file);
-                    bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                    let mut file_bytes = 0u64;
+                    for data_file in &data_files {
+                        info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                        file_bytes += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                    }
+                    bytes_completed += file_bytes;
                     rows_completed += num_rows as u64;
-                    files_written += 1;
+                    files_written += data_files.len() as u32;
                     let last_fragment = fragments.last_mut().ok_or_else(|| {
                         Error::internal("Writer completed a file without a pending fragment")
                     })?;
                     last_fragment.physical_rows = Some(num_rows as usize);
-                    last_fragment.files.push(data_file);
+                    last_fragment.files.extend(data_files);
                     // Notify after pushing the data file so it's tracked for cleanup
                     // if the callback fails.
                     let completed_fragment = fragments.last().ok_or_else(|| {
@@ -1280,41 +1326,41 @@ where
     .await;
 
     if let Err(e) = loop_result {
-        // Drop the writer so its in-progress file is cleaned up (LocalWriter
-        // removes its temp file; ObjectWriter aborts the multipart upload).
-        drop(writer.take());
-        cleanup_data_fragments(
+        // Clean up files already finished, then drop the writer so its
+        // in-progress files are aborted (LocalWriter removes its temp file;
+        // ObjectWriter aborts the multipart upload).
+        cleanup_failed_write(
             &object_store,
             base_dir,
             cleanup_bases.as_deref(),
             &fragments,
+            &mut writer,
         )
         .await;
+        drop(writer.take());
         return Err(e);
     }
 
     // Complete the final writer
     if let Some(mut writer) = writer.take() {
-        if let Err(e) = seeds.flush(writer.as_mut()).await {
-            drop(writer);
-            cleanup_data_fragments(
-                &object_store,
-                base_dir,
-                cleanup_bases.as_deref(),
-                &fragments,
-            )
-            .await;
-            return Err(e);
+        let finished = async {
+            writer.flush_seeds(&mut seeds).await?;
+            writer.finish().await
         }
-        match writer.finish().await {
-            Ok((num_rows, data_file)) => {
-                info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
-                bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+        .await;
+        match finished {
+            Ok((num_rows, data_files)) => {
+                let mut file_bytes = 0u64;
+                for data_file in &data_files {
+                    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                    file_bytes += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                }
+                bytes_completed += file_bytes;
                 rows_completed += num_rows as u64;
-                files_written += 1;
+                files_written += data_files.len() as u32;
                 let last_fragment = fragments.last_mut().unwrap();
                 last_fragment.physical_rows = Some(num_rows as usize);
-                last_fragment.files.push(data_file);
+                last_fragment.files.extend(data_files);
                 // Notify after pushing the data file so it's tracked for cleanup
                 // if the callback fails.
                 if let Err(e) = params.progress.complete(last_fragment).await {
@@ -1336,14 +1382,16 @@ where
                 }
             }
             Err(e) => {
-                drop(writer);
-                cleanup_data_fragments(
+                let mut slot = Some(writer);
+                cleanup_failed_write(
                     &object_store,
                     base_dir,
                     cleanup_bases.as_deref(),
                     &fragments,
+                    &mut slot,
                 )
                 .await;
+                drop(slot);
                 return Err(e);
             }
         }
@@ -2156,6 +2204,152 @@ pub trait GenericWriter: Send {
     fn add_schema_metadata(&mut self, _key: String, _value: String) {}
 }
 
+/// Writer for one fragment: a single file, or one file per column group.
+///
+/// The outer loop in [`do_write_fragments_impl`] owns fragmentation: it decides
+/// when a fragment ends (row or byte limits) and hands every batch to this
+/// writer. A grouped write only fans each batch out to its per-group writers, so
+/// every file of a fragment shares the same rows.
+#[async_trait::async_trait]
+trait FragmentWriter: Send {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()>;
+    fn prepare_for_flush(&mut self);
+    /// Bytes written across the fragment (progress) and the largest single file
+    /// (what `max_bytes_per_file` bounds).
+    async fn sizes(&mut self) -> Result<(u64, u64)>;
+    /// Embed the pending index seeds in the file(s) that own their columns.
+    async fn flush_seeds(&mut self, seeds: &mut seeds::SeedCollector) -> Result<()>;
+    /// Finish every file of the fragment; all report the same row count.
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)>;
+    /// Files finished before a later one failed, so the caller can clean them up.
+    fn take_finished(&mut self) -> Vec<DataFile>;
+}
+
+/// [`FragmentWriter`] for a write that produces one file per fragment.
+struct SingleFragmentWriter {
+    inner: Box<dyn GenericWriter>,
+}
+
+#[async_trait::async_trait]
+impl FragmentWriter for SingleFragmentWriter {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        self.inner.write(batches).await
+    }
+    fn prepare_for_flush(&mut self) {
+        self.inner.prepare_for_flush();
+    }
+    async fn sizes(&mut self) -> Result<(u64, u64)> {
+        let bytes = self.inner.tell().await?;
+        Ok((bytes, bytes))
+    }
+    async fn flush_seeds(&mut self, seeds: &mut seeds::SeedCollector) -> Result<()> {
+        seeds.flush(self.inner.as_mut()).await
+    }
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)> {
+        let (num_rows, data_file) = self.inner.finish().await?;
+        Ok((num_rows, vec![data_file]))
+    }
+    fn take_finished(&mut self) -> Vec<DataFile> {
+        Vec::new()
+    }
+}
+
+/// One file of a grouped fragment.
+struct GroupFileWriter {
+    /// Positions of this group's top-level fields in the batch handed to the
+    /// fragment writer.
+    column_indices: Vec<usize>,
+    /// Their names, used to route index seeds to the file that stores them.
+    column_names: HashSet<String>,
+    writer: Box<dyn GenericWriter>,
+}
+
+/// [`FragmentWriter`] that writes one file per column group.
+struct GroupedFragmentWriter {
+    files: Vec<GroupFileWriter>,
+    /// Files finished before a later group failed, for the caller to delete.
+    finished: Vec<DataFile>,
+}
+
+fn project_batch(batch: &RecordBatch, column_indices: &[usize]) -> Result<RecordBatch> {
+    if column_indices.len() == batch.num_columns() {
+        return Ok(batch.clone());
+    }
+    batch
+        .project(column_indices)
+        .map_err(|error| Error::internal(format!("projecting a column group: {error}")))
+}
+
+#[async_trait::async_trait]
+impl FragmentWriter for GroupedFragmentWriter {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        for file in self.files.iter_mut() {
+            let projected = batches
+                .iter()
+                .map(|batch| project_batch(batch, &file.column_indices))
+                .collect::<Result<Vec<_>>>()?;
+            file.writer.write(&projected).await?;
+        }
+        Ok(())
+    }
+    fn prepare_for_flush(&mut self) {
+        for file in self.files.iter_mut() {
+            file.writer.prepare_for_flush();
+        }
+    }
+    async fn sizes(&mut self) -> Result<(u64, u64)> {
+        let mut total = 0u64;
+        let mut largest = 0u64;
+        for file in self.files.iter_mut() {
+            let bytes = file.writer.tell().await?;
+            total += bytes;
+            largest = largest.max(bytes);
+        }
+        Ok((total, largest))
+    }
+    async fn flush_seeds(&mut self, seeds: &mut seeds::SeedCollector) -> Result<()> {
+        for file in self.files.iter_mut() {
+            seeds
+                .flush_columns(file.writer.as_mut(), &file.column_names)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)> {
+        let mut data_files = Vec::with_capacity(self.files.len());
+        let mut num_rows: Option<u32> = None;
+        for file in self.files.iter_mut() {
+            match file.writer.finish().await {
+                Ok((file_rows, data_file)) => {
+                    if let Some(rows) = num_rows {
+                        if rows != file_rows {
+                            data_files.push(data_file);
+                            self.finished = data_files;
+                            return Err(Error::internal(format!(
+                                "column-group files of one fragment disagree on row count: \
+                                 {rows} vs {file_rows}"
+                            )));
+                        }
+                    } else {
+                        num_rows = Some(file_rows);
+                    }
+                    data_files.push(data_file);
+                }
+                Err(error) => {
+                    // Keep the files that did finish so the caller can delete
+                    // them; the rest abort when the writer is dropped.
+                    self.finished = data_files;
+                    return Err(error);
+                }
+            }
+        }
+        Ok((num_rows.unwrap_or_default(), data_files))
+    }
+    fn take_finished(&mut self) -> Vec<DataFile> {
+        std::mem::take(&mut self.finished)
+    }
+}
+
 struct V1WriterAdapter<M>
 where
     M: V1ManifestProvider + Send + Sync,
@@ -2652,6 +2846,8 @@ struct WriterGenerator<OpenWriter> {
     /// Options every writer starts from; `add_data_dir` and `base_id` follow
     /// the selected base.
     options: WriterOptions,
+    /// Column groups to write as separate files, one per group.
+    write_groups: Option<Vec<Vec<i32>>>,
     writers_created: AtomicUsize,
     /// Counter for round-robin selection
     next_base_index: AtomicUsize,
@@ -2669,6 +2865,7 @@ where
         open_writer: OpenWriter,
         target_bases_info: Option<Vec<TargetBaseInfo>>,
         options: WriterOptions,
+        write_groups: Option<Vec<Vec<i32>>>,
     ) -> Self {
         Self {
             object_store,
@@ -2677,6 +2874,7 @@ where
             open_writer,
             target_bases_info,
             options,
+            write_groups,
             writers_created: AtomicUsize::new(0),
             next_base_index: AtomicUsize::new(0),
         }
@@ -2693,7 +2891,34 @@ where
         })
     }
 
-    pub async fn new_writer(&self) -> Result<(Box<dyn GenericWriter>, Fragment)> {
+    /// Resolve the base and writer options for the next fragment.
+    fn writer_target(&self) -> (Arc<ObjectStore>, Path, WriterOptions) {
+        if let Some(base_info) = self.select_target_base() {
+            (
+                base_info.object_store.clone(),
+                base_info.base_dir.clone(),
+                WriterOptions {
+                    add_data_dir: base_info.is_dataset_root,
+                    // Primary-storage slots stamp no base id, like a write
+                    // without target bases.
+                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
+                    ..self.options.clone()
+                },
+            )
+        } else {
+            (
+                self.object_store.clone(),
+                self.base_dir.clone(),
+                WriterOptions {
+                    add_data_dir: true,
+                    base_id: None,
+                    ..self.options.clone()
+                },
+            )
+        }
+    }
+
+    pub async fn new_writer(&self) -> Result<(Box<dyn FragmentWriter>, Fragment)> {
         let writer_index = self
             .writers_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2704,36 +2929,82 @@ where
         }
         // Use temporary ID 0; will assign ID later.
         let fragment = Fragment::new(0);
+        let (object_store, base_dir, options) = self.writer_target();
 
-        let writer = if let Some(base_info) = self.select_target_base() {
-            (self.open_writer)(
-                base_info.object_store.clone(),
-                self.schema.clone(),
-                base_info.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: base_info.is_dataset_root,
-                    // Primary-storage slots stamp no base id, like a write
-                    // without target bases.
-                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
-                    ..self.options.clone()
-                },
-            )
-            .await?
-        } else {
-            (self.open_writer)(
-                self.object_store.clone(),
-                self.schema.clone(),
-                self.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: true,
-                    base_id: None,
-                    ..self.options.clone()
-                },
-            )
-            .await?
+        let Some(groups) = self.write_groups.as_ref() else {
+            let writer =
+                (self.open_writer)(object_store, self.schema.clone(), base_dir, options).await?;
+            return Ok((Box::new(SingleFragmentWriter { inner: writer }), fragment));
         };
 
-        Ok((writer, fragment))
+        // One file per group, plus a root bucket for the fields that cannot
+        // live in a group (blob, spilled lineage).
+        let mut buckets = groups.clone();
+        let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let root_fields: Vec<i32> = self
+            .schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .filter(|field| !grouped.contains(field))
+            .collect();
+        if !root_fields.is_empty() {
+            buckets.push(root_fields);
+        }
+        let bucket_count = buckets.len().max(1) as u64;
+        // Every file keeps its own cache; share the fixed budget across them.
+        let data_cache_bytes = options
+            .file_writer_options
+            .data_cache_bytes
+            .unwrap_or(8 * 1024 * 1024)
+            .checked_div(bucket_count)
+            .unwrap_or(0)
+            .max(1024 * 1024);
+
+        let positions: HashMap<i32, usize> = self
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.id, index))
+            .collect();
+
+        let mut files = Vec::with_capacity(buckets.len());
+        for fields in buckets {
+            let projected = self.schema.project_by_ids(&fields, true);
+            let options = WriterOptions {
+                file_writer_options: FileWriterOptions {
+                    data_cache_bytes: Some(data_cache_bytes),
+                    ..options.file_writer_options.clone()
+                },
+                ..options.clone()
+            };
+            let writer =
+                (self.open_writer)(object_store.clone(), projected, base_dir.clone(), options)
+                    .await?;
+            let mut column_indices = Vec::with_capacity(fields.len());
+            let mut column_names = HashSet::with_capacity(fields.len());
+            for field in self.schema.fields.iter() {
+                if fields.contains(&field.id) {
+                    if let Some(index) = positions.get(&field.id) {
+                        column_indices.push(*index);
+                    }
+                    column_names.insert(field.name.clone());
+                }
+            }
+            files.push(GroupFileWriter {
+                column_indices,
+                column_names,
+                writer,
+            });
+        }
+        Ok((
+            Box::new(GroupedFragmentWriter {
+                files,
+                finished: Vec::new(),
+            }),
+            fragment,
+        ))
     }
 }
 
@@ -3741,6 +4012,7 @@ mod tests {
             open_v2_1_test_writer,
             Some(target_bases),
             WriterOptions::default(),
+            None,
         );
 
         // Create a writer
@@ -3854,6 +4126,7 @@ mod tests {
             open_v2_1_test_writer,
             Some(target_bases),
             WriterOptions::default(),
+            None,
         );
 
         // Create test batch
@@ -3868,8 +4141,8 @@ mod tests {
         for _ in 0..6 {
             let (mut writer, _fragment) = writer_generator.new_writer().await.unwrap();
             writer.write(std::slice::from_ref(&batch)).await.unwrap();
-            let (_num_rows, data_file) = writer.finish().await.unwrap();
-            base_ids.push(data_file.base_id.unwrap());
+            let (_num_rows, data_files) = writer.finish().await.unwrap();
+            base_ids.push(data_files[0].base_id.unwrap());
         }
 
         // Verify round-robin pattern: 1, 2, 3, 1, 2, 3
@@ -5115,6 +5388,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await;
 
@@ -5181,6 +5455,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         )
         .await;
@@ -5288,6 +5563,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         )
         .await
@@ -5630,6 +5906,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         )
         .await;

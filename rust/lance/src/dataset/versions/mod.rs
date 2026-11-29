@@ -173,6 +173,14 @@ pub(in crate::dataset) async fn write_fragments(
     // Overwrite drops every index, so its seeds would have no consumer.
     let consult_indices = !matches!(params.mode, WriteMode::Overwrite);
     let seeds = SeedCollector::for_write(version, dataset, &schema, consult_indices).await?;
+    let write_groups = planned_write_groups(
+        version,
+        dataset,
+        &schema,
+        &params,
+        preassigned_data_file_name.is_some(),
+        target_bases_info.is_some(),
+    );
     let fragments = write_fragments_direct(
         version,
         dataset,
@@ -188,9 +196,70 @@ pub(in crate::dataset) async fn write_fragments(
         created_blob_payloads,
         disable_dictionary_split,
         sidecar_rewrite,
+        write_groups,
     )
     .await?;
     Ok((fragments, schema))
+}
+
+/// The column groups a write should produce, one file per group.
+///
+/// A grouped write emits one data file per group instead of one all-column
+/// file, so the commit can place every file in its group without a regrouping
+/// rewrite. Only new tables are handled for now: an existing table keeps its
+/// layout through `add_columns` and `regroup`, and enabling the grouped writer
+/// there needs the seed and lineage paths exercised first.
+///
+/// Returns `None` when the write must use the single-file path: V1 files,
+/// a fixed output name, target bases, dictionary-typed columns, or fewer than
+/// two groups.
+fn planned_write_groups(
+    version: ConcreteFileVersion,
+    dataset: Option<&Dataset>,
+    schema: &Schema,
+    params: &WriteParams,
+    has_preassigned_name: bool,
+    has_target_bases: bool,
+) -> Option<Vec<Vec<i32>>> {
+    if dataset.is_some()
+        || has_preassigned_name
+        || has_target_bases
+        || matches!(version, ConcreteFileVersion::V1)
+        || schema.has_dictionary_types()
+    {
+        return None;
+    }
+    let pack_size = match params.column_groups {
+        crate::dataset::ColumnGroupMode::Disabled => return None,
+        crate::dataset::ColumnGroupMode::Fixed(pack_size) => pack_size,
+        crate::dataset::ColumnGroupMode::Auto => {
+            lance_table::format::column_manifest::default_column_group_pack_size(schema)
+        }
+    };
+    if pack_size == 0 {
+        return None;
+    }
+    // Blob files carry sidecars and spilled lineage must stay in the root, so
+    // neither can share a group file.
+    let groupable: Vec<i32> = schema
+        .fields
+        .iter()
+        .filter(|field| {
+            !lance_table::format::column_manifest::field_contains_blob(field)
+                && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
+        })
+        .map(|field| field.id)
+        .collect();
+    if groupable.len() < 2 {
+        return None;
+    }
+    let groups: Vec<Vec<i32>> = groupable.chunks(pack_size).map(<[i32]>::to_vec).collect();
+    // Each group costs one open file and one writer cache. Fall back to the
+    // single-file path rather than open a file per column on a very narrow
+    // `pack_size`.
+    const MAX_FILES_PER_FRAGMENT: usize = 64;
+    let root_bucket = usize::from(groupable.len() < schema.fields.len());
+    (groups.len() > 1 && groups.len() + root_bucket <= MAX_FILES_PER_FRAGMENT).then_some(groups)
 }
 
 /// Take the hidden row lineage columns out of a write schema.
@@ -268,6 +337,7 @@ pub(in crate::dataset) async fn write_fragments_direct(
     created_blob_payloads: Option<BlobPayloadInventory>,
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    write_groups: Option<Vec<Vec<i32>>>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -357,6 +427,7 @@ pub(in crate::dataset) async fn write_fragments_direct(
         preassigned_data_file_name,
         created_blob_payloads,
         dictionary_budget,
+        write_groups,
     )
     .await
 }

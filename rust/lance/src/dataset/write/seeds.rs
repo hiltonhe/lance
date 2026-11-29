@@ -117,6 +117,32 @@ impl SeedCollector {
         Ok(())
     }
 
+    /// Embed the seeds of `columns` in `writer`, like [`Self::flush`] does for
+    /// every seed writer.
+    ///
+    /// A grouped write has one file per column group, and each file must carry
+    /// only the seeds of the columns it stores. Every seed writer's column
+    /// belongs to exactly one bucket, so the calls together flush each of them
+    /// once, which also resets them for the next data file.
+    pub async fn flush_columns(
+        &mut self,
+        writer: &mut dyn GenericWriter,
+        columns: &HashSet<String>,
+    ) -> Result<()> {
+        for seed_writer in self.writers.iter_mut() {
+            if !columns.contains(seed_writer.column_name()) {
+                continue;
+            }
+            if let Some(bytes) = seed_writer.finish()? {
+                let buf_index = writer.add_global_buffer(bytes).await?;
+                let key = seed_writer.schema_metadata_key();
+                let value = seed_writer.schema_metadata_value(buf_index);
+                writer.add_schema_metadata(key, value);
+            }
+        }
+        Ok(())
+    }
+
     /// Embed the finished seeds in `writer` before its `finish()` and reset
     /// the seed writers for the next data file.
     pub async fn flush(&mut self, writer: &mut dyn GenericWriter) -> Result<()> {

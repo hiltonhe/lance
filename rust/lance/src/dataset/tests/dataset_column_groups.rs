@@ -29,8 +29,8 @@ use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::CachedFileSize;
-use lance_table::format::DataFile;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+use lance_table::format::{DataFile, file_top_level_fields, top_level_owner_map};
 use lance_table::io::column_manifest::resolve_column_manifest_path;
 use roaring::RoaringBitmap;
 
@@ -140,6 +140,79 @@ async fn single_column_values(dataset: &Dataset, column: &str) -> Vec<i32> {
                 .to_vec()
         })
         .collect()
+}
+
+async fn write_grouped(uri: &str, columns: usize, fragments: usize) -> Dataset {
+    let fields = (0..columns)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut batches = Vec::with_capacity(fragments);
+    for fragment in 0..fragments {
+        let columns = (0..columns)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn create_writes_one_file_per_column_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_grouped(uri, 64, FRAGMENTS).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    // One file per group, and the create commit is the only version: the
+    // create-time regroup finds the fragments already aligned and writes
+    // nothing.
+    let group_count = dataset.manifest().column_manifests.len();
+    assert_eq!(group_count, 8);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == group_count)
+    );
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+
+    // No file spans groups: each one belongs to exactly one group.
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matches = dataset
+                .manifest()
+                .column_manifests
+                .iter()
+                .filter(|reference| tops.iter().all(|field| reference.field_ids.contains(field)))
+                .count();
+            assert_eq!(matches, 1, "file {:?} must belong to one group", file.path);
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), group_count);
+    let actual = reopened.scan().try_into_batch().await.unwrap();
+    assert_same_batches(&actual, &expected);
 }
 
 #[tokio::test]

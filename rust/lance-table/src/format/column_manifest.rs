@@ -906,7 +906,7 @@ fn is_safe_group_path(path: &str) -> bool {
 
 /// Blob columns can be nested inside structs; their sidecars are still not
 /// group-safe, so a top-level field containing one stays in the root.
-fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
+pub fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
 }
 
