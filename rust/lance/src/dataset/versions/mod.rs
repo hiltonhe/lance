@@ -252,11 +252,7 @@ fn planned_write_groups(
                     .field_ids
                     .iter()
                     .copied()
-                    .filter(|field| {
-                        schema
-                            .field_by_id(*field)
-                            .is_some_and(&groupable)
-                    })
+                    .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
                     .collect::<Vec<_>>()
             })
             .filter(|group| !group.is_empty())

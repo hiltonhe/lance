@@ -10,7 +10,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StructArray};
+use arrow_array::{
+    ArrayRef, Int8DictionaryArray, Int32Array, ListArray, RecordBatch, RecordBatchIterator,
+    StringArray, StructArray,
+};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
@@ -213,6 +216,81 @@ async fn create_writes_one_file_per_column_group() {
     assert_eq!(reopened.manifest().column_manifests.len(), group_count);
     let actual = reopened.scan().try_into_batch().await.unwrap();
     assert_same_batches(&actual, &expected);
+}
+
+#[tokio::test]
+async fn dictionary_columns_survive_grouping() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, true),
+        ArrowField::new("d", dict_type, true),
+        ArrowField::new("x", DataType::Int32, true),
+    ]));
+    let mut batches = Vec::new();
+    for fragment in 0..4 {
+        let id: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            (0..ROWS as i32).map(|row| fragment * 100 + row),
+        ));
+        let keys = arrow_array::Int8Array::from_iter_values((0..ROWS as i8).map(|row| row % 3));
+        let values = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let dictionary = Int8DictionaryArray::try_new(keys, values).unwrap();
+        let x: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            (0..ROWS as i32).map(|row| row * 2),
+        ));
+        batches.push(Ok(RecordBatch::try_new(
+            schema.clone(),
+            vec![id, Arc::new(dictionary), x],
+        )
+        .unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    // A dictionary-typed schema keeps the single-file write path, but grouping
+    // must still work through the create-time regroup.
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(1),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), 3);
+
+    // Schema sharding is not used for dictionaries, and the table still opens.
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+
+    let batch = reopened
+        .scan()
+        .project(&["d"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let column = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int8DictionaryArray>()
+        .expect("dictionary column");
+    assert_eq!(column.len(), 4 * ROWS);
+    let keys = column.keys();
+    let values = column
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("dictionary values");
+    assert_eq!(values.value(keys.value(0) as usize), "a");
+    assert_eq!(values.value(keys.value(1) as usize), "b");
 }
 
 #[tokio::test]
