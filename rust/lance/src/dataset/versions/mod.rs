@@ -221,45 +221,78 @@ fn planned_write_groups(
     has_preassigned_name: bool,
     has_target_bases: bool,
 ) -> Option<Vec<Vec<i32>>> {
-    if dataset.is_some()
-        || has_preassigned_name
+    if has_preassigned_name
         || has_target_bases
         || matches!(version, ConcreteFileVersion::V1)
         || schema.has_dictionary_types()
+        // Overwrite may change the schema, so it does not reuse the persisted
+        // groups and keeps the single-file path.
+        || (dataset.is_some() && matches!(params.mode, crate::dataset::WriteMode::Overwrite))
     {
-        return None;
-    }
-    let pack_size = match params.column_groups {
-        crate::dataset::ColumnGroupMode::Disabled => return None,
-        crate::dataset::ColumnGroupMode::Fixed(pack_size) => pack_size,
-        crate::dataset::ColumnGroupMode::Auto => {
-            lance_table::format::column_manifest::default_column_group_pack_size(schema)
-        }
-    };
-    if pack_size == 0 {
         return None;
     }
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
-    let groupable: Vec<i32> = schema
-        .fields
-        .iter()
-        .filter(|field| {
-            !lance_table::format::column_manifest::field_contains_blob(field)
-                && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
-        })
-        .map(|field| field.id)
-        .collect();
-    if groupable.len() < 2 {
-        return None;
-    }
-    let groups: Vec<Vec<i32>> = groupable.chunks(pack_size).map(<[i32]>::to_vec).collect();
+    let groupable = |field: &Field| {
+        !lance_table::format::column_manifest::field_contains_blob(field)
+            && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
+    };
+    let groups: Vec<Vec<i32>> = if let Some(dataset) = dataset {
+        // Keep the persisted layout: appends and rewrites add files to the
+        // groups the table already has.
+        if dataset.manifest.column_manifests.is_empty() {
+            return None;
+        }
+        dataset
+            .manifest
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                reference
+                    .field_ids
+                    .iter()
+                    .copied()
+                    .filter(|field| {
+                        schema
+                            .field_by_id(*field)
+                            .is_some_and(&groupable)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|group| !group.is_empty())
+            .collect()
+    } else {
+        let pack_size = match params.column_groups {
+            crate::dataset::ColumnGroupMode::Disabled => return None,
+            crate::dataset::ColumnGroupMode::Fixed(pack_size) => pack_size,
+            crate::dataset::ColumnGroupMode::Auto => {
+                lance_table::format::column_manifest::default_column_group_pack_size(schema)
+            }
+        };
+        if pack_size == 0 {
+            return None;
+        }
+        schema
+            .fields
+            .iter()
+            .filter(|field| groupable(field))
+            .map(|field| field.id)
+            .collect::<Vec<_>>()
+            .chunks(pack_size)
+            .map(<[i32]>::to_vec)
+            .collect()
+    };
     // Each group costs one open file and one writer cache. Fall back to the
     // single-file path rather than open a file per column on a very narrow
     // `pack_size`.
     const MAX_FILES_PER_FRAGMENT: usize = 64;
-    let root_bucket = usize::from(groupable.len() < schema.fields.len());
-    (groups.len() > 1 && groups.len() + root_bucket <= MAX_FILES_PER_FRAGMENT).then_some(groups)
+    let grouped_fields: HashSet<i32> = groups.iter().flatten().copied().collect();
+    let root_bucket = schema
+        .fields
+        .iter()
+        .any(|field| !grouped_fields.contains(&field.id));
+    (groups.len() > 1 && groups.len() + usize::from(root_bucket) <= MAX_FILES_PER_FRAGMENT)
+        .then_some(groups)
 }
 
 /// Take the hidden row lineage columns out of a write schema.

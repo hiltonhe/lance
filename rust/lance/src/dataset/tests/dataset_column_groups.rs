@@ -216,6 +216,69 @@ async fn create_writes_one_file_per_column_group() {
 }
 
 #[tokio::test]
+async fn append_and_compaction_write_grouped_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_grouped(uri, 64, FRAGMENTS).await;
+    let groups = dataset.manifest().column_manifests.len();
+    assert_eq!(groups, 8);
+
+    // An append to a grouped table writes one file per group as well.
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let columns = (0..64)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS as i32).map(|row| (column * 7 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    dataset.append(reader, None).await.unwrap();
+    let appended = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .max_by_key(|fragment| fragment.id)
+        .unwrap();
+    assert_eq!(appended.files.len(), groups);
+
+    // Compaction rewrites fragments; the rewritten ones stay one file per group
+    // and no file spans groups.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: ROWS * 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            assert!(
+                dataset
+                    .manifest()
+                    .column_manifests
+                    .iter()
+                    .any(|reference| tops.iter().all(|field| reference.field_ids.contains(field))),
+                "file {:?} spans column groups",
+                file.path
+            );
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.count_rows(None).await.unwrap(),
+        (FRAGMENTS + 1) * ROWS
+    );
+}
+
+#[tokio::test]
 async fn grouped_manifest_roundtrips_and_shrinks_root() {
     let grouped_dir = tempfile::tempdir().unwrap();
     let plain_dir = tempfile::tempdir().unwrap();
