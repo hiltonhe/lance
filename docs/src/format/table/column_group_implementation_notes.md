@@ -96,6 +96,14 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 
 ## Write paths
 
+- Creating a table with `ColumnGroupMode::Auto` or `ColumnGroupMode::Fixed`
+  writes one file per group while the rows are being written: the writer opens
+  one file per group (plus a root file for blob and spilled lineage), and the
+  fragmentation loop closes them together so all files of a fragment share
+  their rows. The commit places each file in its group, and the create-time
+  regroup finds nothing to rewrite. Writes that cannot be grouped (V1 files,
+  dictionary-typed columns, a fixed output file name, target bases) keep the
+  single-file path.
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
   A single call that adds columns from several groups writes one file per
   group, so no file spans groups and none falls back to the root.
