@@ -218,6 +218,175 @@ async fn create_writes_one_file_per_column_group() {
     assert_same_batches(&actual, &expected);
 }
 
+fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let schema = Arc::new(ArrowSchema::new(
+        (0..columns)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = (0..fragments)
+        .map(|fragment| {
+            let arrays = (0..columns)
+                .map(|column| {
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|row| ((fragment * 100 + column + row) % 1_000) as i32),
+                    )) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(schema.clone(), arrays).unwrap()
+        })
+        .collect::<Vec<_>>();
+    (schema, batches)
+}
+
+async fn bench_reads(uri: &str, tag: &str) {
+    let start = std::time::Instant::now();
+    let full = Dataset::open(uri).await.unwrap();
+    let open_full_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let stats = full.object_store.as_ref().io_stats_snapshot();
+
+    let start = std::time::Instant::now();
+    let projected = ProjectedDataset::open(uri, &["col_0"]).await.unwrap();
+    let open_projected_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let projected_stats = projected
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot();
+    let before_scan = projected_stats.read_bytes;
+    let start = std::time::Instant::now();
+    let batch = projected
+        .scan(&["col_0"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let after_scan = projected
+        .dataset()
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    println!(
+        "BENCH tag={tag} open_full_ms={open_full_ms:.1} open_full_bytes={} open_full_iops={} \
+         open_projected_ms={open_projected_ms:.1} open_projected_bytes={} open_projected_iops={} \
+         scan_projected_ms={scan_ms:.1} scan_rows={} scan_bytes={}",
+        stats.read_bytes,
+        stats.read_iops,
+        projected_stats.read_bytes,
+        projected_stats.read_iops,
+        batch.num_rows(),
+        after_scan.saturating_sub(before_scan),
+    );
+}
+
+#[ignore = "column-group benchmark; run with --ignored --nocapture"]
+#[tokio::test]
+async fn column_group_benchmark() {
+    for (columns, fragments) in [(544usize, 64usize), (1056, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let start = std::time::Instant::now();
+        Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        println!(
+            "BENCH case={columns}x{fragments} w=plain path=plain create_ms={:.1}",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        bench_reads(uri, &format!("{columns}x{fragments}-plain")).await;
+    }
+
+    for (columns, fragments, pack_size) in [
+        (544usize, 64usize, 16usize),
+        (544, 64, 64),
+        (544, 256, 64),
+        (1056, 64, 32),
+        (1056, 64, 128),
+    ] {
+        // New path: the grouped writer produces the final files directly.
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+        let start = std::time::Instant::now();
+        let dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                column_groups: ColumnGroupMode::Fixed(pack_size),
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let stats = dataset.object_store.as_ref().io_stats_snapshot();
+        let groups = dataset.manifest().column_manifests.len();
+        let files = dataset
+            .manifest()
+            .fragments
+            .first()
+            .map(|fragment| fragment.files.len())
+            .unwrap_or_default();
+        let versions = dataset.versions().await.unwrap().len();
+        println!(
+            "BENCH case={columns}x{fragments} w={pack_size} path=new create_ms={create_ms:.1} \
+             write_bytes={} write_iops={} groups={groups} files_per_fragment={files} versions={versions}",
+            stats.written_bytes, stats.write_iops
+        );
+        bench_reads(uri, &format!("{columns}x{fragments}-w{pack_size}")).await;
+        drop(dir);
+
+        // Old path: one all-column file, then a regrouping rewrite.
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        let pack_size_value = pack_size.to_string();
+        dataset
+            .update_config([("lance.column_groups.pack_size", pack_size_value.as_str())])
+            .await
+            .unwrap();
+        dataset.regroup_column_groups().await.unwrap();
+        let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let stats = dataset.object_store.as_ref().io_stats_snapshot();
+        let groups = dataset.manifest().column_manifests.len();
+        println!(
+            "BENCH case={columns}x{fragments} w={pack_size} path=old regroup_ms={regroup_ms:.1} \
+             total_write_bytes={} total_write_iops={} groups={groups}",
+            stats.written_bytes, stats.write_iops
+        );
+        drop(dir);
+    }
+}
+
 #[tokio::test]
 async fn dictionary_columns_survive_grouping() {
     let dir = tempfile::tempdir().unwrap();
