@@ -43,7 +43,10 @@ use lance::dataset::scanner::{
     MaterializationStyle, RowAddrMask,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
-use lance::dataset::{ColumnAlteration, ProjectionRequest, validate_dataset_root_for_drop};
+use lance::dataset::{
+    ColumnAlteration, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode, ProjectionRequest,
+    validate_dataset_root_for_drop,
+};
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
 use lance::dataset::{
     Dataset as LanceDataset, DatasetRuntimeConfig, DeleteBuilder, ReadParams, UpdateBuilder,
@@ -3276,6 +3279,52 @@ impl Dataset {
             .spawn(None, async move {
                 new_self
                     .add_columns(transforms, read_columns, batch_size)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
+    /// Add new columns and place them in a business-named column group.
+    #[pyo3(signature = (transforms, group_name, group_version, mode, columns = None, read_columns = None, batch_size = None))]
+    fn add_columns_with_groups(
+        &mut self,
+        py: Python<'_>,
+        transforms: &Bound<'_, PyAny>,
+        group_name: String,
+        group_version: String,
+        mode: &str,
+        columns: Option<Vec<String>>,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let transforms = transforms_from_python(py, transforms)?;
+        let mode = match mode {
+            "new_generation" | "new" => ColumnGroupWriteMode::NewGeneration,
+            "append" => ColumnGroupWriteMode::Append,
+            "ensure" => ColumnGroupWriteMode::Ensure,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown column group mode `{other}`; expected new_generation, append, or ensure"
+                )));
+            }
+        };
+        let column_group = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: group_name,
+                version: group_version,
+            },
+            mode,
+            columns: columns.unwrap_or_default(),
+        };
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_groups(transforms, read_columns, batch_size, column_group)
                     .await?;
                 Ok(new_self)
             })?

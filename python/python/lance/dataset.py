@@ -2211,6 +2211,52 @@ class LanceDataset(pa.dataset.Dataset):
 
         self._ds.merge(reader, left_on, right_on)
 
+    def add_columns_with_groups(
+        self,
+        transforms: Dict[str, str] | BatchUDF,
+        group_name: str,
+        group_version: str,
+        mode: str = "ensure",
+        columns: List[str] | None = None,
+        read_columns: List[str] | None = None,
+        batch_size: Optional[int] = None,
+    ):
+        """Add new columns and place them in a business-named column group.
+
+        The group key is stored in the new fields' metadata. ``mode`` is
+        ``new_generation`` (the group must not exist), ``append`` (it must
+        exist), or ``ensure`` (create if missing, append otherwise). Only one
+        group per call is supported for now.
+
+        Parameters
+        ----------
+        transforms : dict or BatchUDF
+            New column names and their SQL expressions, or a batch UDF.
+        group_name : str
+            Business name of the label family, e.g. ``"traffic_light"``.
+        group_version : str
+            Version/generation of the labels, e.g. ``"2026-12"``.
+        mode : str
+            ``"new_generation"``, ``"append"``, or ``"ensure"``.
+        columns : list of str, optional
+            The new columns that belong to the group. Defaults to all new
+            columns.
+        read_columns : list of str, optional
+            Columns a UDF reads; inferred for SQL expressions.
+        batch_size : int, optional
+            Batch size for the backfill.
+        """
+        transforms = normalize_transform(transforms, self, read_columns, None)
+        self._ds.add_columns_with_groups(
+            transforms,
+            group_name,
+            group_version,
+            mode,
+            columns,
+            read_columns,
+            batch_size,
+        )
+
     def add_columns(
         self,
         transforms: (

@@ -29,6 +29,22 @@ pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
 /// top-level fields per packed group.
 pub const COLUMN_GROUPS_PACK_SIZE_KEY: &str = "lance.column_groups.pack_size";
 
+/// Field metadata key naming the business column group (a label family).
+pub const COLUMN_GROUP_NAME_KEY: &str = "lance.column_group";
+/// Field metadata key naming the version/generation of a business column group.
+pub const COLUMN_GROUP_VERSION_KEY: &str = "lance.column_group_version";
+
+/// The business column group a field declares, if any.
+pub fn field_column_group(field: &Field) -> Option<(String, String)> {
+    let name = field.metadata.get(COLUMN_GROUP_NAME_KEY)?.clone();
+    let version = field
+        .metadata
+        .get(COLUMN_GROUP_VERSION_KEY)
+        .cloned()
+        .unwrap_or_default();
+    Some((name, version))
+}
+
 /// Target number of groups for a table created without an explicit width.
 pub const DEFAULT_COLUMN_GROUPS_TARGET: usize = 16;
 /// Smallest width the default derivation will pick.
@@ -1122,6 +1138,36 @@ fn groups_from_refs_with(
         }
     }
 
+    // Named groups are matched by the business key stored in their fields'
+    // metadata. A group whose fields disagree, or that predates the metadata,
+    // stays anonymous and can only be grown by the legacy width packing.
+    let mut keyed_groups: HashMap<(String, String), usize> = HashMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        let mut key: Option<(String, String)> = None;
+        let mut consistent = true;
+        for field_id in group {
+            let Some(field) = manifest.schema.field_by_id(*field_id) else {
+                consistent = false;
+                break;
+            };
+            let Some(field_key) = field_column_group(field) else {
+                consistent = false;
+                break;
+            };
+            match &key {
+                Some(existing) if existing != &field_key => {
+                    consistent = false;
+                    break;
+                }
+                None => key = Some(field_key),
+                _ => {}
+            }
+        }
+        if consistent && let Some(key) = key {
+            keyed_groups.insert(key, index);
+        }
+    }
+
     let mut new_fields: Vec<i32> = schema_ids
         .iter()
         .copied()
@@ -1129,7 +1175,40 @@ fn groups_from_refs_with(
         .collect();
     new_fields.sort_unstable();
 
-    pack_fields_into_groups(&mut groups, &new_fields, pack_size);
+    // A new field that names a group joins that group (creating it if needed),
+    // regardless of `pack_size`. Fields without a key keep the legacy behavior.
+    let mut unkeyed: Vec<i32> = Vec::new();
+    for field_id in new_fields {
+        match manifest
+            .schema
+            .field_by_id(field_id)
+            .and_then(field_column_group)
+        {
+            Some(key) => {
+                if let Some(index) = keyed_groups.get(&key).copied() {
+                    groups[index].push(field_id);
+                } else {
+                    let index = groups.len();
+                    groups.push(vec![field_id]);
+                    keyed_groups.insert(key, index);
+                }
+            }
+            None => unkeyed.push(field_id),
+        }
+    }
+    if keyed_groups.is_empty() {
+        // Legacy tables without business groups keep filling anonymous groups
+        // with room, preserving the existing width behavior.
+        pack_fields_into_groups(&mut groups, &unkeyed, pack_size);
+    } else {
+        // Once business groups exist, an unkeyed column must not land in one
+        // of them by accident. Give it fresh anonymous groups instead.
+        for chunk in unkeyed.chunks(pack_size) {
+            if !chunk.is_empty() {
+                groups.push(chunk.to_vec());
+            }
+        }
+    }
     groups.retain(|group| !group.is_empty());
     groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
     Ok(groups)

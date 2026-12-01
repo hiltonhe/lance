@@ -183,7 +183,8 @@ pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use projected::ProjectedDataset;
 pub use schema_evolution::{
-    BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
+    BatchInfo, BatchUDF, ColumnAlteration, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode,
+    NewColumnTransform, UDFCheckpointStore,
 };
 pub use take::TakeBuilder;
 pub use update_join_options::{UpdateJoinOptions, UpdateJoinStrategy};
@@ -4905,13 +4906,45 @@ pub(crate) fn load_new_transactions(dataset: &Dataset) -> NewTransactionResult<'
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// New columns keep the legacy placement: on a table with persisted
+    /// column groups they are packed into groups with room, otherwise they
+    /// share the fragment's single file. Use
+    /// [`Self::add_columns_with_groups`] to place a batch into a
+    /// business-named group.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size).await
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None).await
+    }
+
+    /// Append new columns and place them in a business-named column group.
+    ///
+    /// The group key is persisted in the new fields' metadata; a
+    /// `NewGeneration` creates a new group, `Append` grows an existing one, and
+    /// `Ensure` does either. Only one group per call is supported for now: the
+    /// whole batch is written as one file per fragment in that group.
+    ///
+    /// The group's fields are not auto-filled with later columns; callers
+    /// choose the group for every batch explicitly.
+    pub async fn add_columns_with_groups(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        column_group: ColumnGroupSpec,
+    ) -> Result<()> {
+        schema_evolution::add_columns(
+            self,
+            transforms,
+            read_columns,
+            batch_size,
+            Some(&column_group),
+        )
+        .await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.
