@@ -218,6 +218,183 @@ async fn create_writes_one_file_per_column_group() {
     assert_same_batches(&actual, &expected);
 }
 
+/// A table created without rows has no files to anchor its groups, so the
+/// create commit persists none. The first write must still honor the width the
+/// table was created with instead of collapsing every column into one group.
+#[tokio::test]
+async fn empty_table_groups_its_first_write() {
+    // Created empty with an explicit width.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, _) = bench_batches(64, 1);
+    let empty: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = Vec::new();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(empty, schema.clone()),
+        uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(dataset.manifest().column_manifests.is_empty());
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+
+    let (_, batches) = bench_batches(64, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    // The write produces the group files directly: no regrouping commit.
+    assert_eq!(dataset.versions().await.unwrap().len(), 2);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 8)
+    );
+    let fragment = dataset.manifest().fragments.first().unwrap();
+    for file in &fragment.files {
+        assert_eq!(file.fields.len(), 8, "each file covers one group");
+    }
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), 8);
+    assert_eq!(single_column_values(&reopened, "col_3").await.len(), ROWS);
+
+    // The width may also arrive through the table config.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, _) = bench_batches(64, 1);
+    let empty: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = Vec::new();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(empty, schema.clone()),
+        uri,
+        Some(WriteParams {
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "8")])
+        .await
+        .unwrap();
+    assert!(dataset.manifest().column_manifests.is_empty());
+
+    let (_, batches) = bench_batches(64, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 8)
+    );
+}
+
+/// A width that yields more files than the old 64-per-fragment fallback used to
+/// allow must now be written directly: 544 columns at width 8 is 68 groups.
+#[tokio::test]
+async fn wide_fixed_width_writes_groups_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dataset.manifest().column_manifests.len(), 68);
+    // Written once: no create-time regroup commit.
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 68)
+    );
+
+    let (_, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+    assert_eq!(dataset.versions().await.unwrap().len(), 2);
+    let last = dataset.manifest().fragments.last().unwrap();
+    assert_eq!(last.files.len(), 68, "appends keep the persisted groups");
+}
+
+/// A derived layout above the writer budget fails loudly instead of silently
+/// falling back to one all-column file.
+#[tokio::test]
+async fn fixed_width_beyond_the_writer_limit_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let error = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(1),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .err()
+    .expect("544 groups per fragment must be rejected");
+    assert!(error.to_string().contains("exceeds the limit"), "{error}");
+}
+
+/// An explicit regroup must not create a layout the writer would refuse to
+/// maintain later.
+#[tokio::test]
+async fn regroup_rejects_more_groups_than_the_writer_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(32),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "1")])
+        .await
+        .unwrap();
+
+    let error = dataset
+        .regroup_column_groups()
+        .await
+        .err()
+        .expect("544 groups per fragment must be rejected");
+    assert!(error.to_string().contains("above the limit"), "{error}");
+}
+
 fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     let schema = Arc::new(ArrowSchema::new(
         (0..columns)

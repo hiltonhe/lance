@@ -118,7 +118,7 @@ fn planned_write_groups(
     params: &WriteParams,
     has_preassigned_name: bool,
     has_target_bases: bool,
-) -> Option<Vec<Vec<i32>>> {
+) -> Result<Option<Vec<Vec<i32>>>> {
     if has_preassigned_name
         || has_target_bases
         || matches!(version, ConcreteFileVersion::V1)
@@ -127,7 +127,7 @@ fn planned_write_groups(
         // groups and keeps the single-file path.
         || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite))
     {
-        return None;
+        return Ok(None);
     }
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
@@ -135,56 +135,92 @@ fn planned_write_groups(
         !field_contains_blob(field)
             && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
     };
-    let groups: Vec<Vec<i32>> = if let Some(dataset) = dataset {
-        // Keep the persisted layout: appends and rewrites add files to the
-        // groups the table already has.
+    let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
         if dataset.manifest.column_manifests.is_empty() {
-            return None;
+            // A table that has never held data has no refs yet: derive the
+            // layout from the width it was configured with.
+            if !dataset.manifest.fragments.is_empty() {
+                return Ok(None);
+            }
+            let Some(pack_size) = dataset.manifest.column_groups_pack_size()? else {
+                return Ok(None);
+            };
+            if pack_size == 0 {
+                return Ok(None);
+            }
+            let fields: Vec<i32> = schema
+                .fields
+                .iter()
+                .filter(|field| groupable(field))
+                .map(|field| field.id)
+                .collect();
+            (
+                fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
+                false,
+            )
+        } else {
+            // Keep the persisted layout: appends and rewrites add files to the
+            // groups the table already has.
+            let groups = dataset
+                .manifest
+                .column_manifests
+                .iter()
+                .map(|reference| {
+                    reference
+                        .field_ids
+                        .iter()
+                        .copied()
+                        .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|group| !group.is_empty())
+                .collect();
+            (groups, true)
         }
-        dataset
-            .manifest
-            .column_manifests
-            .iter()
-            .map(|reference| {
-                reference
-                    .field_ids
-                    .iter()
-                    .copied()
-                    .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|group| !group.is_empty())
-            .collect()
     } else {
         let pack_size = match params.column_groups {
-            ColumnGroupMode::Disabled => return None,
+            ColumnGroupMode::Disabled => return Ok(None),
             ColumnGroupMode::Fixed(pack_size) => pack_size,
             ColumnGroupMode::Auto => default_column_group_pack_size(schema),
         };
         if pack_size == 0 {
-            return None;
+            return Ok(None);
         }
-        schema
+        let fields: Vec<i32> = schema
             .fields
             .iter()
             .filter(|field| groupable(field))
             .map(|field| field.id)
-            .collect::<Vec<_>>()
-            .chunks(pack_size)
-            .map(<[i32]>::to_vec)
-            .collect()
+            .collect();
+        (
+            fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
+            false,
+        )
     };
-    // Each group costs one open file and one writer cache. Fall back to the
-    // single-file path rather than open a file per column on a very narrow
-    // `pack_size`.
-    const MAX_FILES_PER_FRAGMENT: usize = 64;
-    let grouped_fields: HashSet<i32> = groups.iter().flatten().copied().collect();
-    let root_bucket = schema
-        .fields
-        .iter()
-        .any(|field| !grouped_fields.contains(&field.id));
-    (groups.len() > 1 && groups.len() + usize::from(root_bucket) <= MAX_FILES_PER_FRAGMENT)
-        .then_some(groups)
+    if groups.len() <= 1 {
+        return Ok(None);
+    }
+    let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+    let root_bucket = usize::from(
+        schema
+            .fields
+            .iter()
+            .any(|field| !grouped.contains(&field.id)),
+    );
+    let files_per_fragment = groups.len() + root_bucket;
+    if files_per_fragment > lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+        if persisted {
+            // A persisted layout is always honored; only a derived layout can
+            // be too wide to write.
+            return Ok(Some(groups));
+        }
+        return Err(Error::invalid_input(format!(
+            "column group layout needs {files_per_fragment} files per fragment, \
+             exceeding the limit of {}",
+            lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT
+        )));
+    }
+    Ok(Some(groups))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,7 +1150,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         &params,
         preassigned_data_file_name.is_some(),
         target_bases_info.is_some(),
-    );
+    )?;
     let fragments = Box::pin(write_fragments_direct_with_v1_buffer_accounting(
         version,
         dataset,
@@ -1379,6 +1415,25 @@ mod tests {
 
     #[test]
     fn planned_write_groups_covers_new_table_groups_and_fallbacks() {
+        fn planned_write_groups_unwrap(
+            version: ConcreteFileVersion,
+            dataset: Option<&Table>,
+            schema: &Schema,
+            params: &WriteParams,
+            has_preassigned_name: bool,
+            has_target_bases: bool,
+        ) -> Option<Vec<Vec<i32>>> {
+            planned_write_groups(
+                version,
+                dataset,
+                schema,
+                params,
+                has_preassigned_name,
+                has_target_bases,
+            )
+            .unwrap()
+        }
+
         use arrow_schema::{DataType, Field as ArrowField};
 
         let wide_arrow_schema = Arc::new(ArrowSchema::new(
@@ -1402,7 +1457,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &schema,
@@ -1417,7 +1472,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &schema,
@@ -1430,11 +1485,18 @@ mod tests {
 
         // Paths that must keep the single-file writer.
         assert!(
-            planned_write_groups(ConcreteFileVersion::V1, None, &schema, &fixed, false, false)
-                .is_none()
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V1,
+                None,
+                &schema,
+                &fixed,
+                false,
+                false
+            )
+            .is_none()
         );
         assert!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &schema,
@@ -1445,7 +1507,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &schema,
@@ -1456,7 +1518,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &schema,
@@ -1475,7 +1537,7 @@ mod tests {
         ));
         let narrow_schema = assigned_schema(narrow_arrow_schema.as_ref());
         assert!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &narrow_schema,
@@ -1497,7 +1559,7 @@ mod tests {
         ));
         let dict_schema = Schema::try_from(&ArrowSchema::new(dict_fields)).unwrap();
         assert!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &dict_schema,
@@ -1529,7 +1591,7 @@ mod tests {
         ));
         let blob_schema = assigned_schema(&ArrowSchema::new(blob_fields));
         assert_eq!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &blob_schema,
@@ -1555,7 +1617,7 @@ mod tests {
         lineage.id = lance_core::ROW_ID_FIELD_ID;
         lineage_schema.fields.push(lineage);
         assert_eq!(
-            planned_write_groups(
+            planned_write_groups_unwrap(
                 ConcreteFileVersion::V2_3,
                 None,
                 &lineage_schema,
