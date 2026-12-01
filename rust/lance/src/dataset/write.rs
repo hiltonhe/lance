@@ -705,14 +705,16 @@ pub struct WriteParams {
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
 
-    /// For a dataset with column groups, rewrite newly appended fragments into
-    /// per-group files after the append commits.
+    /// Rewrite files that span column groups into per-group files after an
+    /// append or overwrite commits.
     ///
-    /// The normal writer emits one all-column file per fragment; on a grouped
-    /// dataset that file stays in the root manifest. Enabling this keeps new
-    /// data group-aligned at the cost of reading and rewriting the new rows
-    /// once more (and one extra commit). Default is false: appends stay cheap
-    /// and the caller can run [`super::Dataset::regroup_column_groups`] later.
+    /// A grouped table normally writes one file per group already, so this is
+    /// only needed when the write had to take the single-file path (dictionary
+    /// columns, a fixed output name, V1 files, or target bases): such a file
+    /// stays in the root manifest. Enabling this keeps the new data
+    /// group-aligned at the cost of reading and rewriting the new rows once
+    /// more (and one extra commit). Default is false: appends stay cheap and
+    /// the caller can run [`super::Dataset::regroup_column_groups`] later.
     pub regroup_column_groups: bool,
     /// Column-group layout for a newly created dataset.
     ///

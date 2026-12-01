@@ -24,8 +24,8 @@ pub use clustering::{
 };
 pub use column_manifest::{
     COLUMN_GROUPS_PACK_SIZE_KEY, COLUMN_MANIFESTS_DIR, ColumnFragmentData, ColumnGroupSplit,
-    ColumnManifest, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, file_top_level_fields,
-    top_level_owner_map,
+    ColumnManifest, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE,
+    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
 };
 pub use fragment::*;
 pub use index::{

@@ -34,7 +34,9 @@ use lance_file::{
 use lance_io::object_store::ObjectStore;
 use lance_io::traits::Writer as ObjectWriter;
 use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-use lance_table::format::{DataFile, DataStorageFormat, Fragment, Manifest};
+use lance_table::format::{
+    DataFile, DataStorageFormat, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, Manifest,
+};
 use object_store::path::Path;
 
 use super::Dataset;
@@ -180,7 +182,7 @@ pub(in crate::dataset) async fn write_fragments(
         &params,
         preassigned_data_file_name.is_some(),
         target_bases_info.is_some(),
-    );
+    )?;
     let fragments = write_fragments_direct(
         version,
         dataset,
@@ -206,13 +208,14 @@ pub(in crate::dataset) async fn write_fragments(
 ///
 /// A grouped write emits one data file per group instead of one all-column
 /// file, so the commit can place every file in its group without a regrouping
-/// rewrite. Only new tables are handled for now: an existing table keeps its
-/// layout through `add_columns` and `regroup`, and enabling the grouped writer
-/// there needs the seed and lineage paths exercised first.
+/// rewrite. An existing table reuses the groups it has persisted; a table that
+/// has never held data derives them from the width it was created with.
 ///
 /// Returns `None` when the write must use the single-file path: V1 files,
 /// a fixed output name, target bases, dictionary-typed columns, or fewer than
-/// two groups.
+/// two groups. Returns an error when a derived layout would need more files per
+/// fragment than [`MAX_COLUMN_GROUP_FILES_PER_FRAGMENT`]; a persisted layout is
+/// always honored.
 fn planned_write_groups(
     version: ConcreteFileVersion,
     dataset: Option<&Dataset>,
@@ -220,7 +223,7 @@ fn planned_write_groups(
     params: &WriteParams,
     has_preassigned_name: bool,
     has_target_bases: bool,
-) -> Option<Vec<Vec<i32>>> {
+) -> Result<Option<Vec<Vec<i32>>>> {
     if has_preassigned_name
         || has_target_bases
         || matches!(version, ConcreteFileVersion::V1)
@@ -229,7 +232,7 @@ fn planned_write_groups(
         // groups and keeps the single-file path.
         || (dataset.is_some() && matches!(params.mode, crate::dataset::WriteMode::Overwrite))
     {
-        return None;
+        return Ok(None);
     }
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
@@ -237,58 +240,104 @@ fn planned_write_groups(
         !lance_table::format::column_manifest::field_contains_blob(field)
             && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
     };
-    let groups: Vec<Vec<i32>> = if let Some(dataset) = dataset {
+    // A layout derived here (a new table, or the first write into an empty one)
+    // must fit the per-fragment file budget; a persisted layout is honored even
+    // if it was built before the limit existed, so maintenance never silently
+    // stops writing the groups the table already has.
+    let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
         // Keep the persisted layout: appends and rewrites add files to the
         // groups the table already has.
         if dataset.manifest.column_manifests.is_empty() {
-            return None;
-        }
-        dataset
-            .manifest
-            .column_manifests
-            .iter()
-            .map(|reference| {
-                reference
-                    .field_ids
+            // A table created without rows has no fragments to anchor its
+            // groups, so its create commit persists none. Without this branch
+            // the first append writes one all-column file, and the commit
+            // places it in a single group covering every column, losing the
+            // width the table was created with. Only a table that has never
+            // held data takes this path; an existing plain table keeps its
+            // layout until an explicit regroup.
+            if !dataset.manifest.fragments.is_empty() {
+                return Ok(None);
+            }
+            let Some(pack_size) = dataset.manifest.column_groups_pack_size()? else {
+                return Ok(None);
+            };
+            (
+                schema
+                    .fields
                     .iter()
-                    .copied()
-                    .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                    .filter(|field| groupable(field))
+                    .map(|field| field.id)
                     .collect::<Vec<_>>()
-            })
-            .filter(|group| !group.is_empty())
-            .collect()
+                    .chunks(pack_size)
+                    .map(<[i32]>::to_vec)
+                    .collect(),
+                false,
+            )
+        } else {
+            (
+                dataset
+                    .manifest
+                    .column_manifests
+                    .iter()
+                    .map(|reference| {
+                        reference
+                            .field_ids
+                            .iter()
+                            .copied()
+                            .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|group| !group.is_empty())
+                    .collect(),
+                true,
+            )
+        }
     } else {
         let pack_size = match params.column_groups {
-            crate::dataset::ColumnGroupMode::Disabled => return None,
+            crate::dataset::ColumnGroupMode::Disabled => return Ok(None),
             crate::dataset::ColumnGroupMode::Fixed(pack_size) => pack_size,
             crate::dataset::ColumnGroupMode::Auto => {
                 lance_table::format::column_manifest::default_column_group_pack_size(schema)
             }
         };
         if pack_size == 0 {
-            return None;
+            return Ok(None);
         }
-        schema
-            .fields
-            .iter()
-            .filter(|field| groupable(field))
-            .map(|field| field.id)
-            .collect::<Vec<_>>()
-            .chunks(pack_size)
-            .map(<[i32]>::to_vec)
-            .collect()
+        (
+            schema
+                .fields
+                .iter()
+                .filter(|field| groupable(field))
+                .map(|field| field.id)
+                .collect::<Vec<_>>()
+                .chunks(pack_size)
+                .map(<[i32]>::to_vec)
+                .collect(),
+            false,
+        )
     };
-    // Each group costs one open file and one writer cache. Fall back to the
-    // single-file path rather than open a file per column on a very narrow
-    // `pack_size`.
-    const MAX_FILES_PER_FRAGMENT: usize = 64;
+    if groups.len() <= 1 {
+        return Ok(None);
+    }
+    // Each group costs one open file and one writer cache. A derived layout
+    // that would open more files than the budget allows is rejected instead of
+    // silently falling back to one all-column file, which would both write the
+    // rows twice and leave the table with a layout the writer refuses to
+    // maintain.
     let grouped_fields: HashSet<i32> = groups.iter().flatten().copied().collect();
     let root_bucket = schema
         .fields
         .iter()
         .any(|field| !grouped_fields.contains(&field.id));
-    (groups.len() > 1 && groups.len() + usize::from(root_bucket) <= MAX_FILES_PER_FRAGMENT)
-        .then_some(groups)
+    let files_per_fragment = groups.len() + usize::from(root_bucket);
+    if !persisted && files_per_fragment > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+        return Err(Error::invalid_input(format!(
+            "writing {files_per_fragment} data files per fragment, one per column group, \
+             exceeds the limit of {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}; use a wider \
+             pack_size or ColumnGroupMode::Auto"
+        )));
+    }
+    Ok(Some(groups))
 }
 
 /// Take the hidden row lineage columns out of a write schema.

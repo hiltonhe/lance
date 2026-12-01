@@ -38,6 +38,16 @@ pub const MAX_DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 128;
 /// Physical-column budget used to narrow wide nested groups.
 pub const DEFAULT_COLUMN_GROUP_LEAF_BUDGET: usize = 256;
 
+/// Largest number of data files the writer opens for one fragment.
+///
+/// A grouped fragment holds one file per group plus at most one root file for
+/// blob and spilled-lineage columns. The limit applies when a layout is
+/// derived or changed (a new table, the first write into an empty table, or an
+/// explicit regroup); a persisted layout is always honored, so maintenance
+/// never silently stops writing the groups it was given. 256 covers every
+/// default width (8 through 128) for tables up to 2,048 columns.
+pub const MAX_COLUMN_GROUP_FILES_PER_FRAGMENT: usize = 256;
+
 /// Pick a starting `pack_size` for a newly created table.
 ///
 /// The width is a power of two that targets about

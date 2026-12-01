@@ -107,6 +107,17 @@ new group). A sharded root's `schema_directory` therefore always resolves.
   longer needs the post-commit regrouping pass to rebuild the layout. Writes
   that cannot be grouped (V1 files, dictionary-typed columns, a fixed output
   file name, target bases, overwrite) keep the single-file path.
+- A table created without rows has no fragments to anchor its groups, so its
+  create commit persists no group refs. The first write derives the groups from
+  the width stored in `lance.column_groups.pack_size`, so it still produces one
+  file per group instead of one all-column file that the commit would place in
+  a single group covering every column.
+- A derived layout that would open more than
+  `MAX_COLUMN_GROUP_FILES_PER_FRAGMENT` (256) data files per fragment is
+  rejected with an error instead of falling back to one all-column file. An
+  existing layout is always honored, even if it predates the limit, so
+  maintenance never silently stops writing the groups it was given. An explicit
+  `Dataset::regroup_column_groups()` is held to the same limit.
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
   A single call that adds columns from several groups writes one file per
   group, so no file spans groups and none falls back to the root.
@@ -116,14 +127,13 @@ new group). A sharded root's `schema_directory` therefore always resolves.
   `Dataset::regroup_column_groups()`, which targets the configured width.
 - `update` rewrites fragments and runs `regroup_columns` when it would otherwise
   drop the groups.
-- `append` / `overwrite` keep all-column files in the root by default. Callers
-  can set `WriteParams::regroup_column_groups` or call
-  `Dataset::regroup_column_groups()` later.
+- A plain table keeps all-column files until an explicit
+  `Dataset::regroup_column_groups()`; `WriteParams::regroup_column_groups` asks
+  an append or overwrite to run that pass after its commit.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a
-  test; the default writer still opens one file per fragment. Integrating a
-  `FragmentWriterSet` is the remaining writer work.
+  test.
 
 ## Consolidation
 

@@ -13,10 +13,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_table::format::{
-    ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment, file_top_level_fields,
-    top_level_owner_map,
+    COLUMN_GROUPS_PACK_SIZE_KEY, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment,
+    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
 };
 
 use super::repack::execute_repack;
@@ -93,6 +93,25 @@ async fn regroup_columns_with_mode(
     };
     if groups.is_empty() {
         return Ok(None);
+    }
+    // An explicit regroup may change the layout, so it must not create more
+    // files per fragment than the writer is willing to open. Automatic
+    // maintenance keeps the groups it was given and is not limited here.
+    if split_oversized {
+        let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let root_bucket = dataset
+            .schema()
+            .fields
+            .iter()
+            .any(|field| !grouped.contains(&field.id));
+        let files_per_fragment = groups.len() + usize::from(root_bucket);
+        if files_per_fragment > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+            return Err(Error::invalid_input(format!(
+                "regrouping would create {files_per_fragment} data files per fragment, one \
+                 per column group, above the limit of {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}; \
+                 use a larger `{COLUMN_GROUPS_PACK_SIZE_KEY}`"
+            )));
+        }
     }
 
     let mut field_to_group: HashMap<i32, usize> = HashMap::new();
