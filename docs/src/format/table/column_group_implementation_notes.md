@@ -117,7 +117,11 @@ new group). A sharded root's `schema_directory` therefore always resolves.
   rejected with an error instead of falling back to one all-column file. An
   existing layout is always honored, even if it predates the limit, so
   maintenance never silently stops writing the groups it was given. An explicit
-  `Dataset::regroup_column_groups()` is held to the same limit.
+  `Dataset::regroup_column_groups()` is held to the same limit. Schema evolution
+  through `add_columns` adds groups through the commit split rather than the
+  writer, so it can still produce a layout above the limit; later writes honor
+  it, and an explicit regroup cannot shrink it because regrouping only splits
+  groups.
 - `add_columns` uses `Operation::MergeDelta` on grouped data and keeps refs.
   A single call that adds columns from several groups writes one file per
   group, so no file spans groups and none falls back to the root.

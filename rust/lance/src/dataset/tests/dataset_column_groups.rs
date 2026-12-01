@@ -395,6 +395,87 @@ async fn regroup_rejects_more_groups_than_the_writer_limit() {
     assert!(error.to_string().contains("above the limit"), "{error}");
 }
 
+/// A layout above the writer limit can still exist: schema evolution adds
+/// groups through the commit split, not the writer. Later writes honor the
+/// persisted layout, and an explicit regroup cannot shrink it because regroup
+/// only splits groups.
+#[tokio::test]
+async fn persisted_layout_above_the_writer_limit_is_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..ROWS as i32))],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "1")])
+        .await
+        .unwrap();
+    let expressions: Vec<(String, String)> = (0..260)
+        .map(|index| (format!("c{index}"), "id".to_string()))
+        .collect();
+    dataset
+        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .await
+        .unwrap();
+    let groups = dataset.manifest().column_manifests.len();
+    assert!(groups > 256, "expected more than 256 groups, got {groups}");
+
+    // Writes follow the persisted layout even above the limit.
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let arrays = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), arrays).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch)], arrow_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    let last_files = dataset.manifest().fragments.last().unwrap().files.len();
+    assert_eq!(last_files, groups, "one file per persisted group");
+
+    // The columns added in one batch are readable after reopening.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        single_column_values(&reopened, "c100").await.len(),
+        2 * ROWS
+    );
+
+    // Regroup only splits, so a wider width cannot bring the layout down.
+    dataset
+        .update_config([("lance.column_groups.pack_size", "16")])
+        .await
+        .unwrap();
+    let error = dataset
+        .regroup_column_groups()
+        .await
+        .err()
+        .expect("a layout above the limit cannot be regrouped smaller");
+    assert!(error.to_string().contains("already has"), "{error}");
+    assert!(error.to_string().contains("only splits"), "{error}");
+    assert_eq!(dataset.manifest().column_manifests.len(), groups);
+}
+
 fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     let schema = Arc::new(ArrowSchema::new(
         (0..columns)

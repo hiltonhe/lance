@@ -46,6 +46,10 @@ pub const DEFAULT_COLUMN_GROUP_LEAF_BUDGET: usize = 256;
 /// explicit regroup); a persisted layout is always honored, so maintenance
 /// never silently stops writing the groups it was given. 256 covers every
 /// default width (8 through 128) for tables up to 2,048 columns.
+///
+/// Schema evolution through `add_columns` adds groups through the commit split
+/// rather than the writer and can exceed this; such a layout is honored by
+/// later writes, but an explicit regroup cannot shrink it (it only splits).
 pub const MAX_COLUMN_GROUP_FILES_PER_FRAGMENT: usize = 256;
 
 /// Pick a starting `pack_size` for a newly created table.

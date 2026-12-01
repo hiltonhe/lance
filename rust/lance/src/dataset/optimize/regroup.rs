@@ -106,10 +106,24 @@ async fn regroup_columns_with_mode(
             .any(|field| !grouped.contains(&field.id));
         let files_per_fragment = groups.len() + usize::from(root_bucket);
         if files_per_fragment > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+            // A table can already be above the limit: schema evolution through
+            // `add_columns` adds groups through the commit split, not the
+            // writer. Regrouping only splits groups, so a wider width cannot
+            // bring such a layout down.
+            let existing = dataset.manifest.column_manifests.len();
+            let hint = if existing > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+                format!(
+                    "the table already has {existing} column groups, above the limit of \
+                     {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}, and regrouping only splits groups; \
+                     recreate the table with a wider width"
+                )
+            } else {
+                format!("use a larger `{COLUMN_GROUPS_PACK_SIZE_KEY}`")
+            };
             return Err(Error::invalid_input(format!(
                 "regrouping would create {files_per_fragment} data files per fragment, one \
                  per column group, above the limit of {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}; \
-                 use a larger `{COLUMN_GROUPS_PACK_SIZE_KEY}`"
+                 {hint}"
             )));
         }
     }
