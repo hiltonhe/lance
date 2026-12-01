@@ -25,7 +25,10 @@ use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
-use crate::dataset::{ColumnGroupMode, NewColumnTransform, WriteMode, WriteParams};
+use crate::dataset::{
+    ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode, NewColumnTransform,
+    WriteMode, WriteParams,
+};
 use crate::index::DatasetIndexExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
@@ -474,6 +477,413 @@ async fn persisted_layout_above_the_writer_limit_is_honored() {
     assert!(error.to_string().contains("already has"), "{error}");
     assert!(error.to_string().contains("only splits"), "{error}");
     assert_eq!(dataset.manifest().column_manifests.len(), groups);
+}
+
+fn group_refs(dataset: &Dataset) -> Vec<(u32, Vec<i32>, String)> {
+    dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                reference.field_ids.clone(),
+                reference.manifest_path.clone(),
+            )
+        })
+        .collect()
+}
+
+fn new_group_spec(columns: &[&str], mode: ColumnGroupWriteMode) -> ColumnGroupSpec {
+    ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "traffic_light".to_string(),
+            version: "2026-12".to_string(),
+        },
+        mode,
+        columns: columns.iter().map(|column| column.to_string()).collect(),
+    }
+}
+
+/// A business group is written as one file per fragment, and creating a new
+/// group leaves every existing group untouched.
+#[tokio::test]
+async fn add_columns_places_a_batch_in_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(1000, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let before = group_refs(&dataset);
+    let files_before = dataset.manifest().fragments.first().unwrap().files.len();
+
+    let labels = ["tl_red", "tl_yellow", "tl_green"];
+    let expressions = labels
+        .iter()
+        .map(|label| (label.to_string(), "col_0".to_string()))
+        .collect();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            new_group_spec(&labels, ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 1);
+    let after_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    for (id, fields, path) in &before {
+        let (new_fields, new_path) = after_map.get(id).unwrap();
+        assert_eq!(fields, new_fields, "existing group {id} changed fields");
+        assert_eq!(path, new_path, "existing group {id} changed object");
+    }
+
+    let new_group = after
+        .iter()
+        .find(|(_, fields, _)| fields.len() == labels.len())
+        .expect("a three-column group");
+    for field_id in &new_group.1 {
+        let field = dataset.schema().field_by_id(*field_id).unwrap();
+        assert_eq!(
+            field.metadata.get("lance.column_group").map(String::as_str),
+            Some("traffic_light")
+        );
+        assert_eq!(
+            field
+                .metadata
+                .get("lance.column_group_version")
+                .map(String::as_str),
+            Some("2026-12")
+        );
+    }
+    let fragment = dataset.manifest().fragments.first().unwrap();
+    assert_eq!(fragment.files.len(), files_before + 1);
+    assert!(
+        fragment
+            .files
+            .iter()
+            .any(|file| file.fields.len() == labels.len()),
+        "one file should hold the three new labels"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), after.len());
+}
+
+/// Appending to an existing business group changes only that group; the other
+/// groups keep their objects and files.
+#[tokio::test]
+async fn append_to_a_named_group_touches_only_that_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(1000, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let first = ["tl_red", "tl_yellow", "tl_green"];
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(
+                first
+                    .iter()
+                    .map(|label| (label.to_string(), "col_0".to_string()))
+                    .collect(),
+            ),
+            None,
+            None,
+            new_group_spec(&first, ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let after_first = group_refs(&dataset);
+    let files_after_first = dataset.manifest().fragments.first().unwrap().files.len();
+
+    // The group key lives in field metadata, so append works after a reopen.
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    let second = ["tl_red_p", "tl_yellow_p"];
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(
+                second
+                    .iter()
+                    .map(|label| (label.to_string(), "col_0".to_string()))
+                    .collect(),
+            ),
+            None,
+            None,
+            new_group_spec(&second, ColumnGroupWriteMode::Append),
+        )
+        .await
+        .unwrap();
+
+    let after_second = group_refs(&dataset);
+    assert_eq!(after_second.len(), after_first.len());
+    let first_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after_first
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    let mut changed = 0usize;
+    for (id, fields, path) in &after_second {
+        let (old_fields, old_path) = first_map.get(id).unwrap();
+        if old_fields != fields || old_path != path {
+            changed += 1;
+            assert_eq!(fields.len(), first.len() + second.len());
+        } else {
+            assert_eq!(fields, old_fields);
+        }
+    }
+    assert_eq!(changed, 1, "only the target group should change");
+    assert_eq!(
+        dataset.manifest().fragments.first().unwrap().files.len(),
+        files_after_first + 1
+    );
+}
+
+/// `Ensure` creates the group when missing and appends once it exists; an
+/// empty `columns` list means every new column of the call.
+#[tokio::test]
+async fn ensure_and_empty_columns_place_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups_before = dataset.manifest().column_manifests.len();
+
+    let mut spec = new_group_spec(&["tl_red"], ColumnGroupWriteMode::Ensure);
+    spec.columns.clear();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
+
+    let mut spec = new_group_spec(&["tl_yellow"], ColumnGroupWriteMode::Ensure);
+    spec.columns.clear();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_yellow".into(), "col_0".into())]),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
+    let group = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| reference.field_ids.len() == 2)
+        .expect("both columns should share one group");
+    assert_eq!(group.field_ids.len(), 2);
+}
+
+/// A legacy `add_columns` call (no spec) must not land in a business group
+/// that happens to have room.
+#[tokio::test]
+async fn plain_add_columns_does_not_fill_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["tl_red"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let before = group_refs(&dataset);
+    let named = before
+        .iter()
+        .find(|(_, fields, _)| {
+            fields
+                .iter()
+                .any(|id| dataset.schema().field_by_id(*id).unwrap().name == "tl_red")
+        })
+        .map(|(id, fields, path)| (*id, fields.clone(), path.clone()))
+        .unwrap();
+
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("unrelated".into(), "col_0".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 1);
+    let after_named = after
+        .iter()
+        .find(|(id, _, _)| *id == named.0)
+        .expect("named group must still exist");
+    assert_eq!(after_named.1, named.1, "named group fields changed");
+    assert_eq!(after_named.2, named.2, "named group object changed");
+}
+
+#[tokio::test]
+async fn named_group_requires_existing_column_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(10, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("a plain table cannot accept a business group");
+    assert!(
+        error.to_string().contains("already has column groups"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn named_group_specs_are_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Append to a key that does not exist.
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::Append),
+        )
+        .await
+        .err()
+        .expect("append to a missing group must fail");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+
+    // Columns not assigned to the single spec.
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("a".into(), "col_0".into()),
+                ("b".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("uncovered new column must fail");
+    assert!(error.to_string().contains("not assigned"), "{error}");
+
+    // Create the group, then refuse a second NewGeneration with the same key.
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("b".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["b"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("duplicate NewGeneration must fail");
+    assert!(error.to_string().contains("already exists"), "{error}");
 }
 
 fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {

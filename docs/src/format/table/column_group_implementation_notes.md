@@ -134,6 +134,11 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 - A plain table keeps all-column files until an explicit
   `Dataset::regroup_column_groups()`; `WriteParams::regroup_column_groups` asks
   an append or overwrite to run that pass after its commit.
+- `add_columns_with_groups` places one batch in a business-named group: the new
+  fields carry `lance.column_group` / `lance.column_group_version` metadata, the
+  commit split joins or creates the group by that key, and a legacy unkeyed
+  `add_columns` never fills a named group (it opens anonymous groups instead).
+  One group per call is supported for now.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a
