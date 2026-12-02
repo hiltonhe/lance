@@ -143,6 +143,9 @@ new group). A sharded root's `schema_directory` therefore always resolves.
   `ColumnGroupSpec::base_id`; the group object stays at the dataset root and
   readers resolve each data file through its `DataFile::base_id`. This is the
   multi-OSS placement path.
+  The multi-base test uses local `file://` bases by default and switches to
+  external object stores when `LANCE_OSS_BASE_1` / `LANCE_OSS_BASE_2` are set
+  (`oss://bucket/prefix` for the Aliyun OSS provider).
 - P2 adds `Dataset::list_column_groups`, `drop_column_group`, and
   `name_column_group`. Drop goes through `drop_columns`; naming only changes
   field metadata and commits a projection.
