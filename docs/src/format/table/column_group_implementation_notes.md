@@ -152,10 +152,16 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 - `Dataset::move_column_group` copies an existing group's data files to another
   registered base and commits the new paths/base ids with a no-value-change
   merge. The old objects remain for time travel and are removed by normal GC.
-- Index metadata and index files stay at the dataset root. Index entries use
-  fragment ids/row addresses, not data-file paths, so moving a group's data
-  files to another base does not invalidate its index; the reader still resolves
-  the moved file through `DataFile::base_id`.
+- Index entries use fragment ids/row addresses, not data-file paths, so moving
+  a group's data files to another base does not invalidate its index; the
+  reader resolves the moved file through `DataFile::base_id`.
+- P3a can copy index files to a registered base (`create_index_on_base` /
+  `move_index_to_base`) and set `IndexMetadata::base_id`.
+- P3b/P3c add `indices` to `ColumnManifest`: a group's manifest is written on
+  its data base and owns the index metadata whose files/fields are colocated;
+  `load_all_indices` merges root global indices with group-local ones. Root
+  manifests keep only global indices. Group indices are carried across later
+  commits and removed by `drop_index`.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a
