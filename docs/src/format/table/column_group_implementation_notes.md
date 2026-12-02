@@ -152,6 +152,10 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 - `Dataset::move_column_group` copies an existing group's data files to another
   registered base and commits the new paths/base ids with a no-value-change
   merge. The old objects remain for time travel and are removed by normal GC.
+- Index metadata and index files stay at the dataset root. Index entries use
+  fragment ids/row addresses, not data-file paths, so moving a group's data
+  files to another base does not invalidate its index; the reader still resolves
+  the moved file through `DataFile::base_id`.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a
