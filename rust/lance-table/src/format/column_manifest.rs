@@ -20,7 +20,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
 use super::pb;
-use super::{DataFile, Fragment, Manifest};
+use super::{DataFile, Fragment, IndexMetadata, Manifest};
 
 /// Directory under the dataset root that holds column-group manifests.
 pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
@@ -222,6 +222,9 @@ pub struct ColumnManifest {
     /// cannot be resolved to the group without the definitions. Empty for a
     /// flat group in the legacy layout, where the root carries the schema.
     pub fields: Vec<Field>,
+    /// Index segments owned by this group. Their files live on the group's
+    /// base; the root manifest only carries global indices.
+    pub indices: Vec<IndexMetadata>,
 }
 
 impl ColumnManifest {
@@ -303,6 +306,7 @@ impl From<&ColumnManifest> for pb::ColumnManifest {
                 .iter()
                 .flat_map(|field| lance_file::datatypes::Fields::from(field).0)
                 .collect(),
+            indices: m.indices.iter().map(Into::into).collect(),
         }
     }
 }
@@ -329,6 +333,11 @@ impl TryFrom<pb::ColumnManifest> for ColumnManifest {
                 .map(ColumnFragmentData::try_from)
                 .collect::<Result<Vec<_>>>()?,
             fields,
+            indices: p
+                .indices
+                .into_iter()
+                .map(IndexMetadata::try_from)
+                .collect::<Result<Vec<_>>>()?,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -581,6 +590,7 @@ impl Manifest {
                 } else {
                     Vec::new()
                 },
+                indices: Vec::new(),
             })
             .collect();
 
@@ -647,13 +657,29 @@ impl Manifest {
         root.fragments = Arc::new(new_fragments);
         root.column_manifests = models
             .iter()
-            .map(|model| ColumnManifestRef {
-                group_id: model.group_id,
-                field_ids: model.field_ids.clone(),
-                // The caller writes the object and fills the path.
-                manifest_path: String::new(),
-                base_id: None,
-                manifest_size: None,
+            .map(|model| {
+                // A group whose files all live on one registered base stores
+                // its manifest there too. Mixed-base or root-only groups keep
+                // the manifest at the dataset root.
+                let mut bases = HashSet::new();
+                for fragment in &model.fragments {
+                    for file in &fragment.files {
+                        bases.insert(file.base_id);
+                    }
+                }
+                let base_id = if bases.len() == 1 {
+                    bases.into_iter().next().flatten()
+                } else {
+                    None
+                };
+                ColumnManifestRef {
+                    group_id: model.group_id,
+                    field_ids: model.field_ids.clone(),
+                    // The caller writes the object and fills the path.
+                    manifest_path: String::new(),
+                    base_id,
+                    manifest_size: None,
+                }
             })
             .collect();
         Ok(Some(ColumnGroupSplit {
@@ -873,12 +899,6 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
     let mut field_ids = HashSet::new();
     let mut paths = HashSet::new();
     for reference in refs {
-        if reference.base_id.is_some() {
-            return Err(Error::invalid_input(format!(
-                "column group {} is stored on a non-primary base, which is not supported yet",
-                reference.group_id
-            )));
-        }
         if reference.field_ids.is_empty() {
             return Err(Error::invalid_input(
                 "column manifest ref must list at least one field id",
@@ -1591,7 +1611,9 @@ mod tests {
         assert!(validate_refs(&schema, &[reference("_column_manifests/00/a.manifest")]).is_ok());
         let mut external = reference("_column_manifests/00/a.manifest");
         external.base_id = Some(1);
-        assert!(validate_refs(&schema, &[external]).is_err());
+        // The base id itself is validated by the caller against the manifest's
+        // base_paths; ref validation only covers the schema and path shape.
+        assert!(validate_refs(&schema, &[external]).is_ok());
     }
 
     #[test]
@@ -1623,6 +1645,7 @@ mod tests {
                 files: vec![file("x.lance", &[1])],
             }],
             fields: Vec::new(),
+            indices: Vec::new(),
         };
         assert!(bad.validate().is_err());
     }
@@ -1670,6 +1693,7 @@ mod tests {
             field_ids: schema.fields.iter().map(|field| field.id).collect(),
             fragments: Vec::new(),
             fields: schema.fields.clone(),
+            indices: Vec::new(),
         };
         let proto: pb::ColumnManifest = (&group).into();
         // c0, s, s.a, s.b — the children must be flattened into the proto list.

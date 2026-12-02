@@ -850,7 +850,6 @@ async fn named_groups_can_use_different_bases() {
         .await
         .unwrap();
 
-    let store = dataset.object_store(None).await.unwrap();
     let mut seen = Vec::new();
     for reference in &dataset.manifest().column_manifests {
         let is_ours = reference.field_ids.iter().any(|id| {
@@ -860,9 +859,16 @@ async fn named_groups_can_use_different_bases() {
         if !is_ours {
             continue;
         }
-        let path = resolve_column_manifest_path(&dataset.base, &reference.manifest_path);
+        let (group_store, path) = crate::dataset::group_manifest_location(
+            dataset.object_store.as_ref(),
+            &dataset.base,
+            &dataset.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
         let group = read_column_manifest_checked(
-            store.as_ref(),
+            group_store.as_ref(),
             &path,
             &reference.manifest_path,
             reference.manifest_size,
@@ -1129,16 +1135,22 @@ async fn move_an_existing_group_to_another_base() {
         .unwrap();
     assert_eq!(other.manifest_path, other_path, "unrelated group moved");
 
-    let store = reopened.object_store(None).await.unwrap();
     let moved_ref = reopened
         .manifest()
         .column_manifests
         .iter()
         .find(|reference| reference.group_id == moved.group_id)
         .unwrap();
-    let path = resolve_column_manifest_path(&reopened.base, &moved_ref.manifest_path);
+    let (group_store, path) = crate::dataset::group_manifest_location(
+        reopened.object_store.as_ref(),
+        &reopened.base,
+        &reopened.manifest.base_paths,
+        moved_ref,
+    )
+    .await
+    .unwrap();
     let group = read_column_manifest_checked(
-        store.as_ref(),
+        group_store.as_ref(),
         &path,
         &moved_ref.manifest_path,
         moved_ref.manifest_size,
@@ -1342,6 +1354,235 @@ async fn index_files_can_live_on_a_base() {
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
     assert!(loaded.iter().all(|index| index.base_id == Some(2)));
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+}
+
+/// P3b: an index whose files live on the group's base is stored in the group
+/// manifest, not in the root index section.
+#[tokio::test]
+async fn group_manifest_owns_colocated_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.move_index_to_base("tl_red_idx", 2).await.unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(2));
+    let (store, path) = crate::dataset::group_manifest_location(
+        reopened.object_store.as_ref(),
+        &reopened.base,
+        &reopened.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group.indices.len(), 1);
+    assert_eq!(group.indices[0].base_id, Some(2));
+    assert_eq!(group.indices[0].name, "tl_red_idx");
+
+    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 1);
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    // A later data move must carry the group-owned index metadata forward.
+    let mut moved = Dataset::open(uri).await.unwrap();
+    moved
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1, "group index metadata must survive a move");
+    assert_eq!(loaded[0].base_id, Some(2));
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    let mut dropped = Dataset::open(uri).await.unwrap();
+    dropped.drop_index("tl_red_idx").await.unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "dropping a group-owned index must remove its metadata"
+    );
+}
+
+/// P3d: a root/global index and a group-owned index coexist; the merged
+/// listing exposes both and each filter still works.
+#[tokio::test]
+async fn group_and_global_indices_coexist() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(
+                    1,
+                    format!("file://{}", base1.path().display()),
+                    Some("idx-a".into()),
+                    false,
+                ),
+                BasePath::new(
+                    2,
+                    format!("file://{}", base2.path().display()),
+                    Some("idx-b".into()),
+                    false,
+                ),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.move_index_to_base("tl_red_idx", 2).await.unwrap();
+    dataset
+        .create_index(
+            &["col_0"],
+            IndexType::BTree,
+            Some("col_0_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut names: Vec<String> = reopened
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["col_0_idx", "tl_red_idx"]);
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 2);
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
+
+    let mut dropped = Dataset::open(uri).await.unwrap();
+    dropped.drop_index("col_0_idx").await.unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    let names: Vec<String> = reopened
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    assert_eq!(names, vec!["tl_red_idx"]);
 }
 
 #[tokio::test]

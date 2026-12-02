@@ -1192,6 +1192,11 @@ pub struct ColumnManifest {
     /// the legacy layout, where the root carries the full schema.
     #[prost(message, repeated, tag = "4")]
     pub fields: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
+    /// Index segments owned by this group. Index files live on the group's base
+    /// (or root for legacy groups); root `Manifest.indices` only carries global
+    /// indices.
+    #[prost(message, repeated, tag = "5")]
+    pub indices: ::prost::alloc::vec::Vec<IndexMetadata>,
 }
 impl ::prost::Name for ColumnManifest {
     const NAME: &'static str = "ColumnManifest";

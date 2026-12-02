@@ -388,6 +388,11 @@ message ColumnManifest {
    * the legacy layout, where the root carries the full schema.
    */
   repeated lance.file.Field fields = 4;
+
+  // Index segments owned by this group. Index files live on the group's base
+  // (or root for legacy groups); root `Manifest.indices` only carries global
+  // indices.
+  repeated IndexMetadata indices = 5;
 }
 
 /* The files of one column group within one table fragment. The fragment

@@ -48,6 +48,7 @@ use lance_io::utils::{
     read_version,
 };
 use lance_table::format::{Fragment, IndexMetadata, SelfDescribingFileReader};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::manifest::read_manifest_indexes;
 use roaring::RoaringBitmap;
 use tracing::{info, instrument};
@@ -352,6 +353,31 @@ pub(crate) fn warn_about_unsupported_indices(indices: &[IndexMetadata]) {
 /// build, including the one that could have read it. Index bookkeeping - name
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
+async fn load_group_indices(dataset: &Dataset) -> Result<Vec<IndexMetadata>> {
+    if dataset.manifest.column_manifests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut indices = Vec::new();
+    for reference in &dataset.manifest.column_manifests {
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.object_store.as_ref(),
+            &dataset.base,
+            &dataset.manifest.base_paths,
+            reference,
+        )
+        .await?;
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await?;
+        indices.extend(group.indices);
+    }
+    Ok(indices)
+}
+
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
     let metadata_key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -361,12 +387,19 @@ pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexM
     let mut indices = dataset
         .index_cache
         .get_or_insert_with_key(metadata_key, || async {
-            let loaded = read_manifest_indexes(
+            let mut loaded = read_manifest_indexes(
                 &dataset.object_store,
                 &dataset.manifest_location,
                 &dataset.manifest,
             )
             .await?;
+            let root_uuids: HashSet<Uuid> = loaded.iter().map(|index| index.uuid).collect();
+            loaded.extend(
+                load_group_indices(dataset)
+                    .await?
+                    .into_iter()
+                    .filter(|index| !root_uuids.contains(&index.uuid)),
+            );
             warn_about_unsupported_indices(&loaded);
             warn_about_indices_hidden_by_frag_reuse(&dataset.manifest, &loaded);
             Ok(loaded)

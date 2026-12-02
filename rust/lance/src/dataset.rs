@@ -1272,10 +1272,12 @@ impl Dataset {
             let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
                 cached
             } else {
-                let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
+                let (group_store, path) =
+                    group_manifest_location(object_store, base, &manifest.base_paths, reference)
+                        .await?;
                 let loaded = Arc::new(
                     read_column_manifest_checked(
-                        object_store,
+                        group_store.as_ref(),
                         &path,
                         &reference.manifest_path,
                         reference.manifest_size,
@@ -1317,6 +1319,7 @@ impl Dataset {
         let groups = load_column_groups_for_fields(
             &self.object_store,
             &self.base,
+            &self.manifest.base_paths,
             &self.uri,
             &self.session,
             &self.manifest.column_manifests,
@@ -1363,6 +1366,7 @@ impl Dataset {
         let groups = load_column_groups_for_fields(
             object_store,
             base,
+            &manifest.base_paths,
             uri,
             session,
             &manifest.column_manifests,
@@ -5525,6 +5529,34 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
+/// Read the index metadata owned by the previous group manifests. It is not in
+/// the root index section, so a commit has to carry it forward explicitly.
+async fn read_group_indices_for_commit(
+    object_store: &ObjectStore,
+    base: &Path,
+    manifest: &Manifest,
+) -> Result<std::collections::HashMap<u32, Vec<IndexMetadata>>> {
+    let mut previous = std::collections::HashMap::new();
+    for reference in &manifest.column_manifests {
+        if reference.manifest_path.is_empty() {
+            continue;
+        }
+        let (store, path) =
+            group_manifest_location(object_store, base, &manifest.base_paths, reference).await?;
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await?;
+        if !group.indices.is_empty() {
+            previous.insert(reference.group_id, group.indices);
+        }
+    }
+    Ok(previous)
+}
+
 /// Commit a manifest file and create a copy at the latest manifest path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
@@ -5532,7 +5564,7 @@ pub(crate) async fn write_manifest_file(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
-    indices: Option<Vec<IndexMetadata>>,
+    mut indices: Option<Vec<IndexMetadata>>,
     config: &ManifestWriteConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
@@ -5622,35 +5654,117 @@ pub(crate) async fn write_manifest_file(
         .or_else(|| {
             (!manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
         });
+    let removed_index_uuids: HashSet<Uuid> = transaction
+        .as_ref()
+        .and_then(|transaction| transaction.as_pb().operation.as_ref())
+        .and_then(|operation| match operation {
+            lance_table::format::pb::transaction::Operation::CreateIndex(create) => {
+                Some(create.removed_indices.iter())
+            }
+            _ => None,
+        })
+        .map(|removed| {
+            removed
+                .filter_map(|index| {
+                    index
+                        .uuid
+                        .as_ref()
+                        .and_then(|uuid| Uuid::from_slice(&uuid.uuid).ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut storage_manifest = None;
     if let Some(pack_size) = pack_size
         && let Some(mut split) = manifest
             .split_for_storage(pack_size)
             .map_err(CommitError::OtherError)?
     {
+        // Move index metadata whose files and covered fields both belong to a
+        // group into that group's manifest. This is the strict co-location
+        // path: root keeps only global indices.
+        if let Some(indices) = indices.as_mut() {
+            for (group_index, group) in split.groups.iter_mut().enumerate() {
+                let group_base = split.root.column_manifests[group_index].base_id;
+                let Some(group_base) = group_base else {
+                    continue;
+                };
+                let group_fields: HashSet<i32> = group.field_ids.iter().copied().collect();
+                let mut retained = Vec::with_capacity(indices.len());
+                for index in indices.drain(..) {
+                    if index.base_id == Some(group_base)
+                        && index
+                            .fields
+                            .iter()
+                            .all(|field| group_fields.contains(field))
+                    {
+                        group.indices.push(index);
+                    } else {
+                        retained.push(index);
+                    }
+                }
+                *indices = retained;
+            }
+        }
+        let previous_group_indices =
+            read_group_indices_for_commit(object_store, base_path, manifest)
+                .await
+                .map_err(CommitError::OtherError)?;
         for (reference, group) in split
             .root
             .column_manifests
             .iter_mut()
-            .zip(split.groups.iter())
+            .zip(split.groups.iter_mut())
         {
+            if let Some(previous) = previous_group_indices.get(&group.group_id) {
+                for index in previous {
+                    if !removed_index_uuids.contains(&index.uuid)
+                        && !group
+                            .indices
+                            .iter()
+                            .any(|existing| existing.uuid == index.uuid)
+                    {
+                        group.indices.push(index.clone());
+                    }
+                }
+            }
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
             let unchanged = manifest.column_manifests.iter().any(|previous| {
                 previous.group_id == group.group_id
                     && previous.field_ids == group.field_ids
+                    && previous.base_id == reference.base_id
                     && previous.manifest_path == reference.manifest_path
             });
             if unchanged {
                 reference.manifest_size = manifest
                     .column_manifests
                     .iter()
-                    .find(|previous| previous.manifest_path == reference.manifest_path)
+                    .find(|previous| {
+                        previous.base_id == reference.base_id
+                            && previous.manifest_path == reference.manifest_path
+                    })
                     .and_then(|previous| previous.manifest_size);
             } else {
-                let (written, size) = write_column_manifest(object_store, base_path, group)
-                    .await
-                    .map_err(CommitError::OtherError)?;
+                let (group_store, group_base) = match reference.base_id {
+                    Some(base_id) => {
+                        let base = manifest.base_paths.get(&base_id).ok_or_else(|| {
+                            CommitError::OtherError(Error::invalid_input(format!(
+                                "column group base id {base_id} is not registered"
+                            )))
+                        })?;
+                        let (store, path) = ObjectStore::from_uri(&base.path)
+                            .await
+                            .map_err(CommitError::OtherError)?;
+                        (store, path)
+                    }
+                    None => (Arc::new(object_store.clone()), base_path.clone()),
+                };
+                let (written, size) =
+                    write_column_manifest(group_store.as_ref(), &group_base, group)
+                        .await
+                        .map_err(CommitError::OtherError)?;
                 debug_assert_eq!(written, path);
                 reference.manifest_size = Some(size);
             }
@@ -5826,9 +5940,41 @@ async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<bool
 #[cfg(test)]
 mod tests;
 
+pub(crate) async fn group_manifest_location(
+    object_store: &ObjectStore,
+    base: &Path,
+    base_paths: &std::collections::HashMap<u32, lance_table::format::BasePath>,
+    reference: &ColumnManifestRef,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    match reference.base_id {
+        Some(base_id) => {
+            let base_path = base_paths.get(&base_id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} references unknown base id {base_id}",
+                    reference.group_id
+                ))
+            })?;
+            let (store, mut path) = ObjectStore::from_uri(&base_path.path).await?;
+            // Local store URIs yield a relative object path, while the group
+            // manifest reader addresses the local filesystem directly.
+            if base_path.path.starts_with("file://") && !path.as_ref().starts_with('/') {
+                path = Path::from(format!("/{path}"));
+            }
+            let manifest_path =
+                resolve_column_manifest_path(&path, reference.manifest_path.as_str());
+            Ok((store, manifest_path))
+        }
+        None => Ok((
+            Arc::new(object_store.clone()),
+            resolve_column_manifest_path(base, reference.manifest_path.as_str()),
+        )),
+    }
+}
+
 async fn load_column_groups_for_fields(
     object_store: &ObjectStore,
     base: &Path,
+    base_paths: &std::collections::HashMap<u32, lance_table::format::BasePath>,
     uri: &str,
     session: &Session,
     references: &[ColumnManifestRef],
@@ -5850,10 +5996,11 @@ async fn load_column_groups_for_fields(
         let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
+            let (group_store, path) =
+                group_manifest_location(object_store, base, base_paths, reference).await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
-                    object_store,
+                    group_store.as_ref(),
                     &path,
                     &reference.manifest_path,
                     reference.manifest_size,
