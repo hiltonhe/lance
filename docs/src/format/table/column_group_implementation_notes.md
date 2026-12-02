@@ -149,6 +149,9 @@ new group). A sharded root's `schema_directory` therefore always resolves.
 - P2 adds `Dataset::list_column_groups`, `drop_column_group`, and
   `name_column_group`. Drop goes through `drop_columns`; naming only changes
   field metadata and commits a projection.
+- `Dataset::move_column_group` copies an existing group's data files to another
+  registered base and commits the new paths/base ids with a no-value-change
+  merge. The old objects remain for time travel and are removed by normal GC.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a
