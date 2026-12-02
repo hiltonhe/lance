@@ -40,7 +40,11 @@ use lance_table::format::column_manifest::{
     COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY, field_column_group,
 };
 use lance_table::format::{
-    ColumnManifestRef, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, overlay::TOMBSTONE_FIELD_ID,
+    ColumnManifestRef, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
+    overlay::TOMBSTONE_FIELD_ID,
+};
+use lance_table::io::column_manifest::{
+    read_column_manifest_checked, resolve_column_manifest_path,
 };
 
 pub mod optimize;
@@ -342,6 +346,82 @@ fn find_column_group<'a>(
     Err(Error::invalid_input(format!(
         "column group `{name}` version `{version}` does not exist"
     )))
+}
+
+/// Copy a group's existing data files to another registered base and commit
+/// the new paths/base ids. Rows and field ids do not change.
+pub(super) async fn move_column_group(
+    dataset: &mut Dataset,
+    name: &str,
+    version: &str,
+    target_base: u32,
+) -> Result<()> {
+    if !dataset.manifest.base_paths.contains_key(&target_base) {
+        return Err(Error::invalid_input(format!(
+            "column group base id {target_base} is not registered on this dataset"
+        )));
+    }
+    let reference = find_column_group(dataset, name, version)?.clone();
+    if reference.base_id == Some(target_base) {
+        return Ok(());
+    }
+    let group_store = dataset.object_store(reference.base_id).await?;
+    let group_path = resolve_column_manifest_path(&dataset.base, &reference.manifest_path);
+    let group = read_column_manifest_checked(
+        group_store.as_ref(),
+        &group_path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await?;
+
+    let target_store = dataset.object_store(Some(target_base)).await?;
+    let target_dir = dataset.data_file_dir_for_base(Some(target_base))?;
+    let mut replacements: HashMap<(u64, String), DataFile> = HashMap::new();
+    for fragment in &group.fragments {
+        for file in &fragment.files {
+            let (source_store, source_path) = dataset.resolve_data_file_location(file).await?;
+            let bytes = source_store.read_one_all(&source_path).await?;
+            let target_path = target_dir.clone().join(file.path.as_str());
+            target_store.put(&target_path, &bytes).await?;
+            let mut moved = file.clone();
+            moved.base_id = Some(target_base);
+            replacements.insert((fragment.fragment_id, file.path.clone()), moved);
+        }
+    }
+    if replacements.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "column group `{name}` version `{version}` has no data files to move"
+        )));
+    }
+
+    let mut fragments = (*dataset.manifest.fragments).clone();
+    let mut moved = 0usize;
+    for fragment in &mut fragments {
+        for file in &mut fragment.files {
+            if let Some(replacement) = replacements.get(&(fragment.id, file.path.clone())) {
+                *file = replacement.clone();
+                moved += 1;
+            }
+        }
+    }
+    if moved != replacements.len() {
+        return Err(Error::internal(format!(
+            "column group `{name}` version `{version}` has {} files outside the live manifest",
+            replacements.len() - moved
+        )));
+    }
+
+    let operation = Operation::Merge {
+        fragments,
+        schema: dataset.schema().clone(),
+        preserves_nullability: true,
+    };
+    let transaction = Transaction::new(dataset.manifest.version, operation, None);
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await?;
+    Ok(())
 }
 
 /// Drop every field of a business group through the normal `drop_columns`

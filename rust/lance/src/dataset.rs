@@ -4961,6 +4961,20 @@ impl Dataset {
         schema_evolution::drop_column_group(self, name, version).await
     }
 
+    /// Move an existing group's data files to another registered base.
+    ///
+    /// This copies the group's files (not just metadata), then commits the new
+    /// paths/base ids with a no-value-change merge. The group object stays at
+    /// the dataset root; rows and field ids do not change.
+    pub async fn move_column_group(
+        &mut self,
+        name: &str,
+        version: &str,
+        target_base: u32,
+    ) -> Result<()> {
+        schema_evolution::move_column_group(self, name, version, target_base).await
+    }
+
     /// Give an anonymous group a business name/version without moving data.
     pub async fn name_column_group(
         &mut self,

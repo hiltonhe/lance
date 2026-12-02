@@ -2280,6 +2280,14 @@ class LanceDataset(pa.dataset.Dataset):
         """Give an anonymous group a business name/version."""
         self._ds.name_column_group(group_id, name, version)
 
+    def move_column_group(self, name: str, version: str, target_base: int):
+        """Copy an existing group's data files to another registered base.
+
+        The old files remain until the normal cleanup path removes unreferenced
+        versions; rows and field ids do not change.
+        """
+        self._ds.move_column_group(name, version, target_base)
+
     def add_columns(
         self,
         transforms: (

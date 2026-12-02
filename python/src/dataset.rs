@@ -3391,6 +3391,26 @@ impl Dataset {
         Ok(())
     }
 
+    /// Copy an existing group's data files to another registered base.
+    fn move_column_group(
+        &mut self,
+        name: String,
+        version: String,
+        target_base: u32,
+    ) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .move_column_group(&name, &version, target_base)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     /// Add NULL columns with only ArrowSchema.
     #[pyo3(signature = (schema))]
     fn add_columns_with_schema(&mut self, schema: PyArrowType<ArrowSchema>) -> PyResult<()> {
