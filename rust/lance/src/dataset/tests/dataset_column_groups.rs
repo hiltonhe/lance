@@ -1489,8 +1489,14 @@ async fn group_manifest_owns_colocated_index() {
 async fn group_and_global_indices_coexist() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let base1 = tempfile::tempdir().unwrap();
-    let base2 = tempfile::tempdir().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
     let (schema, batches) = bench_batches(100, 2);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     let mut dataset = Dataset::write(
@@ -1500,18 +1506,8 @@ async fn group_and_global_indices_coexist() {
             max_rows_per_file: ROWS,
             column_groups: ColumnGroupMode::Fixed(10),
             initial_bases: Some(vec![
-                BasePath::new(
-                    1,
-                    format!("file://{}", base1.path().display()),
-                    Some("idx-a".into()),
-                    false,
-                ),
-                BasePath::new(
-                    2,
-                    format!("file://{}", base2.path().display()),
-                    Some("idx-b".into()),
-                    false,
-                ),
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
             ]),
             skip_auto_cleanup: true,
             ..Default::default()
