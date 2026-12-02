@@ -792,10 +792,18 @@ async fn plain_add_columns_does_not_fill_a_named_group() {
 async fn named_groups_can_use_different_bases() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let base1 = tempfile::tempdir().unwrap();
-    let base2 = tempfile::tempdir().unwrap();
-    let base1_path = format!("file://{}", base1.path().display());
-    let base2_path = format!("file://{}", base2.path().display());
+    // Default is two local file bases (an OSS stand-in). Set
+    // LANCE_OSS_BASE_1/2 to run against real object stores, e.g.
+    // oss://bucket/prefix-a and oss://bucket/prefix-b.
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let bases_are_local = local_base1.is_some() && local_base2.is_some();
 
     let (schema, batches) = bench_batches(100, 2);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
@@ -875,13 +883,18 @@ async fn named_groups_can_use_different_bases() {
     }
     seen.sort_unstable();
     assert_eq!(seen, vec![1, 2], "two groups should use two bases");
-    for (base, label) in [(base1.path(), "base 1"), (base2.path(), "base 2")] {
-        let files = std::fs::read_dir(base)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_file())
-            .count();
-        assert!(files > 0, "{label} should physically hold group data files");
+    if bases_are_local {
+        for (base, label) in [
+            (local_base1.as_ref().unwrap().path(), "base 1"),
+            (local_base2.as_ref().unwrap().path(), "base 2"),
+        ] {
+            let files = std::fs::read_dir(base)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_file())
+                .count();
+            assert!(files > 0, "{label} should physically hold group data files");
+        }
     }
 
     let reopened = Dataset::open(uri).await.unwrap();
