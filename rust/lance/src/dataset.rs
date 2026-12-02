@@ -183,8 +183,8 @@ pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use projected::ProjectedDataset;
 pub use schema_evolution::{
-    BatchInfo, BatchUDF, ColumnAlteration, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode,
-    NewColumnTransform, UDFCheckpointStore,
+    BatchInfo, BatchUDF, ColumnAlteration, ColumnGroupInfo, ColumnGroupKey, ColumnGroupSpec,
+    ColumnGroupWriteMode, NewColumnTransform, UDFCheckpointStore,
 };
 pub use take::TakeBuilder;
 pub use update_join_options::{UpdateJoinOptions, UpdateJoinStrategy};
@@ -4945,6 +4945,30 @@ impl Dataset {
             Some(&column_group),
         )
         .await
+    }
+
+    /// List the persisted column groups, including their business names when
+    /// they have one.
+    pub fn list_column_groups(&self) -> Result<Vec<ColumnGroupInfo>> {
+        schema_evolution::list_column_groups(self)
+    }
+
+    /// Drop every field of a business column group.
+    ///
+    /// This is a metadata-only drop; data files become unreachable and are
+    /// removed by the normal cleanup path. Other groups are untouched.
+    pub async fn drop_column_group(&mut self, name: &str, version: &str) -> Result<()> {
+        schema_evolution::drop_column_group(self, name, version).await
+    }
+
+    /// Give an anonymous group a business name/version without moving data.
+    pub async fn name_column_group(
+        &mut self,
+        group_id: u32,
+        name: &str,
+        version: &str,
+    ) -> Result<()> {
+        schema_evolution::name_column_group(self, group_id, name, version).await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.

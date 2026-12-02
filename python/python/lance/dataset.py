@@ -2218,6 +2218,7 @@ class LanceDataset(pa.dataset.Dataset):
         group_version: str,
         mode: str = "ensure",
         columns: List[str] | None = None,
+        base_id: Optional[int] = None,
         read_columns: List[str] | None = None,
         batch_size: Optional[int] = None,
     ):
@@ -2241,6 +2242,9 @@ class LanceDataset(pa.dataset.Dataset):
         columns : list of str, optional
             The new columns that belong to the group. Defaults to all new
             columns.
+        base_id : int, optional
+            Registered base to write this group's data file to. The group
+            object stays at the dataset root.
         read_columns : list of str, optional
             Columns a UDF reads; inferred for SQL expressions.
         batch_size : int, optional
@@ -2253,9 +2257,28 @@ class LanceDataset(pa.dataset.Dataset):
             group_version,
             mode,
             columns,
+            base_id,
             read_columns,
             batch_size,
         )
+
+    def list_column_groups(self):
+        """List persisted column groups.
+
+        Named groups include ``name`` and ``version``; groups created by width
+        packing have ``None`` for both. Each entry also has ``group_id``,
+        ``field_ids``, ``field_names``, ``manifest_path``, and
+        ``manifest_size``.
+        """
+        return self._ds.list_column_groups()
+
+    def drop_column_group(self, name: str, version: str):
+        """Drop every field of a business-named column group."""
+        self._ds.drop_column_group(name, version)
+
+    def name_column_group(self, group_id: int, name: str, version: str):
+        """Give an anonymous group a business name/version."""
+        self._ds.name_column_group(group_id, name, version)
 
     def add_columns(
         self,

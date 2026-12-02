@@ -893,6 +893,36 @@ pub async fn open_update_writer(
     .await
 }
 
+/// Open an update writer whose data file lands on a registered base.
+///
+/// The fragment's existing files stay on their bases; only the new file uses
+/// `base_id`. The group object itself still lives at the dataset root.
+pub async fn open_update_writer_on_base(
+    version: ConcreteFileVersion,
+    dataset: &Dataset,
+    schema: &Schema,
+    base_id: u32,
+    allow_external_blob_outside_bases: bool,
+) -> Result<Box<dyn GenericWriter>> {
+    let object_store = dataset.object_store(Some(base_id)).await?;
+    let base_dir = dataset.data_file_dir_for_base(Some(base_id))?;
+    let external_base_resolver = match version {
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
+            write::blob_v2_external_base_resolver(Some(dataset), &WriteParams::default(), schema)
+                .await?
+        }
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
+    };
+    let options = WriterOptions::update(
+        dataset.session.store_registry(),
+        external_base_resolver,
+        allow_external_blob_outside_bases,
+        FileWriterOptions::default(),
+    )
+    .with_target_base(base_id);
+    open_writer(version, object_store.as_ref(), schema, &base_dir, options).await
+}
+
 pub async fn open_update_writer_with_options(
     version: ConcreteFileVersion,
     dataset: &Dataset,

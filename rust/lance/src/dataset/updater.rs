@@ -67,6 +67,10 @@ pub struct Updater {
 
     write_version: ConcreteFileVersion,
 
+    /// When set, the new data file is written to this registered base instead
+    /// of the dataset's primary store. Existing fragment files are untouched.
+    target_base: Option<u32>,
+
     finished: bool,
 
     deletion_restorer: DeletionRestorer,
@@ -185,6 +189,7 @@ impl Updater {
             final_schema,
             allow_external_blob_outside_bases: false,
             write_version,
+            target_base: None,
             finished: false,
             deletion_restorer: DeletionRestorer::new(
                 deletion_vector,
@@ -266,13 +271,29 @@ impl Updater {
     ///
     /// Internal use only.
     async fn new_writer(&mut self, schema: Schema) -> Result<Box<dyn GenericWriter>> {
-        versions::open_update_writer(
-            self.write_version,
-            self.dataset(),
-            &schema,
-            self.allow_external_blob_outside_bases,
-        )
-        .await
+        if let Some(base_id) = self.target_base {
+            versions::open_update_writer_on_base(
+                self.write_version,
+                self.dataset(),
+                &schema,
+                base_id,
+                self.allow_external_blob_outside_bases,
+            )
+            .await
+        } else {
+            versions::open_update_writer(
+                self.write_version,
+                self.dataset(),
+                &schema,
+                self.allow_external_blob_outside_bases,
+            )
+            .await
+        }
+    }
+
+    /// Place the file this updater writes on a registered base.
+    pub(super) fn set_target_base(&mut self, base_id: Option<u32>) {
+        self.target_base = base_id;
     }
 
     /// Allow trusted existing external blob references to pass through an update rewrite.
@@ -363,15 +384,24 @@ impl Updater {
                         true,
                     )
                     .await?;
-                    group.writer = Some(
+                    group.writer = Some(if let Some(base_id) = self.target_base {
+                        versions::open_update_writer_on_base(
+                            self.write_version,
+                            dataset,
+                            &group.schema,
+                            base_id,
+                            self.allow_external_blob_outside_bases,
+                        )
+                        .await?
+                    } else {
                         versions::open_update_writer(
                             self.write_version,
                             dataset,
                             &group.schema,
                             self.allow_external_blob_outside_bases,
                         )
-                        .await?,
-                    );
+                        .await?
+                    });
                 }
             }
             for group in group_writers.iter_mut() {

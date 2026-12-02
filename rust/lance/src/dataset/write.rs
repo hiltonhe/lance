@@ -2598,6 +2598,14 @@ impl WriterOptions {
         }
     }
 
+    /// Write this update's data file into a registered base. The caller passes
+    /// the base's full data directory, so the writer must not add `data/` again.
+    pub(super) fn with_target_base(mut self, base_id: u32) -> Self {
+        self.base_id = Some(base_id);
+        self.add_data_dir = false;
+        self
+    }
+
     /// Options for data files written from `params`, under the base's `data/`
     /// directory. Writes into a registered base override `add_data_dir` and
     /// `base_id`; dataset writes override the source store registry.

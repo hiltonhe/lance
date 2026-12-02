@@ -3289,7 +3289,7 @@ impl Dataset {
     }
 
     /// Add new columns and place them in a business-named column group.
-    #[pyo3(signature = (transforms, group_name, group_version, mode, columns = None, read_columns = None, batch_size = None))]
+    #[pyo3(signature = (transforms, group_name, group_version, mode, columns = None, base_id = None, read_columns = None, batch_size = None))]
     fn add_columns_with_groups(
         &mut self,
         py: Python<'_>,
@@ -3298,6 +3298,7 @@ impl Dataset {
         group_version: String,
         mode: &str,
         columns: Option<Vec<String>>,
+        base_id: Option<u32>,
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> PyResult<()> {
@@ -3319,6 +3320,7 @@ impl Dataset {
             },
             mode,
             columns: columns.unwrap_or_default(),
+            base_id,
         };
         let mut new_self = self.ds.as_ref().clone();
         let new_self = rt()
@@ -3331,6 +3333,61 @@ impl Dataset {
             .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
 
+        Ok(())
+    }
+
+    /// List persisted column groups with their business names when present.
+    fn list_column_groups(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let groups = self
+            .ds
+            .list_column_groups()
+            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+        groups
+            .into_iter()
+            .map(|group| {
+                let dict = PyDict::new(py);
+                dict.set_item("name", group.name)?;
+                dict.set_item("version", group.version)?;
+                dict.set_item("group_id", group.group_id)?;
+                dict.set_item("field_ids", group.field_ids)?;
+                dict.set_item("field_names", group.field_names)?;
+                dict.set_item("manifest_path", group.manifest_path)?;
+                dict.set_item("manifest_size", group.manifest_size)?;
+                Ok(dict.into_any().unbind())
+            })
+            .collect()
+    }
+
+    /// Drop every field of a business-named column group.
+    fn drop_column_group(&mut self, name: String, version: String) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self.drop_column_group(&name, &version).await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Name an anonymous group without moving its data.
+    fn name_column_group(
+        &mut self,
+        group_id: u32,
+        name: String,
+        version: String,
+    ) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .name_column_group(group_id, &name, &version)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
         Ok(())
     }
 
