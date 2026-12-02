@@ -11,6 +11,7 @@ use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
@@ -28,6 +29,44 @@ use crate::{Table, TableState, TableView};
 use super::CommitIndexHook;
 use super::migration::migrate_indices;
 
+/// Append index metadata owned by column-group manifests, skipping entries the
+/// root listing already carries.
+async fn append_group_indices(
+    state: &TableState,
+    manifest: &Manifest,
+    indices: &mut Vec<IndexMetadata>,
+) -> Result<()> {
+    if manifest.column_manifests.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
+    for reference in &manifest.column_manifests {
+        if reference.manifest_path.is_empty() {
+            continue;
+        }
+        let (store, path) = crate::manifest::group_manifest_location(
+            &state.object_store,
+            &state.base,
+            &manifest.base_paths,
+            reference,
+        )
+        .await?;
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await?;
+        for index in group.indices {
+            if seen.insert(index.uuid) {
+                indices.push(index);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl TableState {
     /// Read raw index entries from the physical manifest selected by this handle.
     #[doc(hidden)]
@@ -35,39 +74,44 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<Vec<IndexMetadata>> {
-        if let Some(binding) = self.selected_manifest(manifest) {
-            Box::pin(binding.read_indices(self, manifest)).await
+        let mut indices = if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await?
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
-            Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
+            snapshot.indices.as_deref().cloned().unwrap_or_default()
         } else {
-            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
-        }
+            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await?
+        };
+        append_group_indices(self, manifest, &mut indices).await?;
+        Ok(indices)
     }
 
     pub(crate) async fn read_index_metadata_generation_verified(
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
-        let Some(pos) = manifest.index_section else {
-            return Ok((vec![], true));
+        let mut indices = if let Some(pos) = manifest.index_section {
+            if let Some(section) = crate::manifest::read_index_section_conditional(
+                &self.object_store,
+                &self.manifest_location,
+                pos,
+            )
+            .await?
+            {
+                let contract = CoveringContract::of(manifest);
+                section
+                    .indices
+                    .into_iter()
+                    .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let indices = self.read_index_metadata(manifest).await?;
+                return Ok((indices, false));
+            }
+        } else {
+            Vec::new()
         };
-        if let Some(section) = crate::manifest::read_index_section_conditional(
-            &self.object_store,
-            &self.manifest_location,
-            pos,
-        )
-        .await?
-        {
-            let contract = CoveringContract::of(manifest);
-            let indices = section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok((indices, true));
-        }
-        let indices = self.read_index_metadata(manifest).await?;
-        Ok((indices, false))
+        append_group_indices(self, manifest, &mut indices).await?;
+        Ok((indices, true))
     }
 
     /// Scope index listings and query plans to the selected manifest.

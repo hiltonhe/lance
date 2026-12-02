@@ -147,6 +147,7 @@ mod tests {
                 )],
             }],
             fields: Vec::new(),
+            indices: Vec::new(),
         }
     }
 

@@ -40,6 +40,7 @@ mod test_util;
 pub use builder::TableBuilder;
 pub use commit::{CommitBuilder, CommitIndexHook};
 pub use fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader, FragmentSession};
+pub use manifest::{group_base_location, group_manifest_location};
 pub use session::TableSession;
 pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};

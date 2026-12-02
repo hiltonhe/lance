@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::{HashMap, HashSet};
+
 use lance_core::utils::backoff::Backoff;
 
 use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRACE_FILE_AUDIT};
@@ -15,7 +17,9 @@ use lance_table::format::{
     DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig, pb,
     storage_contract::finalize_manifest_storage_version,
 };
-use lance_table::io::column_manifest::{column_manifest_path, write_column_manifest};
+use lance_table::io::column_manifest::{
+    column_manifest_path, read_column_manifest_checked, write_column_manifest,
+};
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     write_manifest_file_to_path,
@@ -25,6 +29,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
 use prost::Message;
+use uuid::Uuid;
 
 use crate::blob::thresholds::validate_blob_threshold_metadata;
 use crate::frag_reuse::{
@@ -411,6 +416,39 @@ pub(super) async fn write_manifest_file_for_transaction(
     .await
 }
 
+/// Read the index metadata owned by the previous group manifests. It is not in
+/// the root index section, so a commit has to carry it forward explicitly.
+async fn read_group_indices_for_commit(
+    object_store: &ObjectStore,
+    base: &Path,
+    manifest: &Manifest,
+) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
+    let mut previous = HashMap::new();
+    for reference in &manifest.column_manifests {
+        if reference.manifest_path.is_empty() {
+            continue;
+        }
+        let (store, path) = crate::manifest::group_manifest_location(
+            object_store,
+            base,
+            &manifest.base_paths,
+            reference,
+        )
+        .await?;
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await?;
+        if !group.indices.is_empty() {
+            previous.insert(reference.group_id, group.indices);
+        }
+    }
+    Ok(previous)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_manifest(
     object_store: &ObjectStore,
@@ -549,35 +587,113 @@ async fn publish_manifest(
         .or_else(|| {
             (!manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
         });
+    let removed_index_uuids: HashSet<Uuid> = transaction
+        .as_ref()
+        .and_then(|transaction| transaction.as_pb().operation.as_ref())
+        .and_then(|operation| match operation {
+            lance_table::format::pb::transaction::Operation::CreateIndex(create) => {
+                Some(create.removed_indices.iter())
+            }
+            _ => None,
+        })
+        .map(|removed| {
+            removed
+                .filter_map(|index| {
+                    index
+                        .uuid
+                        .as_ref()
+                        .and_then(|uuid| Uuid::from_slice(&uuid.uuid).ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut storage_manifest = None;
     if let Some(pack_size) = pack_size
         && let Some(mut split) = manifest
             .split_for_storage(pack_size)
             .map_err(CommitError::OtherError)?
     {
+        // Move index metadata whose files and covered fields both belong to a
+        // group into that group's manifest. This is the strict co-location
+        // path: root keeps only global indices.
+        if let Some(indices) = indices.as_mut() {
+            for (group_index, group) in split.groups.iter_mut().enumerate() {
+                let group_base = split.root.column_manifests[group_index].base_id;
+                let Some(group_base) = group_base else {
+                    continue;
+                };
+                let group_fields: HashSet<i32> = group.field_ids.iter().copied().collect();
+                let mut retained = Vec::with_capacity(indices.len());
+                for index in indices.drain(..) {
+                    if index.base_id == Some(group_base)
+                        && index
+                            .fields
+                            .iter()
+                            .all(|field| group_fields.contains(field))
+                    {
+                        group.indices.push(index);
+                    } else {
+                        retained.push(index);
+                    }
+                }
+                *indices = retained;
+            }
+        }
+        let previous_group_indices =
+            read_group_indices_for_commit(object_store, base_path, manifest)
+                .await
+                .map_err(CommitError::OtherError)?;
         for (reference, group) in split
             .root
             .column_manifests
             .iter_mut()
-            .zip(split.groups.iter())
+            .zip(split.groups.iter_mut())
         {
+            if let Some(previous) = previous_group_indices.get(&group.group_id) {
+                for index in previous {
+                    if !removed_index_uuids.contains(&index.uuid)
+                        && !group
+                            .indices
+                            .iter()
+                            .any(|existing| existing.uuid == index.uuid)
+                    {
+                        group.indices.push(index.clone());
+                    }
+                }
+            }
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
             let unchanged = manifest.column_manifests.iter().any(|previous| {
                 previous.group_id == group.group_id
                     && previous.field_ids == group.field_ids
+                    && previous.base_id == reference.base_id
                     && previous.manifest_path == reference.manifest_path
             });
             if unchanged {
                 reference.manifest_size = manifest
                     .column_manifests
                     .iter()
-                    .find(|previous| previous.manifest_path == reference.manifest_path)
+                    .find(|previous| {
+                        previous.base_id == reference.base_id
+                            && previous.manifest_path == reference.manifest_path
+                    })
                     .and_then(|previous| previous.manifest_size);
             } else {
-                let (written, size) = write_column_manifest(object_store, base_path, group)
-                    .await
-                    .map_err(CommitError::OtherError)?;
+                let (written, size) = match reference.base_id {
+                    Some(base_id) => {
+                        let (group_store, group_base) =
+                            crate::manifest::group_base_location(&manifest.base_paths, base_id)
+                                .await
+                                .map_err(CommitError::OtherError)?;
+                        write_column_manifest(group_store.as_ref(), &group_base, group)
+                            .await
+                            .map_err(CommitError::OtherError)?
+                    }
+                    None => write_column_manifest(object_store, base_path, group)
+                        .await
+                        .map_err(CommitError::OtherError)?,
+                };
                 debug_assert_eq!(written, path);
                 reference.manifest_size = Some(size);
             }

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
@@ -15,7 +19,7 @@ use lance_io::utils::{
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
-    ColumnManifest, ColumnManifestRef, IndexMetadata, MAGIC, Manifest, pb,
+    BasePath, ColumnManifest, ColumnManifestRef, IndexMetadata, MAGIC, Manifest, pb,
     populate_manifest_schema_dictionaries, storage_contract::check_manifest_storage_version,
 };
 use lance_table::io::{
@@ -72,6 +76,47 @@ pub struct ManifestSections {
     tagged: Option<TaggedManifest>,
 }
 
+/// Resolve a registered base id to its object store and root path.
+pub async fn group_base_location(
+    base_paths: &HashMap<u32, BasePath>,
+    base_id: u32,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    let base_path = base_paths.get(&base_id).ok_or_else(|| {
+        Error::invalid_input(format!("column group references unknown base id {base_id}"))
+    })?;
+    let (store, mut path) = ObjectStore::from_uri(&base_path.path).await?;
+    // Local store URIs yield a relative object path, while the group manifest
+    // reader and writer address the local filesystem directly.
+    if base_path.path.starts_with("file://") && !path.as_ref().starts_with('/') {
+        path = Path::from(format!("/{path}"));
+    }
+    Ok((store, path))
+}
+
+/// Resolve a column-group manifest reference to its object store and path.
+///
+/// A group may live on a registered base (`reference.base_id`): its object
+/// path is relative to that base's root, not the primary dataset directory.
+pub async fn group_manifest_location(
+    object_store: &ObjectStore,
+    base: &Path,
+    base_paths: &HashMap<u32, BasePath>,
+    reference: &ColumnManifestRef,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    match reference.base_id {
+        Some(base_id) => {
+            let (store, base_dir) = group_base_location(base_paths, base_id).await?;
+            let manifest_path =
+                resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str());
+            Ok((store, manifest_path))
+        }
+        None => Ok((
+            Arc::new(object_store.clone()),
+            resolve_column_manifest_path(base, reference.manifest_path.as_str()),
+        )),
+    }
+}
+
 /// Reassemble a root manifest with its immutable column-group manifests.
 ///
 /// Group objects are content-addressed and immutable, so they are cached by
@@ -91,14 +136,17 @@ pub(crate) async fn reassemble_column_groups(
     for reference in &manifest.column_manifests {
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
+            base_id: reference.base_id,
         };
         let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
+            let (store, path) =
+                group_manifest_location(object_store, base, &manifest.base_paths, reference)
+                    .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
-                    object_store,
+                    store.as_ref(),
                     &path,
                     &reference.manifest_path,
                     reference.manifest_size,
@@ -171,6 +219,7 @@ pub(crate) async fn load_root_manifest(
 async fn load_column_groups_for_fields(
     object_store: &ObjectStore,
     base: &Path,
+    base_paths: &HashMap<u32, BasePath>,
     uri: &str,
     session: &TableSession,
     references: &[ColumnManifestRef],
@@ -188,14 +237,16 @@ async fn load_column_groups_for_fields(
         }
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
+            base_id: reference.base_id,
         };
         let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
+            let (store, path) =
+                group_manifest_location(object_store, base, base_paths, reference).await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
-                    object_store,
+                    store.as_ref(),
                     &path,
                     &reference.manifest_path,
                     reference.manifest_size,
@@ -241,6 +292,7 @@ async fn assemble_projected_manifest(
     let groups = load_column_groups_for_fields(
         object_store,
         base,
+        &manifest.base_paths,
         uri,
         session,
         &manifest.column_manifests,

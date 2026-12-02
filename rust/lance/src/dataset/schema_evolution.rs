@@ -51,9 +51,7 @@ use lance_table::format::{
     ColumnManifestRef, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
     apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
 };
-use lance_table::io::column_manifest::{
-    read_column_manifest_checked, resolve_column_manifest_path,
-};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 
 pub use lance_table::format::ColumnAlteration;
 
@@ -495,9 +493,13 @@ pub(super) async fn move_column_group(
     if reference.base_id == Some(target_base) {
         return Ok(());
     }
-    let group_store = dataset.object_store(reference.base_id).await?;
-    let group_path =
-        resolve_column_manifest_path(&dataset.table_state.base, &reference.manifest_path);
+    let (group_store, group_path) = crate::dataset::group_manifest_location(
+        &dataset.table_state.object_store,
+        &dataset.table_state.base,
+        &dataset.manifest.base_paths,
+        &reference,
+    )
+    .await?;
     let group = read_column_manifest_checked(
         group_store.as_ref(),
         &group_path,

@@ -110,20 +110,25 @@ impl CacheKey for ManifestKey<'_> {
     }
 }
 
-/// Cache key for an immutable column-group manifest, addressed by its path.
+/// Cache key for an immutable column-group manifest, addressed by its path and
+/// the registered base that stores it.
 ///
 /// Unlike [`ManifestKey`], this key carries no table version: a group manifest
 /// is immutable, so an unchanged group stays a cache hit across table versions.
 #[derive(Debug)]
 pub struct ColumnManifestKey<'a> {
     pub path: &'a str,
+    pub base_id: Option<u32>,
 }
 
 impl CacheKey for ColumnManifestKey<'_> {
     type ValueType = ColumnManifest;
 
     fn key(&self) -> Cow<'_, str> {
-        Cow::Owned(format!("column-manifest/{}", self.path))
+        match self.base_id {
+            Some(base_id) => Cow::Owned(format!("column-manifest/{base_id}/{}", self.path)),
+            None => Cow::Owned(format!("column-manifest/{}", self.path)),
+        }
     }
 
     fn type_name() -> &'static str {

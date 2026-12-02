@@ -4464,6 +4464,17 @@ impl DatasetTakeRows for Dataset {
     }
 }
 
+/// Resolve a column-group manifest reference, including groups stored on a
+/// registered base.
+pub(crate) async fn group_manifest_location(
+    object_store: &ObjectStore,
+    base: &Path,
+    base_paths: &HashMap<u32, lance_table::format::BasePath>,
+    reference: &lance_table::format::ColumnManifestRef,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    lance_table_runtime::group_manifest_location(object_store, base, base_paths, reference).await
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
