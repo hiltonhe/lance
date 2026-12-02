@@ -36,8 +36,10 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-use lance_table::format::{DataFile, file_top_level_fields, top_level_owner_map};
-use lance_table::io::column_manifest::resolve_column_manifest_path;
+use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
+use lance_table::io::column_manifest::{
+    read_column_manifest_checked, resolve_column_manifest_path,
+};
 use roaring::RoaringBitmap;
 
 const BASE_COLUMNS: usize = 8;
@@ -502,6 +504,7 @@ fn new_group_spec(columns: &[&str], mode: ColumnGroupWriteMode) -> ColumnGroupSp
         },
         mode,
         columns: columns.iter().map(|column| column.to_string()).collect(),
+        base_id: None,
     }
 }
 
@@ -780,6 +783,250 @@ async fn plain_add_columns_does_not_fill_a_named_group() {
         .expect("named group must still exist");
     assert_eq!(after_named.1, named.1, "named group fields changed");
     assert_eq!(after_named.2, named.2, "named group object changed");
+}
+
+/// Two business groups can live on two different registered bases (two
+/// object stores). The group objects stay at the dataset root; only their data
+/// files move.
+#[tokio::test]
+async fn named_groups_can_use_different_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("labels-a".into()), false),
+                BasePath::new(2, base2_path, Some("labels-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let add = |name: &str, version: &str, column: &str, base_id: u32| {
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: name.to_string(),
+                version: version.to_string(),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: vec![column.to_string()],
+            base_id: Some(base_id),
+        };
+        let transform =
+            NewColumnTransform::SqlExpressions(vec![(column.to_string(), "col_0".to_string())]);
+        (transform, spec)
+    };
+
+    let (transform, spec) = add("traffic_light", "2026-12", "tl_red", 1);
+    dataset
+        .add_columns_with_groups(transform, None, None, spec)
+        .await
+        .unwrap();
+    let (transform, spec) = add("weather", "2026-12", "rain", 2);
+    dataset
+        .add_columns_with_groups(transform, None, None, spec)
+        .await
+        .unwrap();
+
+    let store = dataset.object_store(None).await.unwrap();
+    let mut seen = Vec::new();
+    for reference in &dataset.manifest().column_manifests {
+        let is_ours = reference.field_ids.iter().any(|id| {
+            let field = dataset.schema().field_by_id(*id).unwrap();
+            field.name == "tl_red" || field.name == "rain"
+        });
+        if !is_ours {
+            continue;
+        }
+        let path = resolve_column_manifest_path(&dataset.base, &reference.manifest_path);
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        let bases: Vec<Option<u32>> = group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| file.base_id))
+            .collect();
+        assert!(!bases.is_empty());
+        assert!(
+            bases.iter().all(|base| base.is_some()),
+            "group files should be on a non-primary base: {bases:?}"
+        );
+        seen.push(bases[0].unwrap());
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![1, 2], "two groups should use two bases");
+    for (base, label) in [(base1.path(), "base 1"), (base2.path(), "base 2")] {
+        let files = std::fs::read_dir(base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count();
+        assert!(files > 0, "{label} should physically hold group data files");
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "rain"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS as usize);
+}
+
+#[tokio::test]
+async fn list_and_drop_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("tl_red".into(), "col_0".into()),
+                ("tl_yellow".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            new_group_spec(
+                &["tl_red", "tl_yellow"],
+                ColumnGroupWriteMode::NewGeneration,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let listed = dataset.list_column_groups().unwrap();
+    let named = listed
+        .iter()
+        .find(|group| group.name.as_deref() == Some("traffic_light"))
+        .expect("named group should be listed");
+    assert_eq!(named.version.as_deref(), Some("2026-12"));
+    assert_eq!(named.field_names, vec!["tl_red", "tl_yellow"]);
+
+    let old_refs: Vec<(u32, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter(|reference| reference.group_id != named.group_id)
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    dataset
+        .drop_column_group("traffic_light", "2026-12")
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("tl_red").is_none());
+    assert!(reopened.schema().field("tl_yellow").is_none());
+    assert!(
+        reopened
+            .list_column_groups()
+            .unwrap()
+            .iter()
+            .all(|group| group.name.as_deref() != Some("traffic_light"))
+    );
+    let after: std::collections::HashMap<u32, String> = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    for (group_id, path) in old_refs {
+        assert_eq!(after.get(&group_id), Some(&path), "group {group_id} moved");
+    }
+    assert_eq!(
+        single_column_values(&reopened, "col_0").await.len(),
+        2 * ROWS
+    );
+}
+
+#[tokio::test]
+async fn name_an_anonymous_group_and_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let group_id = dataset.list_column_groups().unwrap()[0].group_id;
+    dataset
+        .name_column_group(group_id, "legacy_labels", "v1")
+        .await
+        .unwrap();
+    let listed = dataset.list_column_groups().unwrap();
+    let named = listed
+        .iter()
+        .find(|group| group.group_id == group_id)
+        .unwrap();
+    assert_eq!(named.name.as_deref(), Some("legacy_labels"));
+    assert_eq!(named.version.as_deref(), Some("v1"));
+
+    let before = listed.len();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("legacy_extra".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "legacy_labels".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::Append,
+                columns: vec!["legacy_extra".to_string()],
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let after = dataset.list_column_groups().unwrap();
+    assert_eq!(after.len(), before);
+    let named = after
+        .iter()
+        .find(|group| group.group_id == group_id)
+        .unwrap();
+    assert!(named.field_names.contains(&"legacy_extra".to_string()));
 }
 
 #[tokio::test]

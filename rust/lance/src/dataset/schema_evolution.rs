@@ -48,8 +48,8 @@ use lance_table::format::column_manifest::{
     COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY, field_column_group,
 };
 use lance_table::format::{
-    Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, apply_column_metadata_alteration,
-    overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
+    ColumnManifestRef, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
+    apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
 };
 
 pub use lance_table::format::ColumnAlteration;
@@ -395,6 +395,181 @@ pub struct ColumnGroupSpec {
     /// Columns from this batch that belong to the group. Empty means all new
     /// top-level columns added by the call.
     pub columns: Vec<String>,
+    /// Store this call's data file on a registered base instead of the primary
+    /// store. The group object stays at the dataset root.
+    pub base_id: Option<u32>,
+}
+
+/// A persisted business column group, as returned by
+/// [`Dataset::list_column_groups`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnGroupInfo {
+    /// Business name, or `None` for a group created by width packing.
+    pub name: Option<String>,
+    /// Business version/generation, or `None` for an anonymous group.
+    pub version: Option<String>,
+    /// Internal group id (the smallest field id in the group).
+    pub group_id: u32,
+    pub field_ids: Vec<i32>,
+    pub field_names: Vec<String>,
+    pub manifest_path: String,
+    pub manifest_size: Option<u64>,
+}
+
+fn column_group_key_of_ref(
+    dataset: &Dataset,
+    reference: &ColumnManifestRef,
+) -> Option<(String, String)> {
+    let mut key: Option<(String, String)> = None;
+    for field_id in &reference.field_ids {
+        let field = dataset.schema().field_by_id(*field_id)?;
+        let this = field_column_group(field)?;
+        match &key {
+            Some(existing) if existing != &this => return None,
+            None => key = Some(this),
+            _ => {}
+        }
+    }
+    key
+}
+
+/// List the persisted groups, naming the ones that carry business metadata.
+pub(super) fn list_column_groups(dataset: &Dataset) -> Result<Vec<ColumnGroupInfo>> {
+    let mut groups = Vec::with_capacity(dataset.manifest.column_manifests.len());
+    for reference in &dataset.manifest.column_manifests {
+        let key = column_group_key_of_ref(dataset, reference);
+        let field_names = reference
+            .field_ids
+            .iter()
+            .filter_map(|field_id| dataset.schema().field_by_id(*field_id))
+            .map(|field| field.name.clone())
+            .collect();
+        groups.push(ColumnGroupInfo {
+            name: key.as_ref().map(|(name, _)| name.clone()),
+            version: key.map(|(_, version)| version),
+            group_id: reference.group_id,
+            field_ids: reference.field_ids.clone(),
+            field_names,
+            manifest_path: reference.manifest_path.clone(),
+            manifest_size: reference.manifest_size,
+        });
+    }
+    groups.sort_by_key(|group| group.group_id);
+    Ok(groups)
+}
+
+fn find_column_group<'a>(
+    dataset: &'a Dataset,
+    name: &str,
+    version: &str,
+) -> Result<&'a ColumnManifestRef> {
+    for reference in &dataset.manifest.column_manifests {
+        if column_group_key_of_ref(dataset, reference)
+            .is_some_and(|key| key.0 == name && key.1 == version)
+        {
+            return Ok(reference);
+        }
+    }
+    Err(Error::invalid_input(format!(
+        "column group `{name}` version `{version}` does not exist"
+    )))
+}
+
+/// Drop every field of a business group through the normal `drop_columns`
+/// path; the group ref disappears once its last field is gone.
+pub(super) async fn drop_column_group(
+    dataset: &mut Dataset,
+    name: &str,
+    version: &str,
+) -> Result<()> {
+    let field_names: Vec<String> = {
+        let reference = find_column_group(dataset, name, version)?;
+        reference
+            .field_ids
+            .iter()
+            .filter_map(|field_id| dataset.schema().field_by_id(*field_id))
+            .map(|field| field.name.clone())
+            .collect()
+    };
+    if field_names.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "column group `{name}` version `{version}` has no live fields"
+        )));
+    }
+    let names: Vec<&str> = field_names.iter().map(String::as_str).collect();
+    drop_columns(dataset, &names).await
+}
+
+/// Give an anonymous group a business name/version without moving its data.
+pub(super) async fn name_column_group(
+    dataset: &mut Dataset,
+    group_id: u32,
+    name: &str,
+    version: &str,
+) -> Result<()> {
+    if name.is_empty() || version.is_empty() {
+        return Err(Error::invalid_input(
+            "column group name and version must not be empty".to_string(),
+        ));
+    }
+    if name.len() > 128
+        || version.len() > 128
+        || name.chars().any(char::is_control)
+        || version.chars().any(char::is_control)
+    {
+        return Err(Error::invalid_input(
+            "column group name/version must be at most 128 bytes without control characters"
+                .to_string(),
+        ));
+    }
+    let reference = dataset
+        .manifest
+        .column_manifests
+        .iter()
+        .find(|reference| reference.group_id == group_id)
+        .ok_or_else(|| {
+            Error::invalid_input(format!("column group id {group_id} does not exist"))
+        })?;
+    for other in &dataset.manifest.column_manifests {
+        if other.group_id == group_id {
+            continue;
+        }
+        if column_group_key_of_ref(dataset, other)
+            .is_some_and(|key| key.0 == name && key.1 == version)
+        {
+            return Err(Error::invalid_input(format!(
+                "column group `{name}` version `{version}` already names group {}",
+                other.group_id
+            )));
+        }
+    }
+    let field_ids = reference.field_ids.clone();
+    let mut schema = dataset.schema().clone();
+    for field_id in &field_ids {
+        let field = schema.field_by_id_mut(*field_id).ok_or_else(|| {
+            Error::internal(format!(
+                "column group {group_id} references missing field {field_id}"
+            ))
+        })?;
+        field
+            .metadata
+            .insert(COLUMN_GROUP_NAME_KEY.to_string(), name.to_string());
+        field
+            .metadata
+            .insert(COLUMN_GROUP_VERSION_KEY.to_string(), version.to_string());
+    }
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::Project {
+            schema,
+            preserves_nullability: true,
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -482,6 +657,14 @@ fn validate_column_group_target(dataset: &Dataset, spec: &ColumnGroupSpec) -> Re
             "column group name/version must be at most 128 bytes without control characters"
                 .to_string(),
         ));
+    }
+
+    if let Some(base_id) = spec.base_id
+        && !dataset.manifest.base_paths.contains_key(&base_id)
+    {
+        return Err(Error::invalid_input(format!(
+            "column group base id {base_id} is not registered on this dataset"
+        )));
     }
 
     if dataset.manifest.column_manifests.is_empty() {
@@ -620,6 +803,7 @@ pub(super) async fn add_columns_to_fragments(
     if let Some(spec) = column_group {
         validate_column_group_target(dataset, spec)?;
     }
+    let target_base = column_group.and_then(|spec| spec.base_id);
     let only_nulls = adds_only_nulls(dataset, &transforms)?;
     reject_partial_add_on_mem_wal(dataset, only_nulls).await?;
 
@@ -656,6 +840,7 @@ pub(super) async fn add_columns_to_fragments(
                     .map(|cache| (cache, udf.output_schema.clone())),
                 None,
                 column_group.is_none(),
+                target_base,
             )
             .await?;
             Result::Ok((
@@ -740,6 +925,7 @@ pub(super) async fn add_columns_to_fragments(
                 None,
                 None,
                 column_group.is_none(),
+                target_base,
             )
             .await?;
             Ok((output_schema, result.fragments, result.fragments_to_cleanup))
@@ -753,6 +939,7 @@ pub(super) async fn add_columns_to_fragments(
                 None,
                 batch_size,
                 column_group.is_none(),
+                target_base,
             )
             .await?;
             Ok((output_schema, fragments.clone(), fragments))
@@ -767,6 +954,7 @@ pub(super) async fn add_columns_to_fragments(
                 None,
                 batch_size,
                 column_group.is_none(),
+                target_base,
             )
             .await?;
             Ok((output_schema, fragments.clone(), fragments))
@@ -1170,6 +1358,7 @@ fn validate_checkpoint_context(
 }
 
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 async fn add_columns_impl(
     fragments: &[FileFragment],
     read_columns: Option<Vec<String>>,
@@ -1178,6 +1367,7 @@ async fn add_columns_impl(
     result_cache: Option<(Arc<dyn UDFCheckpointStore>, Arc<ArrowSchema>)>,
     schemas: Option<(Schema, Schema)>,
     split_by_column_group: bool,
+    target_base: Option<u32>,
 ) -> Result<AddColumnFragments> {
     let read_columns_ref = read_columns.as_deref();
     let mapper_ref = mapper.as_ref();
@@ -1236,6 +1426,7 @@ async fn add_columns_impl(
                 return Err(e);
             }
         };
+        updater.set_target_base(target_base).await?;
         // New columns that land in several column groups go into one file per
         // group, so no file spans groups and none falls back to the root. A
         // business group is written as one file, so it disables this split.
@@ -1342,6 +1533,7 @@ async fn add_columns_from_stream(
     schemas: Option<(Schema, Schema)>,
     batch_size: Option<u32>,
     split_by_column_group: bool,
+    target_base: Option<u32>,
 ) -> Result<Vec<Fragment>> {
     let mut new_fragments = Vec::with_capacity(fragments.len());
     let mut last_seen_batch: Option<RecordBatch> = None;
@@ -1356,6 +1548,7 @@ async fn add_columns_from_stream(
                 return Err(e);
             }
         };
+        updater.set_target_base(target_base).await?;
         if split_by_column_group {
             updater.enable_column_group_splits();
         }
@@ -1723,6 +1916,7 @@ pub(super) async fn alter_columns(
             None,
             Some((new_col_schema, new_schema.clone())),
             true,
+            None,
         )
         .await?;
 
@@ -4665,6 +4859,7 @@ mod test {
             None,
             None,
             true,
+            None,
         )
         .await?;
         let mut cached_fragment = checkpoint_result.fragments[0].clone();

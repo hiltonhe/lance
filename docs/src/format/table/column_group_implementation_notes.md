@@ -139,6 +139,13 @@ new group). A sharded root's `schema_directory` therefore always resolves.
   commit split joins or creates the group by that key, and a legacy unkeyed
   `add_columns` never fills a named group (it opens anonymous groups instead).
   One group per call is supported for now.
+- A group's data files can be written to a registered base by setting
+  `ColumnGroupSpec::base_id`; the group object stays at the dataset root and
+  readers resolve each data file through its `DataFile::base_id`. This is the
+  multi-OSS placement path.
+- P2 adds `Dataset::list_column_groups`, `drop_column_group`, and
+  `name_column_group`. Drop goes through `drop_columns`; naming only changes
+  field metadata and commits a projection.
 - Blob files, spilled-lineage files, and files with unknown/dropped field ids
   stay in the root and are never moved into a group.
 - A manually written multi-file fragment (one file per group) is covered by a

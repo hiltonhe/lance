@@ -409,6 +409,12 @@ impl Updater {
         self
     }
 
+    /// Place the data file this updater writes on a registered base, or back on
+    /// the primary store when `target_base` is `None`.
+    pub fn set_target_base(&mut self, target_base: Option<TargetBaseInfo>) {
+        self.target_base = target_base;
+    }
+
     /// The fragment being rewritten.
     pub fn fragment(&self) -> &FileFragment {
         &self.fragment
