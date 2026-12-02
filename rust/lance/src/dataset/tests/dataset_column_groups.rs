@@ -1163,6 +1163,109 @@ async fn move_an_existing_group_to_another_base() {
     assert_eq!(batch.num_rows(), 2 * ROWS);
 }
 
+/// An index built on a group must stay valid when that group's data files
+/// move to another base: index files stay at the root, row addresses do not
+/// change, and the reader resolves the moved data files through base_id.
+#[tokio::test]
+async fn index_survives_group_move_across_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let indices_before = dataset.describe_indices(None).await.unwrap().len();
+    assert!(indices_before > 0);
+    let rows_before = filtered_rows(&dataset, "tl_red = 0").await;
+    assert!(rows_before > 0);
+
+    dataset
+        .move_column_group("traffic_light", "v1", 2)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.describe_indices(None).await.unwrap().len(),
+        indices_before,
+        "moving data files must not drop the index"
+    );
+    assert_eq!(
+        filtered_rows(&reopened, "tl_red = 0").await,
+        rows_before,
+        "the same indexed filter should return the same rows"
+    );
+
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+async fn filtered_rows(dataset: &Dataset, filter: &str) -> usize {
+    let batches = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    batches.iter().map(|batch| batch.num_rows()).sum()
+}
+
 #[tokio::test]
 async fn named_group_requires_existing_column_groups() {
     let dir = tempfile::tempdir().unwrap();
