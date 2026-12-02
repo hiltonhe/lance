@@ -1266,6 +1266,84 @@ async fn filtered_rows(dataset: &Dataset, filter: &str) -> usize {
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
 
+/// P3a: index files can be written to a separate base while the index
+/// metadata stays in the root manifest.
+#[tokio::test]
+async fn index_files_can_live_on_a_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let metadata = dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.base_id, Some(2));
+
+    if let Some(local_base2) = &local_base2 {
+        let index_dir = local_base2.path().join(metadata.uuid.to_string());
+        let files = std::fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert!(files > 0, "index files should be on base 2");
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert!(loaded.iter().all(|index| index.base_id == Some(2)));
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+}
+
 #[tokio::test]
 async fn named_group_requires_existing_column_groups() {
     let dir = tempfile::tempdir().unwrap();

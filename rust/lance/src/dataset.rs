@@ -3561,27 +3561,29 @@ impl Dataset {
         }
     }
 
-    /// Get the indices directory for a specific index, considering its base_id
-    pub(crate) fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        match index.base_id.as_ref() {
+    /// Get the indices directory for a registered base.
+    pub(crate) fn index_dir_for_base(&self, base_id: Option<u32>) -> Result<Path> {
+        match base_id {
             Some(base_id) => {
-                let base_paths = &self.manifest.base_paths;
-                let base_path = base_paths.get(base_id).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "base_path id {} not found for index {}",
-                        base_id, index.uuid
-                    ))
+                let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
+                    Error::invalid_input(format!("base_path id {base_id} not found for index"))
                 })?;
                 let path = base_path.extract_path(self.session.store_registry())?;
                 if base_path.is_dataset_root {
                     Ok(path.join(INDICES_DIR))
                 } else {
-                    // For non-dataset-root base paths, we assume the path already points to the indices directory
+                    // For non-dataset-root base paths, the path already points
+                    // to the directory that holds index files.
                     Ok(path)
                 }
             }
-            None => Ok(self.base.clone().join(INDICES_DIR)),
+            None => Ok(self.indices_dir()),
         }
+    }
+
+    /// Get the indices directory for a specific index, considering its base_id
+    pub(crate) fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
+        self.index_dir_for_base(index.base_id)
     }
 
     pub fn session(&self) -> Arc<Session> {

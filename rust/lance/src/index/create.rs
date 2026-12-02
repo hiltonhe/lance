@@ -1200,6 +1200,94 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
     }
 }
 
+impl Dataset {
+    /// Build an index and store its files on a registered base.
+    ///
+    /// The index is built through the normal path first, then its files are
+    /// copied to the target base and `IndexMetadata::base_id` is updated in a
+    /// second commit. This is the P3a stepping stone: index files are isolated,
+    /// while the metadata still lives in the root manifest.
+    pub async fn create_index_on_base(
+        &mut self,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        replace: bool,
+        target_base: u32,
+    ) -> Result<IndexMetadata> {
+        let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        self.create_index(columns, index_type, name, params, replace)
+            .await?;
+        self.move_index_to_base(&index_name, target_base).await?;
+        self.load_indices_by_name(&index_name)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::internal(format!("index {index_name} vanished after move")))
+    }
+
+    /// Copy an existing index's files to a registered base and update
+    /// `IndexMetadata::base_id`. The old files stay for old versions and GC.
+    pub async fn move_index_to_base(&mut self, name: &str, target_base: u32) -> Result<()> {
+        if !self.manifest.base_paths.contains_key(&target_base) {
+            return Err(Error::invalid_input(format!(
+                "index base id {target_base} is not registered on this dataset"
+            )));
+        }
+        let indices = self.load_indices_by_name(name).await?;
+        if indices.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "index `{name}` does not exist"
+            )));
+        }
+        let target_root = self.index_dir_for_base(Some(target_base))?;
+        let target_store = self.object_store(Some(target_base)).await?;
+        let mut updated = Vec::with_capacity(indices.len());
+        let mut changed = false;
+        for index in &indices {
+            if index.base_id == Some(target_base) {
+                updated.push(index.clone());
+                continue;
+            }
+            let source_root = self.indice_files_dir(index)?;
+            let source_store = self.object_store(index.base_id).await?;
+            let source_dir = source_root.join(index.uuid.to_string());
+            let target_dir = target_root.clone().join(index.uuid.to_string());
+            let files = if let Some(files) = &index.files {
+                files.clone()
+            } else {
+                list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
+            };
+            for file in &files {
+                let source_path = source_dir.clone().join(file.path.as_str());
+                let target_path = target_dir.clone().join(file.path.as_str());
+                let bytes = source_store.read_one_all(&source_path).await?;
+                target_store.put(&target_path, &bytes).await?;
+            }
+            let mut moved = index.clone();
+            moved.base_id = Some(target_base);
+            moved.files = Some(files);
+            updated.push(moved);
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        let transaction = TransactionBuilder::new(
+            self.manifest.version,
+            Operation::CreateIndex {
+                new_indices: updated,
+                removed_indices: indices,
+            },
+        )
+        .build();
+        self.apply_commit(transaction, &Default::default(), &Default::default())
+            .await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod staged_tagged;
