@@ -2835,9 +2835,29 @@ impl Dataset {
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
     }
 
+    /// Get the indices directory for a registered base.
+    pub(crate) fn index_dir_for_base(&self, base_id: Option<u32>) -> Result<Path> {
+        match base_id {
+            Some(base_id) => {
+                let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
+                    Error::invalid_input(format!("base_path id {base_id} not found for index"))
+                })?;
+                let path = base_path.extract_path(self.session.store_registry())?;
+                if base_path.is_dataset_root {
+                    Ok(path.join(INDICES_DIR))
+                } else {
+                    // For non-dataset-root base paths, the path already points
+                    // to the directory that holds index files.
+                    Ok(path)
+                }
+            }
+            None => Ok(self.indices_dir()),
+        }
+    }
+
     /// Get the indices directory for a specific index, considering its base_id
     pub(crate) fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        self.table_view().indice_files_dir(index)
+        self.index_dir_for_base(index.base_id)
     }
 
     pub fn session(&self) -> Arc<Session> {
