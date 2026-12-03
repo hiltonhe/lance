@@ -20,7 +20,6 @@ use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_mani
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::read_manifest_with_groups;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -28,6 +27,8 @@ use std::future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+use super::inspection::read_manifest_with_groups_on_bases;
 
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
@@ -91,7 +92,7 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
-                        read_manifest_with_groups(
+                        read_manifest_with_groups_on_bases(
                             &state.object_store,
                             &location.path,
                             &state.base,

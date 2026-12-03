@@ -90,6 +90,8 @@ struct ReferencedFiles {
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
     index_uuids: HashSet<String>,
+    /// Group-owned index files per base (base id -> index UUIDs).
+    group_index_uuids: HashMap<u32, HashSet<String>>,
     /// Immutable column-group manifest objects (`_column_manifests/...`).
     group_paths: HashSet<Path>,
     /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged

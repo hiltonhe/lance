@@ -106,6 +106,52 @@ pub(super) fn validate_delete_rate_limit(rate: u64) -> Result<()> {
 }
 
 impl<'a> CleanupTask<'a> {
+    /// Remove index UUID directories on registered bases that no retained
+    /// manifest references. This covers both group-owned indices and root
+    /// indices whose files were placed on a base.
+    async fn cleanup_unreferenced_group_indexes(
+        &self,
+        retained: &HashMap<u32, HashSet<String>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            // A dataset-root base belongs to another dataset (shallow clone /
+            // branch source); its index directories are not ours to reap.
+            if base.is_dataset_root {
+                continue;
+            }
+            let base_id = *base_id;
+            let store = self.dataset.object_store(Some(base_id)).await?;
+            let root = self.dataset.index_dir_for_base(Some(base_id))?;
+            let entries = match store.read_dir(root.clone()).await {
+                Ok(entries) => entries,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            for name in entries {
+                if uuid::Uuid::parse_str(&name).is_err() {
+                    continue;
+                }
+                if retained
+                    .get(&base_id)
+                    .is_some_and(|uuids| uuids.contains(&name))
+                {
+                    continue;
+                }
+                let prefix = root.clone().join(name);
+                let mut count = 0u64;
+                let mut stream = store.read_dir_all(&prefix, None);
+                while let Some(entry) = stream.next().await {
+                    entry?;
+                    count += 1;
+                }
+                store.remove_dir_all(prefix).await?;
+                cleanup_result.lock().unwrap().stats.index_files_removed += count;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn delete_unreferenced_files(
         &self,
         mut inspection: CleanupInspection,
@@ -491,6 +537,11 @@ impl<'a> CleanupTask<'a> {
                     }
                 }
             }
+            self.cleanup_unreferenced_group_indexes(
+                &inspection.referenced_files.group_index_uuids,
+                &cleanup_result,
+            )
+            .await?;
         } else {
             // Nothing is deleted, so the stats describe what would be removed.
             all_files_to_remove

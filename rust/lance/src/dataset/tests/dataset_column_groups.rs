@@ -1525,6 +1525,101 @@ async fn group_manifest_owns_colocated_index() {
     );
 }
 
+#[tokio::test]
+async fn cleanup_removes_group_index_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("gc-a".into()), false),
+                BasePath::new(2, base2_path, Some("gc-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    let index = dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    let index_uuid = index.uuid;
+    let local_index_dir = local_base2
+        .as_ref()
+        .map(|base| base.path().join(index_uuid.to_string()));
+    if let Some(index_dir) = &local_index_dir {
+        assert!(index_dir.exists());
+    }
+
+    dataset.drop_index("tl_red_idx").await.unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    let current = reopened.version_id();
+    crate::dataset::cleanup::cleanup_old_versions(
+        &reopened,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(current),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(index_dir) = &local_index_dir {
+        assert!(
+            !index_dir.exists(),
+            "cleanup should remove unreferenced group index files from the base"
+        );
+    } else {
+        let store = reopened.object_store(Some(2)).await.unwrap();
+        let root = reopened.index_dir_for_base(Some(2)).unwrap();
+        let entries = store.read_dir(root).await.unwrap();
+        assert!(
+            !entries.contains(&index_uuid.to_string()),
+            "cleanup should remove the index UUID directory from the OSS base"
+        );
+    }
+}
+
 /// P3d: a root/global index and a group-owned index coexist; the merged
 /// listing exposes both and each filter still works.
 #[tokio::test]
