@@ -70,6 +70,7 @@ use lance_core::{
     },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry, uri_to_url};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::{
     feature_flags::{
         ensure_can_read_manifest, ensure_can_write_manifest, validate_auto_cleanup_config,
@@ -78,7 +79,7 @@ use lance_table::{
     io::{
         commit::{ManifestLocation, ManifestNamingScheme, read_version_hint},
         deletion::deletion_file_path,
-        manifest::{read_manifest_indexes, read_manifest_with_groups},
+        manifest::{read_manifest_indexes, read_manifest_root, read_manifest_with_groups},
     },
 };
 use object_store::ObjectMeta;
@@ -105,6 +106,8 @@ struct ReferencedFiles {
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
     index_uuids: HashSet<String>,
+    /// Group-owned index files per base (base id -> index UUIDs).
+    group_index_uuids: HashMap<u32, HashSet<String>>,
     /// Immutable column-group manifest objects (`_column_manifests/...`).
     group_paths: HashSet<Path>,
     /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
@@ -533,13 +536,49 @@ fn is_removed_detached_version(location: &ManifestLocation, base: &Path, error: 
         && error.is_not_found()
 }
 
+/// Read a root manifest and reassemble its groups, resolving group objects on
+/// their registered bases. Cleanup walks historical manifests, so it cannot use
+/// the root-only helper from lance-table.
+async fn read_manifest_with_groups_on_bases(
+    object_store: &ObjectStore,
+    path: &Path,
+    base: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(manifest);
+    }
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let (store, group_path) = crate::dataset::group_manifest_location(
+            object_store,
+            base,
+            &manifest.base_paths,
+            reference,
+        )
+        .await?;
+        groups.push(
+            read_column_manifest_checked(
+                store.as_ref(),
+                &group_path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    manifest.reassemble_column_groups(&groups)
+}
+
 async fn read_manifest_and_indexes(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     base: &Path,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let manifest =
-        read_manifest_with_groups(object_store, &location.path, base, location.size).await?;
+        read_manifest_with_groups_on_bases(object_store, &location.path, base, location.size)
+            .await?;
     ensure_can_read_manifest(&manifest)?;
     ensure_can_write_manifest(&manifest)?;
     let indexes = read_manifest_indexes(object_store, location, &manifest).await?;
@@ -1367,6 +1406,11 @@ impl<'a> CleanupTask<'a> {
             self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
                 .await?;
         }
+        let group_index_uuids = if in_working_set {
+            self.load_group_index_uuids(&manifest).await?
+        } else {
+            HashMap::new()
+        };
         let mut inspection = inspection.lock().unwrap();
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
@@ -1374,7 +1418,13 @@ impl<'a> CleanupTask<'a> {
             inspection.tagged_old_versions.insert(manifest.version);
         }
 
-        self.process_manifest(&manifest, &indexes, in_working_set, &mut inspection)?;
+        self.process_manifest(
+            &manifest,
+            &indexes,
+            &group_index_uuids,
+            in_working_set,
+            &mut inspection,
+        )?;
         let commit_ts = manifest.timestamp();
         if !in_working_set {
             inspection.old_manifests.insert(
@@ -1415,12 +1465,52 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    async fn load_group_index_uuids(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<HashMap<u32, HashSet<String>>> {
+        let mut by_base: HashMap<u32, HashSet<String>> = HashMap::new();
+        for reference in &manifest.column_manifests {
+            let (store, path) = crate::dataset::group_manifest_location(
+                &self.dataset.object_store,
+                &self.dataset.base,
+                &manifest.base_paths,
+                reference,
+            )
+            .await?;
+            let group = match read_column_manifest_checked(
+                store.as_ref(),
+                &path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await
+            {
+                Ok(group) => group,
+                // A damaged/missing old group object cannot contribute
+                // retained index UUIDs; do not fail the whole cleanup.
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            for index in group.indices {
+                if let Some(base_id) = index.base_id {
+                    by_base
+                        .entry(base_id)
+                        .or_default()
+                        .insert(index.uuid.to_string());
+                }
+            }
+        }
+        Ok(by_base)
+    }
+
     fn process_manifest(
         &self,
         manifest: &Manifest,
         indexes: &Vec<IndexMetadata>,
+        group_index_uuids: &HashMap<u32, HashSet<String>>,
         in_working_set: bool,
-        inspection: &mut MutexGuard<CleanupInspection>,
+        inspection: &mut MutexGuard<'_, CleanupInspection>,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
@@ -1451,6 +1541,15 @@ impl<'a> CleanupTask<'a> {
                 .group_paths
                 .insert(Path::from(reference.manifest_path.as_str()));
         }
+        if in_working_set {
+            for (base_id, uuids) in group_index_uuids {
+                referenced_files
+                    .group_index_uuids
+                    .entry(*base_id)
+                    .or_default()
+                    .extend(uuids.iter().cloned());
+            }
+        }
         if let Some(relative_tx_path) = &manifest.transaction_file {
             referenced_files
                 .tx_paths
@@ -1459,7 +1558,14 @@ impl<'a> CleanupTask<'a> {
 
         for index in indexes {
             let uuid_str = index.uuid.to_string();
-            referenced_files.index_uuids.insert(uuid_str);
+            referenced_files.index_uuids.insert(uuid_str.clone());
+            if let Some(base_id) = index.base_id {
+                referenced_files
+                    .group_index_uuids
+                    .entry(base_id)
+                    .or_default()
+                    .insert(uuid_str);
+            }
         }
 
         // Tagged FRI entries are recorded for row-map reference resolution
@@ -1567,6 +1673,52 @@ impl<'a> CleanupTask<'a> {
             }
         }
         true
+    }
+
+    /// Remove index UUID directories on registered bases that no retained
+    /// manifest references. This covers both group-owned indices and root
+    /// indices whose files were placed on a base.
+    async fn cleanup_unreferenced_group_indexes(
+        &self,
+        retained: &HashMap<u32, HashSet<String>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            // A dataset-root base belongs to another dataset (shallow clone /
+            // branch source); its index directories are not ours to reap.
+            if base.is_dataset_root {
+                continue;
+            }
+            let base_id = *base_id;
+            let store = self.dataset.object_store(Some(base_id)).await?;
+            let root = self.dataset.index_dir_for_base(Some(base_id))?;
+            let entries = match store.read_dir(root.clone()).await {
+                Ok(entries) => entries,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            for name in entries {
+                if uuid::Uuid::parse_str(&name).is_err() {
+                    continue;
+                }
+                if retained
+                    .get(&base_id)
+                    .is_some_and(|uuids| uuids.contains(&name))
+                {
+                    continue;
+                }
+                let prefix = root.clone().join(name);
+                let mut count = 0u64;
+                let mut stream = store.read_dir_all(&prefix, None);
+                while let Some(entry) = stream.next().await {
+                    entry?;
+                    count += 1;
+                }
+                store.remove_dir_all(prefix).await?;
+                cleanup_result.lock().unwrap().stats.index_files_removed += count;
+            }
+        }
+        Ok(())
     }
 
     async fn delete_unreferenced_files(
@@ -1895,6 +2047,11 @@ impl<'a> CleanupTask<'a> {
                     }
                 }
             }
+            self.cleanup_unreferenced_group_indexes(
+                &inspection.referenced_files.group_index_uuids,
+                &cleanup_result,
+            )
+            .await?;
         } else {
             // Nothing is deleted, so the stats describe what would be removed.
             all_files_to_remove
