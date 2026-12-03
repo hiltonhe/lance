@@ -2449,6 +2449,7 @@ mod tests {
             manifest_path: "_column_manifests/00/a.manifest".to_string(),
             base_id: None,
             manifest_size: None,
+            has_indices: None,
         }];
         manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
         manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;

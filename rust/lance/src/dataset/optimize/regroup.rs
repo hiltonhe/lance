@@ -221,6 +221,7 @@ async fn regroup_columns_with_mode(
             manifest_path: String::new(),
             base_id: None,
             manifest_size: None,
+            has_indices: None,
         })
         .collect::<Vec<_>>();
     let previous_refs = dataset.manifest.column_manifests.clone();

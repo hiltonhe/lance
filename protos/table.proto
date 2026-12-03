@@ -371,6 +371,14 @@ message ColumnManifestRef {
 
   // Size of the group manifest object in bytes, when known.
   optional uint64 manifest_size = 5;
+
+  /* Whether this group manifest currently owns index metadata.
+   *
+   * `None` means the writer predates this hint, so commit bookkeeping must
+   * inspect the group. `Some(false)` lets the next commit skip reading this
+   * group manifest when carrying group-owned indices forward.
+   */
+  optional bool has_indices = 6;
 }
 
 /* Immutable manifest for one column group. (Unstable.)

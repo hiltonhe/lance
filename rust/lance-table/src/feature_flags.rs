@@ -1262,6 +1262,7 @@ mod tests {
             manifest_path: "_column_manifests/ab/x.manifest".to_string(),
             base_id: None,
             manifest_size: Some(1),
+            has_indices: None,
         });
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(
@@ -1300,6 +1301,7 @@ mod tests {
             manifest_path: "_column_manifests/x.manifest".to_string(),
             base_id: None,
             manifest_size: Some(1),
+            has_indices: None,
         });
         assert!(validate_column_group_manifest(&manifest).is_err());
 

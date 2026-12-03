@@ -1165,6 +1165,10 @@ pub struct ColumnManifestRef {
     /// Size of the group manifest object in bytes, when known.
     #[prost(uint64, optional, tag = "5")]
     pub manifest_size: ::core::option::Option<u64>,
+    /// Whether this group manifest currently owns index metadata.
+    /// `None` means the writer predates this hint.
+    #[prost(bool, optional, tag = "6")]
+    pub has_indices: ::core::option::Option<bool>,
 }
 impl ::prost::Name for ColumnManifestRef {
     const NAME: &'static str = "ColumnManifestRef";

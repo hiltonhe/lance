@@ -142,6 +142,11 @@ pub struct ColumnManifestRef {
     /// Size of the group manifest object, when known. Storing it here avoids a
     /// HEAD request before every read.
     pub manifest_size: Option<u64>,
+    /// Whether this group manifest currently owns index metadata.
+    ///
+    /// `None` is the compatibility state for manifests written before this
+    /// hint existed; commit bookkeeping then has to inspect the group.
+    pub has_indices: Option<bool>,
 }
 
 impl From<&ColumnManifestRef> for pb::ColumnManifestRef {
@@ -152,6 +157,7 @@ impl From<&ColumnManifestRef> for pb::ColumnManifestRef {
             manifest_path: r.manifest_path.clone(),
             base_id: r.base_id,
             manifest_size: r.manifest_size,
+            has_indices: r.has_indices,
         }
     }
 }
@@ -171,6 +177,7 @@ impl TryFrom<pb::ColumnManifestRef> for ColumnManifestRef {
             manifest_path: p.manifest_path,
             base_id: p.base_id,
             manifest_size: p.manifest_size,
+            has_indices: p.has_indices,
         })
     }
 }
@@ -679,6 +686,7 @@ impl Manifest {
                     manifest_path: String::new(),
                     base_id,
                     manifest_size: None,
+                    has_indices: None,
                 }
             })
             .collect();
@@ -1433,6 +1441,7 @@ mod tests {
                 manifest_path: String::new(),
                 base_id: None,
                 manifest_size: None,
+                has_indices: None,
             },
             ColumnManifestRef {
                 group_id: 1,
@@ -1440,6 +1449,7 @@ mod tests {
                 manifest_path: String::new(),
                 base_id: None,
                 manifest_size: None,
+                has_indices: None,
             },
         ];
         let split = manifest.split_for_storage(8).unwrap().unwrap();
@@ -1459,6 +1469,7 @@ mod tests {
                 manifest_path: "_column_manifests/old0.manifest".to_string(),
                 base_id: None,
                 manifest_size: Some(1),
+                has_indices: None,
             },
             ColumnManifestRef {
                 group_id: 1,
@@ -1466,6 +1477,7 @@ mod tests {
                 manifest_path: "_column_manifests/old1.manifest".to_string(),
                 base_id: None,
                 manifest_size: Some(1),
+                has_indices: None,
             },
         ];
         let split = manifest.split_for_storage(8).unwrap().unwrap();
@@ -1593,6 +1605,7 @@ mod tests {
             manifest_path: path.to_string(),
             base_id: None,
             manifest_size: None,
+            has_indices: None,
         };
         for path in [
             "../outside.manifest",
@@ -1626,6 +1639,7 @@ mod tests {
                 manifest_path: String::new(),
                 base_id: None,
                 manifest_size: None,
+                has_indices: None,
             },
             ColumnManifestRef {
                 group_id: 1,
@@ -1633,6 +1647,7 @@ mod tests {
                 manifest_path: String::new(),
                 base_id: None,
                 manifest_size: None,
+                has_indices: None,
             },
         ];
         assert!(manifest.split_for_storage(1).is_err());
@@ -1709,6 +1724,7 @@ mod tests {
             manifest_path: format!("_column_manifests/{group_id}.manifest"),
             base_id: None,
             manifest_size: Some(1),
+            has_indices: None,
         }
     }
 

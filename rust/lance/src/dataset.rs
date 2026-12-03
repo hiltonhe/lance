@@ -1177,15 +1177,25 @@ impl Dataset {
                 .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
                 .collect::<Result<Vec<_>>>()?;
             crate::index::loading::warn_about_unsupported_indices(&indices);
-            let ds_index_cache = session.index_cache.for_dataset(uri);
-            let metadata_key = crate::session::index_caches::IndexMetadataKey {
-                version: manifest_location.version,
-                store_identity: &object_store.store_prefix,
-                e_tag: manifest_location.e_tag.as_deref(),
-            };
-            ds_index_cache
-                .insert_with_key(&metadata_key, Arc::new(indices))
-                .await;
+            // The root index section is not a complete listing once any group
+            // owns index metadata. Caching just the root here would make the
+            // later `load_all_indices` cache hit miss every group-owned index.
+            if manifest.reader_feature_flags & FLAG_COLUMN_GROUP_INDEX == 0
+                && !manifest
+                    .column_manifests
+                    .iter()
+                    .any(|reference| reference.has_indices == Some(true))
+            {
+                let ds_index_cache = session.index_cache.for_dataset(uri);
+                let metadata_key = crate::session::index_caches::IndexMetadataKey {
+                    version: manifest_location.version,
+                    store_identity: &object_store.store_prefix,
+                    e_tag: manifest_location.e_tag.as_deref(),
+                };
+                ds_index_cache
+                    .insert_with_key(&metadata_key, Arc::new(indices))
+                    .await;
+            }
         }
 
         // If transaction is also in the last block, we can take the opportunity to
@@ -3118,6 +3128,30 @@ impl Dataset {
         self.base.clone().join(INDICES_DIR)
     }
 
+    /// Resolve the object store and directory for a newly built index.
+    ///
+    /// `create_index_on_base` temporarily installs an index write target so all
+    /// index formats, including vector indexes, can write directly to the
+    /// target base instead of staging under the dataset root.
+    pub(crate) fn new_index_location(
+        &self,
+        uuid: impl std::borrow::Borrow<Uuid>,
+    ) -> (Arc<ObjectStore>, Path) {
+        let uuid = uuid.borrow();
+        match self.index_write_target.as_ref() {
+            Some((_, store, dir)) => (store.clone(), dir.clone().join(uuid.to_string())),
+            None => (
+                self.object_store.clone(),
+                self.indices_dir().join(uuid.to_string()),
+            ),
+        }
+    }
+
+    /// Directory for a newly built index, honoring the temporary write target.
+    pub(crate) fn new_index_dir(&self, uuid: impl std::borrow::Borrow<Uuid>) -> Path {
+        self.new_index_location(uuid).1
+    }
+
     pub fn transactions_dir(&self) -> Path {
         self.base.clone().join(TRANSACTIONS_DIR)
     }
@@ -4929,15 +4963,16 @@ impl Dataset {
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None).await
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, &[]).await
     }
 
     /// Append new columns and place them in a business-named column group.
     ///
     /// The group key is persisted in the new fields' metadata; a
     /// `NewGeneration` creates a new group, `Append` grows an existing one, and
-    /// `Ensure` does either. Only one group per call is supported for now: the
-    /// whole batch is written as one file per fragment in that group.
+    /// `Ensure` does either. This convenience method accepts one group per
+    /// call; use [`Self::add_columns_with_group_specs`] to place one batch in
+    /// multiple groups atomically.
     ///
     /// The group's fields are not auto-filled with later columns; callers
     /// choose the group for every batch explicitly.
@@ -4948,14 +4983,27 @@ impl Dataset {
         batch_size: Option<u32>,
         column_group: ColumnGroupSpec,
     ) -> Result<()> {
-        schema_evolution::add_columns(
-            self,
-            transforms,
-            read_columns,
-            batch_size,
-            Some(&column_group),
-        )
-        .await
+        self.add_columns_with_group_specs(transforms, read_columns, batch_size, vec![column_group])
+            .await
+    }
+
+    /// Append new columns and place them in several business-named column
+    /// groups in one atomic commit.
+    ///
+    /// Every spec must list its new top-level columns explicitly, and together
+    /// the specs must cover each new top-level column exactly once. The writer
+    /// emits one file per group per fragment and can place each group's file on
+    /// its own registered base. Existing groups and data files are never
+    /// rewritten unless named by an `Append` or `Ensure` spec.
+    pub async fn add_columns_with_group_specs(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        column_groups: Vec<ColumnGroupSpec>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, &column_groups)
+            .await
     }
 
     /// List the persisted column groups, including their business names when
@@ -4975,8 +5023,8 @@ impl Dataset {
     /// Move an existing group's data files to another registered base.
     ///
     /// This copies the group's files (not just metadata), then commits the new
-    /// paths/base ids with a no-value-change merge. The group object stays at
-    /// the dataset root; rows and field ids do not change.
+    /// paths/base ids with a no-value-change merge. The group manifest follows
+    /// the data to the target base; rows and field ids do not change.
     pub async fn move_column_group(
         &mut self,
         name: &str,
@@ -5541,9 +5589,24 @@ async fn read_group_indices_for_commit(
     base: &Path,
     manifest: &Manifest,
 ) -> Result<std::collections::HashMap<u32, Vec<IndexMetadata>>> {
+    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
+        & FLAG_COLUMN_GROUP_INDEX
+        != 0;
+    // Manifests written before per-ref hints existed always set the flag when
+    // any group owned an index. New manifests also mark each ref explicitly.
+    // When neither signal says an index may exist, avoid opening every group
+    // manifest just to discover that there is nothing to carry forward.
+    if !group_index_flag
+        && !manifest
+            .column_manifests
+            .iter()
+            .any(|reference| reference.has_indices == Some(true))
+    {
+        return Ok(std::collections::HashMap::new());
+    }
     let mut previous = std::collections::HashMap::new();
     for reference in &manifest.column_manifests {
-        if reference.manifest_path.is_empty() {
+        if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
         let (store, path) =
@@ -5734,6 +5797,7 @@ pub(crate) async fn write_manifest_file(
                     }
                 }
             }
+            reference.has_indices = Some(!group.indices.is_empty());
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
             let unchanged = manifest.column_manifests.iter().any(|previous| {

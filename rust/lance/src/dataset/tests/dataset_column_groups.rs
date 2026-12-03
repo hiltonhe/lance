@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Int8DictionaryArray, Int32Array, ListArray, RecordBatch, RecordBatchIterator,
-    StringArray, StructArray,
+    ArrayRef, FixedSizeListArray, Float32Array, Int8DictionaryArray, Int32Array, ListArray,
+    RecordBatch, RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -26,15 +26,18 @@ use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_f
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
 use crate::dataset::{
-    ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode, NewColumnTransform,
-    WriteMode, WriteParams,
+    BatchUDF, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
+    NewColumnTransform, WriteMode, WriteParams,
 };
 use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
+use lance_arrow::FixedSizeListArrayExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::CachedFileSize;
+use lance_linalg::distance::MetricType;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
 use lance_table::io::column_manifest::{
@@ -1475,6 +1478,20 @@ async fn group_manifest_owns_colocated_index() {
         })
         .unwrap();
     assert_eq!(reference.base_id, Some(2));
+    assert_eq!(
+        reference.has_indices,
+        Some(true),
+        "the indexed group reference must advertise its index metadata"
+    );
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|other| other.group_id != reference.group_id)
+            .all(|other| other.has_indices == Some(false)),
+        "unindexed group references must be marked so commits can skip them"
+    );
     let (store, path) = crate::dataset::group_manifest_location(
         reopened.object_store.as_ref(),
         &reopened.base,
@@ -1558,6 +1575,14 @@ async fn group_manifest_owns_colocated_index() {
             & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
         0,
         "the flag must clear when no group owns an index"
+    );
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "all group references must clear the index hint"
     );
 }
 
@@ -4478,4 +4503,444 @@ async fn grouped_root_refuses_plain_manifest_reader() {
         err.to_string().contains("column-group"),
         "unexpected error: {err}"
     );
+}
+
+/// A multi-group add-columns call writes each named group to its own base in
+/// one commit and leaves every pre-existing group object untouched.
+#[tokio::test]
+async fn add_columns_creates_multiple_groups_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("multi-a".into()), false),
+                BasePath::new(2, base2_path, Some("multi-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let version_before = dataset.version_id();
+    let before = group_refs(&dataset);
+    let refs_before = dataset.manifest().column_manifests.clone();
+    let transforms = NewColumnTransform::SqlExpressions(vec![
+        ("tl_red".to_string(), "col_0".to_string()),
+        ("rain".to_string(), "col_1".to_string()),
+    ]);
+    dataset
+        .add_columns_with_group_specs(
+            transforms,
+            None,
+            None,
+            vec![
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "traffic_light".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["tl_red".to_string()],
+                    base_id: Some(1),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "weather".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["rain".to_string()],
+                    base_id: Some(2),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.version_id(),
+        version_before + 1,
+        "all groups must land in one atomic commit"
+    );
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 2);
+    let after_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    for (id, fields, path) in &before {
+        let (new_fields, new_path) = after_map.get(id).unwrap();
+        assert_eq!(fields, new_fields, "existing group {id} changed fields");
+        assert_eq!(path, new_path, "existing group {id} changed object");
+    }
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "the new groups carry no indices yet"
+    );
+
+    let reference_for = |name: &str| {
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| {
+                reference.field_ids.iter().any(|id| {
+                    dataset
+                        .schema()
+                        .field_by_id(*id)
+                        .is_some_and(|field| field.name == name)
+                })
+            })
+            .unwrap()
+            .clone()
+    };
+    for (name, expected_base) in [("tl_red", 1), ("rain", 2)] {
+        let reference = reference_for(name);
+        assert_eq!(reference.base_id, Some(expected_base), "{name} base");
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.object_store.as_ref(),
+            &dataset.base,
+            &dataset.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert_eq!(group.fragments.len(), 2);
+        for fragment in &group.fragments {
+            assert_eq!(
+                fragment.files.len(),
+                1,
+                "each group gets one file per fragment"
+            );
+            assert!(
+                fragment
+                    .files
+                    .iter()
+                    .all(|file| file.base_id == Some(expected_base)),
+                "{name} files must live on base {expected_base}"
+            );
+        }
+    }
+    assert_eq!(
+        refs_before.len() + 2,
+        dataset.manifest().column_manifests.len()
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "rain"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+/// The per-ref index hint lets commit bookkeeping skip group manifests that
+/// cannot own index metadata. Delete those objects outright: the lookup must
+/// not try to open them.
+#[tokio::test]
+async fn group_index_hint_skips_unindexed_group_manifest_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(!dataset.manifest().column_manifests.is_empty());
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "an index-free grouped dataset must mark every group as index-free"
+    );
+
+    for reference in dataset.manifest().column_manifests.clone() {
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.object_store.as_ref(),
+            &dataset.base,
+            &dataset.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        store.as_ref().delete(&path).await.unwrap();
+    }
+
+    let previous = crate::dataset::read_group_indices_for_commit(
+        dataset.object_store.as_ref(),
+        &dataset.base,
+        dataset.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        previous.is_empty(),
+        "the commit path must not read groups that the hint says are index-free"
+    );
+}
+
+/// Vector indexes use the same writer target as scalar indexes and can now be
+/// built directly on a group's base without a staging copy under the root.
+#[tokio::test]
+async fn vector_index_can_be_direct_built_on_a_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..64))],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            column_groups: ColumnGroupMode::Fixed(1),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("vec-a".into()), false),
+                BasePath::new(2, base2_path, Some("vec-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let vector_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "vec",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            4,
+        ),
+        true,
+    )]));
+    let output_schema = vector_schema.clone();
+    let mapper = move |batch: &RecordBatch| {
+        let num_rows = batch.num_rows();
+        let values =
+            Float32Array::from_iter_values((0..num_rows * 4).map(|value| (value % 17) as f32));
+        let vector = FixedSizeListArray::try_new_from_values(values, 4)?;
+        Ok(RecordBatch::try_new(
+            output_schema.clone(),
+            vec![Arc::new(vector)],
+        )?)
+    };
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::BatchUDF(BatchUDF {
+                mapper: Box::new(mapper),
+                output_schema: vector_schema,
+                result_checkpoint: None,
+            }),
+            Some(vec!["id".to_string()]),
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "embedding".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["vec".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    let metadata = dataset
+        .create_index_on_base(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".to_string()),
+            &VectorIndexParams::ivf_flat(2, MetricType::L2),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.base_id, Some(2));
+    let root_index_dir = std::path::Path::new(uri)
+        .join("_indices")
+        .join(metadata.uuid.to_string());
+    assert!(
+        !root_index_dir.exists(),
+        "vector direct build must not stage index files under the dataset root"
+    );
+    let index_dir = base2.path().join(metadata.uuid.to_string());
+    assert!(
+        std::fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count()
+            > 0,
+        "vector index files should be written to base 2"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+}
+
+/// Appending with an omitted `base_id` must inherit the existing group's base
+/// rather than dropping the new file into the dataset root.
+#[tokio::test]
+async fn append_without_base_id_stays_on_the_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("append-a".into()), false),
+                BasePath::new(2, base2_path, Some("append-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_yellow".into(), "col_1".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::Append,
+                columns: vec!["tl_yellow".to_string()],
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reference = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                dataset
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_yellow")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(2));
+    let (store, path) = crate::dataset::group_manifest_location(
+        dataset.object_store.as_ref(),
+        &dataset.base,
+        &dataset.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert!(
+        group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id == Some(2)),
+        "all group files must remain on base 2"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "tl_yellow"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
 }

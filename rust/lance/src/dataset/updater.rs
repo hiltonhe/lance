@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 use arrow_array::RecordBatch;
@@ -56,6 +57,9 @@ pub struct Updater {
     /// Split new columns by column group. Only `add_columns` enables this: other
     /// callers of [`Updater`] rely on one file per update.
     split_by_column_group: bool,
+    /// Explicit business-group placement for a multi-group backfill. Each
+    /// target owns one output file and may select its own base.
+    column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
 
     /// The final schema of the fragment after the update.
     final_schema: Option<Schema>,
@@ -85,12 +89,25 @@ struct ColumnGroupWriter {
     /// Positions of this group's columns in the new-column batch.
     indices: Vec<usize>,
     schema: Schema,
+    /// Base selected for this output file.
+    base_id: Option<u32>,
     writer: Option<Box<dyn GenericWriter>>,
     seeds: SeedCollector,
 }
 
-/// A group file's schema and the positions of its columns in the batch.
-type ColumnGroupPart = (Schema, Vec<usize>);
+/// One explicitly requested business group in a multi-group backfill.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnGroupWriteTarget {
+    pub columns: HashSet<String>,
+    pub base_id: Option<u32>,
+}
+
+/// One output file's schema, column positions, and target base.
+struct ColumnGroupPart {
+    schema: Schema,
+    indices: Vec<usize>,
+    base_id: Option<u32>,
+}
 
 /// Whether `field` or one of its descendants is a blob column.
 fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
@@ -185,6 +202,7 @@ impl Updater {
             seeds: SeedCollector::disabled(),
             group_writers: None,
             split_by_column_group: false,
+            column_group_targets: None,
             write_schema,
             final_schema,
             allow_external_blob_outside_bases: false,
@@ -310,6 +328,12 @@ impl Updater {
         self.split_by_column_group = true;
     }
 
+    /// Use the explicit business-group placement for this backfill.
+    pub(super) fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
+        self.split_by_column_group = true;
+        self.column_group_targets = Some(targets);
+    }
+
     /// Split the new-column schema into one output file per column group.
     ///
     /// Returns `None` when splitting is disabled, the dataset has no persisted
@@ -319,14 +343,70 @@ impl Updater {
         if !self.split_by_column_group {
             return Ok(None);
         }
+        if write_schema.fields.is_empty() {
+            return Ok(None);
+        }
+        if write_schema.fields.iter().any(field_contains_blob) {
+            if self.column_group_targets.is_some() {
+                return Err(Error::not_supported(
+                    "a multi-group add-columns batch cannot include a blob column; \
+                     split the batch so blob columns are added separately"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        // A business call can name several groups in one batch. The caller
+        // has already validated that every new top-level field belongs to
+        // exactly one target; use that placement verbatim so each target gets
+        // its own file and base, including when the dataset's width packing
+        // would have chosen differently.
+        if let Some(targets) = &self.column_group_targets {
+            let mut assigned = HashSet::with_capacity(write_schema.fields.len());
+            let mut parts = Vec::with_capacity(targets.len());
+            for target in targets {
+                let mut indices = Vec::with_capacity(target.columns.len());
+                for (position, field) in write_schema.fields.iter().enumerate() {
+                    if target.columns.contains(&field.name) {
+                        indices.push(position);
+                    }
+                }
+                if indices.is_empty() {
+                    return Err(Error::invalid_input(
+                        "a multi-group add-columns target matched no new fields".to_string(),
+                    ));
+                }
+                for position in &indices {
+                    if !assigned.insert(*position) {
+                        return Err(Error::invalid_input(
+                            "a new column was assigned to more than one column group".to_string(),
+                        ));
+                    }
+                }
+                let ids: Vec<i32> = indices
+                    .iter()
+                    .map(|position| write_schema.fields[*position].id)
+                    .collect();
+                parts.push(ColumnGroupPart {
+                    schema: write_schema.project_by_ids(&ids, true),
+                    indices,
+                    base_id: target.base_id,
+                });
+            }
+            if assigned.len() != write_schema.fields.len() {
+                return Err(Error::invalid_input(
+                    "every new column must be assigned to exactly one column group".to_string(),
+                ));
+            }
+            return Ok(Some(parts));
+        }
+
         let manifest = self.fragment.dataset().manifest();
         let Some(pack_size) = manifest.column_groups_pack_size()? else {
             return Ok(None);
         };
-        if manifest.column_manifests.is_empty() || write_schema.fields.is_empty() {
-            return Ok(None);
-        }
-        if write_schema.fields.iter().any(field_contains_blob) {
+        if manifest.column_manifests.is_empty() {
             return Ok(None);
         }
         let new_fields: Vec<i32> = write_schema.fields.iter().map(|field| field.id).collect();
@@ -358,7 +438,11 @@ impl Updater {
                 .iter()
                 .map(|position| write_schema.fields[*position].id)
                 .collect();
-            parts.push((write_schema.project_by_ids(&ids, true), indices));
+            parts.push(ColumnGroupPart {
+                schema: write_schema.project_by_ids(&ids, true),
+                indices,
+                base_id: self.target_base,
+            });
         }
         Ok(Some(parts))
     }
@@ -384,7 +468,7 @@ impl Updater {
                         true,
                     )
                     .await?;
-                    group.writer = Some(if let Some(base_id) = self.target_base {
+                    group.writer = Some(if let Some(base_id) = group.base_id {
                         versions::open_update_writer_on_base(
                             self.write_version,
                             dataset,
@@ -560,9 +644,10 @@ impl Updater {
             self.group_writers = parts.map(|parts| {
                 parts
                     .into_iter()
-                    .map(|(schema, indices)| ColumnGroupWriter {
-                        indices,
-                        schema,
+                    .map(|part| ColumnGroupWriter {
+                        indices: part.indices,
+                        schema: part.schema,
+                        base_id: part.base_id,
                         writer: None,
                         seeds: SeedCollector::default(),
                     })

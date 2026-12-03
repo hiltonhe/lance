@@ -1112,7 +1112,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     let existing_indices = existing_indices.to_vec();
 
     let new_uuid = Uuid::new_v4();
-    let index_dir = dataset.indices_dir().join(new_uuid.to_string());
+    let index_dir = dataset.new_index_dir(new_uuid);
     let reference_index = &existing_indices[0].index;
     let ivf_model = reference_index.ivf_model();
     let quantizer = reference_index.quantizer();
@@ -2578,7 +2578,7 @@ pub(crate) async fn remap_index_file_v3(
     owned_fragments: Option<&RoaringBitmap>,
 ) -> Result<Vec<IndexFile>> {
     let dataset = dataset.clone();
-    let index_dir = dataset.indices_dir().join(new_uuid.to_string());
+    let index_dir = dataset.new_index_dir(new_uuid);
     let (_, element_type) = get_vector_type(dataset.schema(), &column)?;
     match index.sub_index_type() {
         (SubIndexType::Flat, QuantizationType::Flat) => match element_type {

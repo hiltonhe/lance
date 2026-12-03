@@ -706,10 +706,10 @@ impl<'a> CreateIndexBuilder<'a> {
                     ext.create_index(self.dataset, column, &index_id, self.params)
                         .await?;
                 }
-                // Capture file sizes after vector index creation
-                let index_dir = self.dataset.indices_dir().join(index_id.to_string());
-                let files =
-                    list_index_files_with_sizes(&self.dataset.object_store, &index_dir).await?;
+                // Capture file sizes after vector index creation from the
+                // same store and directory the index writer used.
+                let (index_store, index_dir) = self.dataset.new_index_location(index_id);
+                let files = list_index_files_with_sizes(index_store.as_ref(), &index_dir).await?;
                 CreatedIndex {
                     index_details: vector_index_details_default(),
                     index_version: self.index_type.version() as u32,
@@ -1235,12 +1235,12 @@ fn ensure_index_base_matches_group(
 }
 
 impl Dataset {
-    /// Build an index and store its files on a registered base.
+    /// Build an index directly on a registered base.
     ///
-    /// The index is built through the normal path first, then its files are
-    /// copied to the target base and `IndexMetadata::base_id` is updated in a
-    /// second commit. This is the P3a stepping stone: index files are isolated,
-    /// while the metadata still lives in the root manifest.
+    /// All index formats route their writers to the target base. When the
+    /// indexed fields belong to a co-located column group, the index metadata
+    /// is owned by that group's manifest; otherwise it remains a root/global
+    /// index with `IndexMetadata::base_id` set.
     pub async fn create_index_on_base(
         &mut self,
         columns: &[&str],
@@ -1261,28 +1261,21 @@ impl Dataset {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure_index_base_matches_group(self, &field_ids, target_base)?;
-        if (index_type as i32) < IndexType::Vector as i32 {
-            let store = self.object_store(Some(target_base)).await?;
-            let dir = self.index_dir_for_base(Some(target_base))?;
-            let previous = self.index_write_target.take();
-            self.index_write_target = Some((target_base, store, dir));
-            let result = CreateIndexBuilder::new(self, columns, index_type, params)
-                .name(index_name)
-                .replace(replace)
-                .base_id(Some(target_base))
-                .execute()
-                .await;
-            self.index_write_target = previous;
-            return result;
-        }
-        self.create_index(columns, index_type, name, params, replace)
-            .await?;
-        self.move_index_to_base(&index_name, target_base).await?;
-        self.load_indices_by_name(&index_name)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::internal(format!("index {index_name} vanished after move")))
+        // Route all index writers through the target base. Scalar builds have
+        // used this path directly; vector builds use the same LanceIndexStore
+        // and no longer need a build-at-root-then-copy fallback.
+        let store = self.object_store(Some(target_base)).await?;
+        let dir = self.index_dir_for_base(Some(target_base))?;
+        let previous = self.index_write_target.take();
+        self.index_write_target = Some((target_base, store, dir));
+        let result = CreateIndexBuilder::new(self, columns, index_type, params)
+            .name(index_name)
+            .replace(replace)
+            .base_id(Some(target_base))
+            .execute()
+            .await;
+        self.index_write_target = previous;
+        result
     }
 
     /// Copy an existing index's files to a registered base and update
