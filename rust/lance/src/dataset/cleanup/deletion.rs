@@ -106,6 +106,45 @@ pub(super) fn validate_delete_rate_limit(rate: u64) -> Result<()> {
 }
 
 impl<'a> CleanupTask<'a> {
+    /// Remove old group-manifest objects from data-only bases.
+    async fn cleanup_unreferenced_group_manifests(
+        &self,
+        retained: &HashMap<u32, HashSet<Path>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            if base.is_dataset_root {
+                continue;
+            }
+            let store = self.dataset.object_store(Some(*base_id)).await?;
+            let base_path = base.extract_path(self.dataset.session().store_registry())?;
+            let root = base_path.clone().join("_column_manifests");
+            let mut stream = store.read_dir_all(&root, None);
+            while let Some(entry) = stream.next().await {
+                let entry = entry?;
+                let relative = entry
+                    .location
+                    .as_ref()
+                    .strip_prefix(base_path.as_ref())
+                    .map(|path| path.trim_start_matches('/'))
+                    .unwrap_or_else(|| entry.location.filename().unwrap_or(""));
+                if retained
+                    .get(base_id)
+                    .is_some_and(|paths| paths.iter().any(|path| path.as_ref() == relative))
+                {
+                    continue;
+                }
+                store.delete(&entry.location).await?;
+                cleanup_result
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .column_manifests_removed += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove index UUID directories on registered bases that no retained
     /// manifest references. This covers both group-owned indices and root
     /// indices whose files were placed on a base.
@@ -539,6 +578,11 @@ impl<'a> CleanupTask<'a> {
             }
             self.cleanup_unreferenced_group_indexes(
                 &inspection.referenced_files.group_index_uuids,
+                &cleanup_result,
+            )
+            .await?;
+            self.cleanup_unreferenced_group_manifests(
+                &inspection.referenced_files.group_paths_by_base,
                 &cleanup_result,
             )
             .await?;

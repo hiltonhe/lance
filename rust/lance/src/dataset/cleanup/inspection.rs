@@ -535,9 +535,22 @@ impl<'a> CleanupTask<'a> {
             }
         }
         for reference in &manifest.column_manifests {
-            referenced_files
-                .group_paths
-                .insert(Path::from(reference.manifest_path.as_str()));
+            let group_path = Path::from(reference.manifest_path.as_str());
+            if let Some(base_id) = reference.base_id {
+                let data_only = manifest
+                    .base_paths
+                    .get(&base_id)
+                    .is_some_and(|base| !base.is_dataset_root);
+                if data_only {
+                    referenced_files
+                        .group_paths_by_base
+                        .entry(base_id)
+                        .or_default()
+                        .insert(group_path);
+                    continue;
+                }
+            }
+            referenced_files.group_paths.insert(group_path);
         }
         if in_working_set {
             for (base_id, uuids) in group_index_uuids {

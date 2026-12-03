@@ -1264,6 +1264,22 @@ async fn index_survives_group_move_across_bases() {
     assert_eq!(batch.num_rows(), 2 * ROWS);
 }
 
+fn count_files_recursive(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            if entry.path().is_dir() {
+                count_files_recursive(&entry.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 async fn filtered_rows(dataset: &Dataset, filter: &str) -> usize {
     let batches = dataset
         .scan()
@@ -1356,6 +1372,26 @@ async fn index_files_can_live_on_a_base() {
             .count();
         assert!(files > 0, "index files should be on base 2");
     }
+
+    let bitmap = dataset
+        .create_index_on_base(
+            &["col_0"],
+            IndexType::Bitmap,
+            Some("col_0_bitmap".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bitmap.base_id, Some(2));
+    let bitmap_root = std::path::Path::new(uri)
+        .join("_indices")
+        .join(bitmap.uuid.to_string());
+    assert!(
+        !bitmap_root.exists(),
+        "non-BTree direct build must not stage under the dataset root"
+    );
 
     let reopened = Dataset::open(uri).await.unwrap();
     let loaded = reopened.load_indices_by_name("col_0_idx").await.unwrap();
@@ -1591,6 +1627,14 @@ async fn cleanup_removes_group_index_files() {
         assert!(index_dir.exists());
     }
 
+    let manifest_count_before = std::fs::read_dir(
+        local_base2
+            .as_ref()
+            .map(|base| base.path().join("_column_manifests"))
+            .unwrap_or_default(),
+    )
+    .map(|entries| entries.filter_map(Result::ok).count())
+    .unwrap_or(0);
     dataset.drop_index("tl_red_idx").await.unwrap();
     let reopened = Dataset::open(uri).await.unwrap();
     let current = reopened.version_id();
@@ -1608,6 +1652,17 @@ async fn cleanup_removes_group_index_files() {
         assert!(
             !index_dir.exists(),
             "cleanup should remove unreferenced group index files from the base"
+        );
+        let manifest_root = local_base2
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("_column_manifests");
+        assert!(manifest_count_before > 0);
+        assert_eq!(
+            count_files_recursive(&manifest_root),
+            1,
+            "cleanup should keep only the current group manifest on the base"
         );
     } else {
         let store = reopened.object_store(Some(2)).await.unwrap();
