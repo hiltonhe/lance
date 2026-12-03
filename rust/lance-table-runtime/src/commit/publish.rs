@@ -9,8 +9,8 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, ensure_can_read_manifest,
+    FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags,
+    apply_index_minor_versions, apply_index_object_metadata_flag, ensure_can_read_manifest,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
@@ -701,6 +701,19 @@ async fn publish_manifest(
         if !split.groups.is_empty() {
             split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
             split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
+        let has_group_indices = split.groups.iter().any(|group| !group.indices.is_empty());
+        for flags in [
+            &mut split.root.reader_feature_flags,
+            &mut split.root.writer_feature_flags,
+            &mut manifest.reader_feature_flags,
+            &mut manifest.writer_feature_flags,
+        ] {
+            if has_group_indices {
+                *flags |= FLAG_COLUMN_GROUP_INDEX;
+            } else {
+                *flags &= !FLAG_COLUMN_GROUP_INDEX;
+            }
         }
         ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
         storage_manifest = Some(split.root);

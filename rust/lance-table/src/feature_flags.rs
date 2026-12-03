@@ -223,8 +223,14 @@ pub const FLAG_COLUMN_GROUP_MANIFEST: u64 = 1 << 26;
 ///
 /// Unstable: gated the same way as [`FLAG_COLUMN_GROUP_MANIFEST`].
 pub const FLAG_COLUMN_GROUP_SCHEMA: u64 = 1 << 27;
+/// One or more column-group manifests carry their own index metadata. A
+/// reader that does not understand this flag would see only the root index
+/// section and silently miss those indexes, so it must refuse the dataset.
+///
+/// Unstable: gated the same way as [`FLAG_COLUMN_GROUP_MANIFEST`].
+pub const FLAG_COLUMN_GROUP_INDEX: u64 = 1 << 28;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 28;
+pub const FLAG_UNKNOWN: u64 = 1 << 29;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -264,8 +270,9 @@ const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_COLUMN_GROUP_MANIFEST < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_COLUMN_GROUP_SCHEMA < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_COLUMN_GROUP_INDEX < FLAG_UNKNOWN);
 // The unknown boundary sits directly above the highest allocated bit.
-const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_SCHEMA << 1);
+const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_INDEX << 1);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -1043,6 +1050,11 @@ fn supported_flags_when(
         FLAG_COLUMN_GROUP_SCHEMA,
         column_group_manifest_enabled,
     );
+    mark_supported(
+        &mut supported,
+        FLAG_COLUMN_GROUP_INDEX,
+        column_group_manifest_enabled,
+    );
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     // Reserved, not implemented: see the flag's doc comment.
@@ -1550,7 +1562,8 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 28);
+        assert_eq!(FLAG_UNKNOWN, 1 << 29);
+        assert_eq!(FLAG_COLUMN_GROUP_INDEX, 1 << 28);
         assert_eq!(FLAG_COLUMN_GROUP_SCHEMA, 1 << 27);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
@@ -1785,7 +1798,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 28);
+        assert_eq!(FLAG_UNKNOWN, 1 << 29);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2777,7 +2790,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 28);
+        assert_eq!(FLAG_UNKNOWN, 1 << 29);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

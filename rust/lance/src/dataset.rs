@@ -272,6 +272,10 @@ pub struct Dataset {
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
     pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
+    /// When set, index builders write their files to this base instead of the
+    /// primary `_indices` directory. Used by the direct `create_index_on_base`
+    /// path; data reads still use the dataset's normal stores.
+    pub(crate) index_write_target: Option<(u32, Arc<ObjectStore>, Path)>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -574,6 +578,7 @@ impl Dataset {
             fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
+            index_write_target: None,
         }
     }
 
