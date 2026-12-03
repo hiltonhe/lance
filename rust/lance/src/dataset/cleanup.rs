@@ -108,6 +108,8 @@ struct ReferencedFiles {
     index_uuids: HashSet<String>,
     /// Group-owned index files per base (base id -> index UUIDs).
     group_index_uuids: HashMap<u32, HashSet<String>>,
+    /// Group manifest paths per data-only base, relative to `_column_manifests`.
+    group_paths_by_base: HashMap<u32, HashSet<Path>>,
     /// Immutable column-group manifest objects (`_column_manifests/...`).
     group_paths: HashSet<Path>,
     /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
@@ -1537,9 +1539,22 @@ impl<'a> CleanupTask<'a> {
             }
         }
         for reference in &manifest.column_manifests {
-            referenced_files
-                .group_paths
-                .insert(Path::from(reference.manifest_path.as_str()));
+            let group_path = Path::from(reference.manifest_path.as_str());
+            if let Some(base_id) = reference.base_id {
+                let data_only = manifest
+                    .base_paths
+                    .get(&base_id)
+                    .is_some_and(|base| !base.is_dataset_root);
+                if data_only {
+                    referenced_files
+                        .group_paths_by_base
+                        .entry(base_id)
+                        .or_default()
+                        .insert(group_path);
+                    continue;
+                }
+            }
+            referenced_files.group_paths.insert(group_path);
         }
         if in_working_set {
             for (base_id, uuids) in group_index_uuids {
@@ -1716,6 +1731,45 @@ impl<'a> CleanupTask<'a> {
                 }
                 store.remove_dir_all(prefix).await?;
                 cleanup_result.lock().unwrap().stats.index_files_removed += count;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove old group-manifest objects from data-only bases.
+    async fn cleanup_unreferenced_group_manifests(
+        &self,
+        retained: &HashMap<u32, HashSet<Path>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            if base.is_dataset_root {
+                continue;
+            }
+            let store = self.dataset.object_store(Some(*base_id)).await?;
+            let base_path = base.extract_path(self.dataset.session.store_registry())?;
+            let root = base_path.clone().join("_column_manifests");
+            let mut stream = store.read_dir_all(&root, None);
+            while let Some(entry) = stream.next().await {
+                let entry = entry?;
+                let relative = entry
+                    .location
+                    .as_ref()
+                    .strip_prefix(base_path.as_ref())
+                    .map(|path| path.trim_start_matches('/'))
+                    .unwrap_or_else(|| entry.location.filename().unwrap_or(""));
+                if retained
+                    .get(base_id)
+                    .is_some_and(|paths| paths.iter().any(|path| path.as_ref() == relative))
+                {
+                    continue;
+                }
+                store.delete(&entry.location).await?;
+                cleanup_result
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .column_manifests_removed += 1;
             }
         }
         Ok(())
@@ -2049,6 +2103,11 @@ impl<'a> CleanupTask<'a> {
             }
             self.cleanup_unreferenced_group_indexes(
                 &inspection.referenced_files.group_index_uuids,
+                &cleanup_result,
+            )
+            .await?;
+            self.cleanup_unreferenced_group_manifests(
+                &inspection.referenced_files.group_paths_by_base,
                 &cleanup_result,
             )
             .await?;

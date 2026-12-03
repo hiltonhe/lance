@@ -1261,7 +1261,7 @@ impl Dataset {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure_index_base_matches_group(self, &field_ids, target_base)?;
-        if matches!(index_type, IndexType::BTree) {
+        if (index_type as i32) < IndexType::Vector as i32 {
             let store = self.object_store(Some(target_base)).await?;
             let dir = self.index_dir_for_base(Some(target_base))?;
             let previous = self.index_write_target.take();

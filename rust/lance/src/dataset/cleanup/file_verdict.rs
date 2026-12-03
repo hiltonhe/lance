@@ -340,6 +340,7 @@ mod tests {
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
             group_index_uuids: Default::default(),
+            group_paths_by_base: Default::default(),
             group_paths: [path("_column_manifests/ab/abc.manifest")].into(),
             frag_reuse_map_ids: ["map-1".to_string()].into(),
         }
