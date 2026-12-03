@@ -159,8 +159,14 @@ pub const FLAG_COLUMN_GROUP_MANIFEST: u64 = 1 << 20;
 ///
 /// Unstable: gated the same way as [`FLAG_COLUMN_GROUP_MANIFEST`].
 pub const FLAG_COLUMN_GROUP_SCHEMA: u64 = 1 << 21;
+/// One or more column-group manifests carry their own index metadata. A
+/// reader that does not understand this flag would see only the root index
+/// section and silently miss those indexes, so it must refuse the dataset.
+///
+/// Unstable: gated the same way as [`FLAG_COLUMN_GROUP_MANIFEST`].
+pub const FLAG_COLUMN_GROUP_INDEX: u64 = 1 << 22;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 22;
+pub const FLAG_UNKNOWN: u64 = 1 << 23;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -183,8 +189,9 @@ const _: () = assert!(FLAG_ROW_ADDR_INDICES < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_COLUMN_GROUP_MANIFEST < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_COLUMN_GROUP_SCHEMA < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_COLUMN_GROUP_INDEX < FLAG_UNKNOWN);
 // The unknown boundary sits directly above the highest allocated bit.
-const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_SCHEMA << 1);
+const _: () = assert!(FLAG_UNKNOWN == FLAG_COLUMN_GROUP_INDEX << 1);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -634,6 +641,11 @@ fn supported_flags_when(
         FLAG_COLUMN_GROUP_SCHEMA,
         column_group_manifest_enabled,
     );
+    mark_supported(
+        &mut supported,
+        FLAG_COLUMN_GROUP_INDEX,
+        column_group_manifest_enabled,
+    );
     // Reserved, not implemented: see the flag's doc comment.
     mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
@@ -991,7 +1003,8 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 22);
+        assert_eq!(FLAG_UNKNOWN, 1 << 23);
+        assert_eq!(FLAG_COLUMN_GROUP_INDEX, 1 << 22);
         assert_eq!(FLAG_COLUMN_GROUP_SCHEMA, 1 << 21);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));

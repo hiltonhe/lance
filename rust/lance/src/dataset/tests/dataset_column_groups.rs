@@ -1330,9 +1330,9 @@ async fn index_files_can_live_on_a_base() {
 
     let metadata = dataset
         .create_index_on_base(
-            &["tl_red"],
+            &["col_0"],
             IndexType::BTree,
-            Some("tl_red_idx".to_string()),
+            Some("col_0_idx".to_string()),
             &ScalarIndexParams::default(),
             true,
             2,
@@ -1340,6 +1340,13 @@ async fn index_files_can_live_on_a_base() {
         .await
         .unwrap();
     assert_eq!(metadata.base_id, Some(2));
+    let root_index_dir = std::path::Path::new(uri)
+        .join("_indices")
+        .join(metadata.uuid.to_string());
+    assert!(
+        !root_index_dir.exists(),
+        "direct build must not stage index files under the dataset root"
+    );
 
     if let Some(local_base2) = &local_base2 {
         let index_dir = local_base2.path().join(metadata.uuid.to_string());
@@ -1351,9 +1358,9 @@ async fn index_files_can_live_on_a_base() {
     }
 
     let reopened = Dataset::open(uri).await.unwrap();
-    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    let loaded = reopened.load_indices_by_name("col_0_idx").await.unwrap();
     assert!(loaded.iter().all(|index| index.base_id == Some(2)));
-    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
 }
 
 /// P3b: an index whose files live on the group's base is stored in the group
@@ -1406,16 +1413,16 @@ async fn group_manifest_owns_colocated_index() {
         .await
         .unwrap();
     dataset
-        .create_index(
+        .create_index_on_base(
             &["tl_red"],
             IndexType::BTree,
             Some("tl_red_idx".to_string()),
             &ScalarIndexParams::default(),
             true,
+            2,
         )
         .await
         .unwrap();
-    dataset.move_index_to_base("tl_red_idx", 2).await.unwrap();
 
     let reopened = Dataset::open(uri).await.unwrap();
     let reference = reopened
@@ -1452,10 +1459,39 @@ async fn group_manifest_owns_colocated_index() {
     assert_eq!(group.indices[0].base_id, Some(2));
     assert_eq!(group.indices[0].name, "tl_red_idx");
 
+    assert_ne!(
+        reopened.manifest().reader_feature_flags
+            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+        0,
+        "group-owned indices must set the group-index feature flag"
+    );
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].base_id, Some(2));
     assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 1);
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    let mut compacted = Dataset::open(uri).await.unwrap();
+    compact_files(
+        &mut compacted,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "compaction must keep the group-owned index"
+    );
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
 
     // A later data move must carry the group-owned index metadata forward.
@@ -1480,6 +1516,12 @@ async fn group_manifest_owns_colocated_index() {
             .unwrap()
             .is_empty(),
         "dropping a group-owned index must remove its metadata"
+    );
+    assert_eq!(
+        reopened.manifest().reader_feature_flags
+            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+        0,
+        "the flag must clear when no group owns an index"
     );
 }
 
@@ -1579,6 +1621,90 @@ async fn group_and_global_indices_coexist() {
         .map(|index| index.name.clone())
         .collect();
     assert_eq!(names, vec!["tl_red_idx"]);
+}
+
+#[tokio::test]
+async fn index_base_must_match_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(
+                    1,
+                    format!("file://{}", base1.path().display()),
+                    Some("idx-a".into()),
+                    false,
+                ),
+                BasePath::new(
+                    2,
+                    format!("file://{}", base2.path().display()),
+                    Some("idx-b".into()),
+                    false,
+                ),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let error = dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .err()
+        .expect("index files must not be placed on a different base");
+    assert!(error.to_string().contains("does not match"), "{error}");
+
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let error = dataset
+        .move_index_to_base("tl_red_idx", 2)
+        .await
+        .err()
+        .expect("moving a group-owned index to another base must fail");
+    assert!(error.to_string().contains("does not match"), "{error}");
 }
 
 #[tokio::test]

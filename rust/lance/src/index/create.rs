@@ -94,6 +94,8 @@ pub struct CreateIndexBuilder<'a> {
     /// The parameters come from an existing index, so settings refused for a new
     /// index (see [`InvertedIndexParams::validate_for_creation`]) are accepted.
     is_copy_of_existing: bool,
+    /// Target base for index files; metadata gets the same `base_id`.
+    index_base: Option<u32>,
 }
 
 impl<'a> CreateIndexBuilder<'a> {
@@ -118,6 +120,7 @@ impl<'a> CreateIndexBuilder<'a> {
             memory_operation: Some(ObservedOperation::CreateIndex),
             transaction_properties: None,
             is_copy_of_existing: false,
+            index_base: None,
         }
     }
 
@@ -135,6 +138,13 @@ impl<'a> CreateIndexBuilder<'a> {
 
     pub fn replace(mut self, replace: bool) -> Self {
         self.replace = replace;
+        self
+    }
+
+    /// Store the index files on a registered base and stamp `base_id` into the
+    /// index metadata.
+    pub fn base_id(mut self, base_id: Option<u32>) -> Self {
+        self.index_base = base_id;
         self
     }
 
@@ -736,7 +746,7 @@ impl<'a> CreateIndexBuilder<'a> {
             index_details: Some(Arc::new(created_index.index_details)),
             index_version: created_index.index_version as i32,
             created_at: Some(chrono::Utc::now()),
-            base_id: None,
+            base_id: self.index_base,
             files: Some(index_files_to_table(created_index.files)),
             clustering_id: None,
             metadata: Default::default(),
@@ -911,7 +921,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(index_files_to_table(created_index.files)),
                 clustering_id: None,
                 metadata: Default::default(),
@@ -992,7 +1002,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(index_files_to_table(created_index.files)),
                 clustering_id: None,
                 metadata: Default::default(),
@@ -1200,6 +1210,30 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
     }
 }
 
+fn ensure_index_base_matches_group(
+    dataset: &Dataset,
+    field_ids: &[i32],
+    target_base: u32,
+) -> Result<()> {
+    for reference in &dataset.manifest.column_manifests {
+        if field_ids
+            .iter()
+            .all(|field| reference.field_ids.contains(field))
+        {
+            if let Some(group_base) = reference.base_id
+                && group_base != target_base
+            {
+                return Err(Error::invalid_input(format!(
+                    "index target base {target_base} does not match column group {} base {group_base};                      a group-owned index must live on the group's base",
+                    reference.group_id
+                )));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 impl Dataset {
     /// Build an index and store its files on a registered base.
     ///
@@ -1217,6 +1251,30 @@ impl Dataset {
         target_base: u32,
     ) -> Result<IndexMetadata> {
         let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        let field_ids: Vec<i32> = columns
+            .iter()
+            .map(|column| {
+                self.schema()
+                    .field(column)
+                    .map(|field| field.id)
+                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure_index_base_matches_group(self, &field_ids, target_base)?;
+        if matches!(index_type, IndexType::BTree) {
+            let store = self.object_store(Some(target_base)).await?;
+            let dir = self.index_dir_for_base(Some(target_base))?;
+            let previous = self.index_write_target.take();
+            self.index_write_target = Some((target_base, store, dir));
+            let result = CreateIndexBuilder::new(self, columns, index_type, params)
+                .name(index_name)
+                .replace(replace)
+                .base_id(Some(target_base))
+                .execute()
+                .await;
+            self.index_write_target = previous;
+            return result;
+        }
         self.create_index(columns, index_type, name, params, replace)
             .await?;
         self.move_index_to_base(&index_name, target_base).await?;
@@ -1241,6 +1299,11 @@ impl Dataset {
                 "index `{name}` does not exist"
             )));
         }
+        let field_ids: Vec<i32> = indices
+            .iter()
+            .flat_map(|index| index.fields.iter().copied())
+            .collect();
+        ensure_index_base_matches_group(self, &field_ids, target_base)?;
         let target_root = self.index_dir_for_base(Some(target_base))?;
         let target_store = self.object_store(Some(target_base)).await?;
         let mut updated = Vec::with_capacity(indices.len());

@@ -396,11 +396,18 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
 #[async_trait]
 impl LanceIndexStoreExt for LanceIndexStore {
     fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let (object_store, index_dir) = if let Some((_, store, dir)) = &dataset.index_write_target {
+            (store.clone(), dir.clone().join(uuid.to_string()))
+        } else {
+            (
+                dataset.object_store.clone(),
+                dataset.indices_dir().join(uuid.to_string()),
+            )
+        };
         let cache = dataset.metadata_cache.file_metadata_cache(&index_dir);
         let format_version = dataset_format_version(dataset);
         Ok(Self::with_format_version(
-            dataset.object_store.clone(),
+            object_store,
             index_dir,
             Arc::new(cache),
             format_version,

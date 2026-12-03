@@ -173,7 +173,7 @@ use lance_index::scalar::BuiltinIndexType;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
 use lance_table::feature_flags::{
-    CoveringContract, FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags,
+    CoveringContract, FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags,
     apply_index_object_metadata_flag, ensure_can_read_manifest, ensure_can_write_manifest,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
@@ -302,6 +302,10 @@ pub struct Dataset {
     /// Object stores for additional base paths, normally shared across clones.
     /// Applying new object store wrappers starts a fresh cache scope.
     pub(crate) base_object_stores: BaseObjectStores,
+    /// When set, index builders write their files to this base instead of the
+    /// primary `_indices` directory. Used by the direct `create_index_on_base`
+    /// path; data reads still use the dataset's normal stores.
+    pub(crate) index_write_target: Option<(u32, Arc<ObjectStore>, Path)>,
 }
 
 /// The `OnceCell` coalesces concurrent first resolutions into one build.
@@ -1450,6 +1454,7 @@ impl Dataset {
             store_params: store_params.map(Box::new),
             base_store_params,
             base_object_stores: Default::default(),
+            index_write_target: None,
         })
     }
 
@@ -5772,6 +5777,19 @@ pub(crate) async fn write_manifest_file(
         if !split.groups.is_empty() {
             split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
             split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        }
+        let has_group_indices = split.groups.iter().any(|group| !group.indices.is_empty());
+        for flags in [
+            &mut split.root.reader_feature_flags,
+            &mut split.root.writer_feature_flags,
+            &mut manifest.reader_feature_flags,
+            &mut manifest.writer_feature_flags,
+        ] {
+            if has_group_indices {
+                *flags |= FLAG_COLUMN_GROUP_INDEX;
+            } else {
+                *flags &= !FLAG_COLUMN_GROUP_INDEX;
+            }
         }
         ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
         storage_manifest = Some(split.root);
