@@ -423,9 +423,24 @@ async fn read_group_indices_for_commit(
     base: &Path,
     manifest: &Manifest,
 ) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
+    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
+        & FLAG_COLUMN_GROUP_INDEX
+        != 0;
+    // Manifests written before per-ref hints existed always set the flag when
+    // any group owned an index. New manifests also mark each ref explicitly.
+    // When neither signal says an index may exist, avoid opening every group
+    // manifest just to discover that there is nothing to carry forward.
+    if !group_index_flag
+        && !manifest
+            .column_manifests
+            .iter()
+            .any(|reference| reference.has_indices == Some(true))
+    {
+        return Ok(HashMap::new());
+    }
     let mut previous = HashMap::new();
     for reference in &manifest.column_manifests {
-        if reference.manifest_path.is_empty() {
+        if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
         let (store, path) = crate::manifest::group_manifest_location(
@@ -662,6 +677,7 @@ async fn publish_manifest(
                     }
                 }
             }
+            reference.has_indices = Some(!group.indices.is_empty());
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
             let unchanged = manifest.column_manifests.iter().any(|previous| {

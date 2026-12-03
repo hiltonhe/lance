@@ -43,7 +43,7 @@ pub use read_config::{BaseSchedulers, FragReadConfig};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
 #[doc(hidden)]
-pub use updater::Updater;
+pub use updater::{ColumnGroupWriteTarget, Updater};
 pub use write::FragmentCreateBuilder;
 #[doc(hidden)]
 pub use write::generate_random_filename;

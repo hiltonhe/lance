@@ -2502,6 +2502,30 @@ impl Dataset {
         self.table_state.indices_dir()
     }
 
+    /// Resolve the object store and directory for a newly built index.
+    ///
+    /// `create_index_on_base` temporarily installs an index write target so all
+    /// index formats, including vector indexes, can write directly to the
+    /// target base instead of staging under the dataset root.
+    pub(crate) fn new_index_location(
+        &self,
+        uuid: impl std::borrow::Borrow<Uuid>,
+    ) -> (Arc<ObjectStore>, Path) {
+        let uuid = uuid.borrow();
+        match self.index_write_target.as_ref() {
+            Some((_, store, dir)) => (store.clone(), dir.clone().join(uuid.to_string())),
+            None => (
+                self.table_state.object_store.clone(),
+                self.indices_dir().join(uuid.to_string()),
+            ),
+        }
+    }
+
+    /// Directory for a newly built index, honoring the temporary write target.
+    pub(crate) fn new_index_dir(&self, uuid: impl std::borrow::Borrow<Uuid>) -> Path {
+        self.new_index_location(uuid).1
+    }
+
     pub fn transactions_dir(&self) -> Path {
         self.table_state.transactions_dir()
     }
@@ -4064,15 +4088,16 @@ impl Dataset {
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None).await
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, &[]).await
     }
 
     /// Append new columns and place them in a business-named column group.
     ///
     /// The group key is persisted in the new fields' metadata; a
     /// `NewGeneration` creates a new group, `Append` grows an existing one, and
-    /// `Ensure` does either. Only one group per call is supported for now: the
-    /// whole batch is written as one file per fragment in that group.
+    /// `Ensure` does either. This convenience method accepts one group per
+    /// call; use [`Self::add_columns_with_group_specs`] to place one batch in
+    /// multiple groups atomically.
     ///
     /// The group's fields are not auto-filled with later columns; callers
     /// choose the group for every batch explicitly.
@@ -4083,14 +4108,27 @@ impl Dataset {
         batch_size: Option<u32>,
         column_group: ColumnGroupSpec,
     ) -> Result<()> {
-        schema_evolution::add_columns(
-            self,
-            transforms,
-            read_columns,
-            batch_size,
-            Some(&column_group),
-        )
-        .await
+        self.add_columns_with_group_specs(transforms, read_columns, batch_size, vec![column_group])
+            .await
+    }
+
+    /// Append new columns and place them in several business-named column
+    /// groups in one atomic commit.
+    ///
+    /// Every spec must list its new top-level columns explicitly, and together
+    /// the specs must cover each new top-level column exactly once. The writer
+    /// emits one file per group per fragment and can place each group's file on
+    /// its own registered base. Existing groups and data files are never
+    /// rewritten unless named by an `Append` or `Ensure` spec.
+    pub async fn add_columns_with_group_specs(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        column_groups: Vec<ColumnGroupSpec>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, &column_groups)
+            .await
     }
 
     /// List the persisted column groups, including their business names when
@@ -4110,8 +4148,8 @@ impl Dataset {
     /// Move an existing group's data files to another registered base.
     ///
     /// This copies the group's files (not just metadata), then commits the new
-    /// paths/base ids with a no-value-change merge. The group object stays at
-    /// the dataset root; rows and field ids do not change.
+    /// paths/base ids with a no-value-change merge. The group manifest follows
+    /// the data to the target base; rows and field ids do not change.
     pub async fn move_column_group(
         &mut self,
         name: &str,

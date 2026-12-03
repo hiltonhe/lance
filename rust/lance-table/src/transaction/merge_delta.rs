@@ -176,6 +176,7 @@ mod tests {
             manifest_path: "_column_manifests/test.manifest".to_string(),
             base_id: None,
             manifest_size: Some(1),
+            has_indices: None,
         }];
         manifest
     }

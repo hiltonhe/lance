@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZeroU32,
     sync::Arc,
 };
@@ -191,6 +191,9 @@ pub struct Updater {
     /// Split new columns by column group. Only `add_columns` enables this: other
     /// callers of [`Updater`] rely on one file per update.
     split_by_column_group: bool,
+    /// Explicit business-group placement for a multi-group backfill. Each
+    /// target owns one output file and may select its own base.
+    column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
 
     /// The final schema of the fragment after the update.
@@ -229,12 +232,38 @@ struct ColumnGroupWriter {
     /// Positions of this group's columns in the new-column batch.
     indices: Vec<usize>,
     schema: Schema,
+    /// Base selected for this output file.
+    base_id: Option<u32>,
     writer: Option<Box<dyn GenericWriter>>,
     seeds: SeedCollector,
 }
 
-/// A group file's schema and the positions of its columns in the batch.
-type ColumnGroupPart = (Schema, Vec<usize>);
+/// One explicitly requested business group in a multi-group backfill.
+#[derive(Debug, Clone)]
+pub struct ColumnGroupWriteTarget {
+    pub columns: HashSet<String>,
+    pub base_id: Option<u32>,
+}
+
+/// One output file's schema, column positions, and target base.
+struct ColumnGroupPart {
+    schema: Schema,
+    indices: Vec<usize>,
+    base_id: Option<u32>,
+}
+
+/// Resolve a registered base id to the writer target it describes.
+async fn resolve_target_base(table: &Table, base_id: u32) -> Result<TargetBaseInfo> {
+    let base = table.manifest().base_paths.get(&base_id).ok_or_else(|| {
+        Error::invalid_input(format!("column group base id {base_id} is not registered"))
+    })?;
+    Ok(TargetBaseInfo {
+        base_id,
+        object_store: table.object_store(Some(base_id)).await?,
+        base_dir: base.extract_path(table.session().store_registry())?,
+        is_dataset_root: base.is_dataset_root,
+    })
+}
 
 /// Whether `field` or one of its descendants is a blob column.
 fn field_contains_blob(field: &LanceField) -> bool {
@@ -377,6 +406,7 @@ impl Updater {
             seeds: SeedCollector::disabled(),
             group_writers: None,
             split_by_column_group: false,
+            column_group_targets: None,
             seed_hook: None,
             write_schema,
             final_schema,
@@ -526,18 +556,84 @@ impl Updater {
     /// Returns `None` when splitting is disabled, the dataset has no persisted
     /// groups, all new columns land in one group, or a blob column is involved
     /// (blob files stay in the root, so the single-file path is kept).
+    /// Use the explicit business-group placement for this backfill.
+    pub fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
+        self.split_by_column_group = true;
+        self.column_group_targets = Some(targets);
+    }
+
+    /// Split the new-column schema into one output file per column group.
+    ///
+    /// Returns `None` when splitting is disabled, the dataset has no persisted
+    /// groups, all new columns land in one group, or a blob column is involved
+    /// (blob files stay in the root, so the single-file path is kept).
     fn column_group_parts(&self, write_schema: &Schema) -> Result<Option<Vec<ColumnGroupPart>>> {
         if !self.split_by_column_group {
             return Ok(None);
         }
+        if write_schema.fields.is_empty() {
+            return Ok(None);
+        }
+        if write_schema.fields.iter().any(field_contains_blob) {
+            if self.column_group_targets.is_some() {
+                return Err(Error::not_supported(
+                    "a multi-group add-columns batch cannot include a blob column; \
+                     split the batch so blob columns are added separately"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        // A business call can name several groups in one batch. The caller has
+        // already validated that every new top-level field belongs to exactly
+        // one target; use that placement verbatim so each target gets its own
+        // file and base, including when width packing would differ.
+        if let Some(targets) = &self.column_group_targets {
+            let mut assigned = HashSet::with_capacity(write_schema.fields.len());
+            let mut parts = Vec::with_capacity(targets.len());
+            for target in targets {
+                let mut indices = Vec::with_capacity(target.columns.len());
+                for (position, field) in write_schema.fields.iter().enumerate() {
+                    if target.columns.contains(&field.name) {
+                        indices.push(position);
+                    }
+                }
+                if indices.is_empty() {
+                    return Err(Error::invalid_input(
+                        "a multi-group add-columns target matched no new fields".to_string(),
+                    ));
+                }
+                for position in &indices {
+                    if !assigned.insert(*position) {
+                        return Err(Error::invalid_input(
+                            "a new column was assigned to more than one column group".to_string(),
+                        ));
+                    }
+                }
+                let ids: Vec<i32> = indices
+                    .iter()
+                    .map(|position| write_schema.fields[*position].id)
+                    .collect();
+                parts.push(ColumnGroupPart {
+                    schema: write_schema.project_by_ids(&ids, true),
+                    indices,
+                    base_id: target.base_id,
+                });
+            }
+            if assigned.len() != write_schema.fields.len() {
+                return Err(Error::invalid_input(
+                    "every new column must be assigned to exactly one column group".to_string(),
+                ));
+            }
+            return Ok(Some(parts));
+        }
+
         let manifest = self.fragment.table().manifest();
         let Some(pack_size) = manifest.column_groups_pack_size()? else {
             return Ok(None);
         };
-        if manifest.column_manifests.is_empty() || write_schema.fields.is_empty() {
-            return Ok(None);
-        }
-        if write_schema.fields.iter().any(field_contains_blob) {
+        if manifest.column_manifests.is_empty() {
             return Ok(None);
         }
         let new_fields: Vec<i32> = write_schema.fields.iter().map(|field| field.id).collect();
@@ -551,6 +647,7 @@ impl Updater {
                 field_to_group.insert(*field, index);
             }
         }
+        let single_base = self.target_base.as_ref().map(|base| base.base_id);
         let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (position, field) in write_schema.fields.iter().enumerate() {
             let Some(group) = field_to_group.get(&field.id) else {
@@ -567,7 +664,11 @@ impl Updater {
                 .iter()
                 .map(|position| write_schema.fields[*position].id)
                 .collect();
-            parts.push((write_schema.project_by_ids(&ids, true), indices));
+            parts.push(ColumnGroupPart {
+                schema: write_schema.project_by_ids(&ids, true),
+                indices,
+                base_id: single_base,
+            });
         }
         Ok(Some(parts))
     }
@@ -587,7 +688,6 @@ impl Updater {
             let write_version = self.write_version;
             let allow_external_blob_outside_bases = self.allow_external_blob_outside_bases;
             let file_writer_options = self.file_writer_options.clone();
-            let target_base = self.target_base.clone();
             let seed_hook = self.seed_hook.clone();
             let group_writers = self
                 .group_writers
@@ -602,6 +702,10 @@ impl Updater {
                         seed_hook.as_deref(),
                     )
                     .await?;
+                    let target_base = match group.base_id {
+                        Some(base_id) => Some(resolve_target_base(table, base_id).await?),
+                        None => None,
+                    };
                     group.writer = Some(
                         open_update_writer_in_base_with_options(
                             write_version,
@@ -1116,9 +1220,10 @@ impl Updater {
             self.group_writers = parts.map(|parts| {
                 parts
                     .into_iter()
-                    .map(|(schema, indices)| ColumnGroupWriter {
-                        indices,
-                        schema,
+                    .map(|part| ColumnGroupWriter {
+                        indices: part.indices,
+                        schema: part.schema,
+                        base_id: part.base_id,
                         writer: None,
                         seeds: SeedCollector::default(),
                     })
@@ -1309,8 +1414,20 @@ impl Updater {
         if let Some(mut group_writers) = self.group_writers.take() {
             let object_store = self.fragment.table().state.object_store.clone();
             let base = self.fragment.table().state.base.clone();
-            let target_base = self.target_base.clone();
             let fragment_id = self.fragment.id() as u64;
+            let mut base_ids = Vec::new();
+            let mut seen_bases = HashSet::new();
+            for group in group_writers.iter() {
+                if let Some(base_id) = group.base_id
+                    && seen_bases.insert(base_id)
+                {
+                    base_ids.push(base_id);
+                }
+            }
+            let mut cleanup_targets = Vec::new();
+            for base_id in base_ids {
+                cleanup_targets.push(resolve_target_base(self.fragment.table(), base_id).await?);
+            }
             let mut finished: Vec<DataFile> = Vec::with_capacity(group_writers.len());
             for group in group_writers.iter_mut() {
                 let Some(mut writer) = group.writer.take() else {
@@ -1320,7 +1437,7 @@ impl Updater {
                     Self::cleanup_written_files(
                         object_store.clone(),
                         base.clone(),
-                        target_base.clone(),
+                        &cleanup_targets,
                         fragment_id,
                         std::mem::take(&mut finished),
                     )
@@ -1333,7 +1450,7 @@ impl Updater {
                         Self::cleanup_written_files(
                             object_store.clone(),
                             base.clone(),
-                            target_base.clone(),
+                            &cleanup_targets,
                             fragment_id,
                             std::mem::take(&mut finished),
                         )
@@ -1360,7 +1477,7 @@ impl Updater {
     async fn cleanup_written_files(
         object_store: std::sync::Arc<lance_io::object_store::ObjectStore>,
         base: object_store::path::Path,
-        target_base: Option<TargetBaseInfo>,
+        target_bases: &[TargetBaseInfo],
         fragment_id: u64,
         files: Vec<DataFile>,
     ) {
@@ -1372,7 +1489,7 @@ impl Updater {
         cleanup_data_fragments(
             &object_store,
             &base,
-            target_base.as_ref().map(std::slice::from_ref),
+            (!target_bases.is_empty()).then_some(target_bases),
             &[fragment],
         )
         .await;
@@ -1381,6 +1498,21 @@ impl Updater {
     /// Clean up any data file and blob sidecars created by the current unfinished writer.
     pub async fn cleanup_unfinished_writer(&mut self) {
         if let Some(group_writers) = self.group_writers.take() {
+            let mut base_ids = Vec::new();
+            let mut seen_bases = HashSet::new();
+            for group in group_writers.iter() {
+                if let Some(base_id) = group.base_id
+                    && seen_bases.insert(base_id)
+                {
+                    base_ids.push(base_id);
+                }
+            }
+            let mut cleanup_targets = Vec::new();
+            for base_id in base_ids {
+                if let Ok(target) = resolve_target_base(self.fragment.table(), base_id).await {
+                    cleanup_targets.push(target);
+                }
+            }
             let mut fragment = Fragment::new(self.fragment.id() as u64);
             for group in group_writers {
                 let Some(writer) = group.writer else {
@@ -1404,7 +1536,7 @@ impl Updater {
                 cleanup_data_fragments(
                     &self.fragment.table().state.object_store,
                     &self.fragment.table().state.base,
-                    self.target_base.as_ref().map(std::slice::from_ref),
+                    (!cleanup_targets.is_empty()).then_some(cleanup_targets.as_slice()),
                     &[fragment],
                 )
                 .await;

@@ -4,6 +4,7 @@
 use arrow_array::RecordBatch;
 use lance_core::{Result, datatypes::Schema};
 use lance_table::format::Fragment;
+pub(crate) use lance_table_runtime::fragment::ColumnGroupWriteTarget;
 use lance_table_runtime::fragment::Updater as RuntimeUpdater;
 use lance_table_runtime::write::TargetBaseInfo;
 
@@ -54,6 +55,11 @@ impl Updater {
     /// columns to a grouped dataset.
     pub(super) fn enable_column_group_splits(&mut self) {
         self.inner.enable_column_group_splits();
+    }
+
+    /// Use the explicit business-group placement for a multi-group backfill.
+    pub(super) fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
+        self.inner.set_column_group_targets(targets);
     }
 
     /// Place this update's new data file on a registered base, leaving the
