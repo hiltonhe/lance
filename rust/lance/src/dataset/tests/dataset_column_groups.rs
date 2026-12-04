@@ -5053,3 +5053,134 @@ async fn indexed_group_commit_reuses_metadata_cache() {
         "the cached group manifest must keep the index usable after commit"
     );
 }
+
+#[tokio::test]
+async fn compact_preserves_groups_on_multiple_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("compact-a".into()), false),
+                BasePath::new(2, base2_path, Some("compact-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (name, column, base_id) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(vec![(column.into(), "col_0".into())]),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: name.to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec![column.to_string()],
+                    base_id: Some(base_id),
+                },
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index_on_base(
+                &[column],
+                IndexType::BTree,
+                Some(format!("{column}_idx")),
+                &ScalarIndexParams::default(),
+                true,
+                base_id,
+            )
+            .await
+            .unwrap();
+    }
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 2 * ROWS,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (name, column, expected_base) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
+        let reference = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| {
+                reference.field_ids.iter().any(|id| {
+                    dataset
+                        .schema()
+                        .field_by_id(*id)
+                        .is_some_and(|field| field.name == column)
+                })
+            })
+            .unwrap();
+        assert_eq!(reference.base_id, Some(expected_base), "{name} moved base");
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.object_store.as_ref(),
+            &dataset.base,
+            &dataset.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert!(
+            group
+                .fragments
+                .iter()
+                .flat_map(|fragment| fragment.files.iter())
+                .all(|file| file.base_id == Some(expected_base)),
+            "{name} data files left their base"
+        );
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .load_indices_by_name("rain_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "rain = 0").await > 0);
+}

@@ -469,6 +469,32 @@ pub(in crate::dataset) async fn write_fragments_direct(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
+    // Persisted groups may live on different registered bases. Keep each
+    // group's output file on its owning base while the writer emits the
+    // per-group files for this fragment.
+    let group_base_ids = match (dataset, write_groups.as_ref()) {
+        (Some(dataset), Some(groups)) => Some(
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .first()
+                        .and_then(|first| {
+                            dataset
+                                .manifest
+                                .column_manifests
+                                .iter()
+                                .find(|reference| reference.field_ids.contains(first))
+                                .map(|reference| reference.base_id)
+                        })
+                        .unwrap_or(None)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (None, Some(groups)) => Some(vec![None; groups.len()]),
+        _ => None,
+    };
+
     // The 2.0 writer stores a null as one more dictionary value and keeps its own key-type
     // check, so its files are not split here. Neither is a write that must produce one
     // file, the preassigned one or a MemWAL generation's; the encoder's key-type check
@@ -506,6 +532,7 @@ pub(in crate::dataset) async fn write_fragments_direct(
         created_blob_payloads,
         dictionary_budget,
         write_groups,
+        group_base_ids,
     )
     .await
 }
