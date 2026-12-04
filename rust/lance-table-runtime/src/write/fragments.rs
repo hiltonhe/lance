@@ -241,6 +241,7 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
     write_groups: Option<Vec<Vec<i32>>>,
+    group_base_ids: Option<Vec<Option<u32>>>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -263,6 +264,19 @@ where
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
+    let group_targets = if let (Some(dataset), Some(group_base_ids)) = (dataset, group_base_ids) {
+        let mut targets = Vec::with_capacity(group_base_ids.len());
+        for base_id in group_base_ids {
+            targets.push(GroupWriterTarget {
+                object_store: dataset.object_store(base_id).await?,
+                data_dir: dataset.view().data_file_dir_for_base(base_id)?,
+                base_id,
+            });
+        }
+        Some(targets)
+    } else {
+        None
+    };
     let writer_generator = WriterGenerator::new(
         object_store.clone(),
         base_dir,
@@ -271,6 +285,7 @@ where
         target_bases_info,
         options,
         write_groups,
+        group_targets,
     );
     let mut writer: Option<Box<dyn FragmentWriter>> = None;
     let mut num_rows_in_current_file = 0;
@@ -879,6 +894,15 @@ async fn cleanup_failed_write(
     .await;
 }
 
+/// Resolved destination for one output file of a grouped write.
+struct GroupWriterTarget {
+    object_store: Arc<ObjectStore>,
+    /// Directory that directly contains data files (`.../data` for dataset
+    /// roots, or the data-only base root).
+    data_dir: Path,
+    base_id: Option<u32>,
+}
+
 struct WriterGenerator<OpenWriter> {
     /// Default object store (used when no target bases specified)
     object_store: Arc<ObjectStore>,
@@ -893,6 +917,10 @@ struct WriterGenerator<OpenWriter> {
     options: WriterOptions,
     /// Column groups to write as separate files, one per group.
     write_groups: Option<Vec<Vec<i32>>>,
+    /// Resolved per-group data destinations, aligned with `write_groups`.
+    /// Missing entries (including the synthetic root bucket) use the primary
+    /// dataset base.
+    group_targets: Option<Vec<GroupWriterTarget>>,
     writers_created: AtomicUsize,
     /// Counter for round-robin selection
     next_base_index: AtomicUsize,
@@ -903,6 +931,7 @@ where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         object_store: Arc<ObjectStore>,
         base_dir: &Path,
@@ -911,6 +940,7 @@ where
         target_bases_info: Option<Vec<TargetBaseInfo>>,
         options: WriterOptions,
         write_groups: Option<Vec<Vec<i32>>>,
+        group_targets: Option<Vec<GroupWriterTarget>>,
     ) -> Self {
         Self {
             object_store,
@@ -920,6 +950,7 @@ where
             target_bases_info,
             options,
             write_groups,
+            group_targets,
             writers_created: AtomicUsize::new(0),
             next_base_index: AtomicUsize::new(0),
         }
@@ -1015,18 +1046,33 @@ where
             .collect();
 
         let mut files = Vec::with_capacity(buckets.len());
-        for fields in buckets {
-            let projected = self.schema.project_by_ids(&fields, true);
+        for (bucket_index, fields) in buckets.iter().enumerate() {
+            let projected = self.schema.project_by_ids(fields, true);
+            let group_target = self
+                .group_targets
+                .as_ref()
+                .and_then(|targets| targets.get(bucket_index));
+            let (target_store, target_dir, target_base_id, add_data_dir) =
+                if let Some(target) = group_target {
+                    (
+                        target.object_store.clone(),
+                        target.data_dir.clone(),
+                        target.base_id,
+                        false,
+                    )
+                } else {
+                    (object_store.clone(), base_dir.clone(), None, true)
+                };
             let options = WriterOptions {
+                add_data_dir,
+                base_id: target_base_id,
                 file_writer_options: FileWriterOptions {
                     data_cache_bytes: Some(data_cache_bytes),
                     ..options.file_writer_options.clone()
                 },
                 ..options.clone()
             };
-            let writer =
-                (self.open_writer)(object_store.clone(), projected, base_dir.clone(), options)
-                    .await?;
+            let writer = (self.open_writer)(target_store, projected, target_dir, options).await?;
             let mut column_indices = Vec::with_capacity(fields.len());
             let mut column_names = HashSet::with_capacity(fields.len());
             for field in self.schema.fields.iter() {
@@ -1311,6 +1357,31 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
+    // Persisted groups may live on different registered bases. Keep each
+    // group's output file on its owning base while the writer emits the
+    // per-group files for this fragment.
+    let group_base_ids = match (dataset, write_groups.as_ref()) {
+        (Some(dataset), Some(groups)) => Some(
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .first()
+                        .and_then(|first| {
+                            dataset
+                                .manifest()
+                                .column_manifests
+                                .iter()
+                                .find(|reference| reference.field_ids.contains(first))
+                                .map(|reference| reference.base_id)
+                        })
+                        .unwrap_or(None)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (None, Some(groups)) => Some(vec![None; groups.len()]),
+        _ => None,
+    };
     do_write_fragments_impl(
         version,
         dataset,
@@ -1335,6 +1406,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         created_blob_payloads,
         dictionary_budget,
         write_groups,
+        group_base_ids,
     )
     .await
 }
@@ -2243,6 +2315,7 @@ mod tests {
             Some(target_bases),
             WriterOptions::default(),
             None,
+            None,
         );
 
         // Create a writer
@@ -2356,6 +2429,7 @@ mod tests {
             open_v2_1_test_writer,
             Some(target_bases),
             WriterOptions::default(),
+            None,
             None,
         );
 
