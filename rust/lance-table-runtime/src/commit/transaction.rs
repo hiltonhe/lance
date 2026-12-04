@@ -1230,6 +1230,7 @@ async fn commit_transaction_inner(
             &mut submitted,
             None,
             may_change_schema,
+            Some(dataset.state.metadata_cache.as_ref()),
             hooks,
         )
         .await;

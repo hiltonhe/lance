@@ -392,6 +392,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         &mut submitted,
         Some(&mut initial_publication),
         may_change_schema,
+        Some(metadata_cache),
         hooks,
     )
     .await;

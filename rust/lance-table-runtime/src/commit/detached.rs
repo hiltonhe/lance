@@ -235,6 +235,7 @@ async fn do_commit_detached_transaction(
             &mut submitted,
             None,
             may_change_schema,
+            Some(dataset.state.metadata_cache.as_ref()),
             hooks,
         )
         .await;

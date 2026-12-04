@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use lance_core::utils::backoff::Backoff;
 
@@ -32,6 +33,7 @@ use prost::Message;
 use uuid::Uuid;
 
 use crate::blob::thresholds::validate_blob_threshold_metadata;
+use crate::caches::{ColumnManifestKey, DSMetadataCache};
 use crate::frag_reuse::{
     apply_frag_reuse_with_stable_row_ids_flag, validate_stable_row_id_fri_shape,
 };
@@ -374,6 +376,7 @@ pub async fn write_manifest_file(
         transaction,
         None,
         may_change_schema,
+        None,
         hooks,
     )
     .await
@@ -398,6 +401,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     submitted: &mut bool,
     initial_publication: Option<&mut InitialManifestPublication>,
     may_change_schema: bool,
+    group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     publish_manifest(
@@ -411,6 +415,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         transaction,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
+        group_manifest_cache,
         hooks,
     )
     .await
@@ -418,10 +423,11 @@ pub(super) async fn write_manifest_file_for_transaction(
 
 /// Read the index metadata owned by the previous group manifests. It is not in
 /// the root index section, so a commit has to carry it forward explicitly.
-async fn read_group_indices_for_commit(
+pub async fn read_group_indices_for_commit(
     object_store: &ObjectStore,
     base: &Path,
     manifest: &Manifest,
+    group_manifest_cache: Option<&DSMetadataCache>,
 ) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
     let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
         & FLAG_COLUMN_GROUP_INDEX
@@ -443,22 +449,40 @@ async fn read_group_indices_for_commit(
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
-        let (store, path) = crate::manifest::group_manifest_location(
-            object_store,
-            base,
-            &manifest.base_paths,
-            reference,
-        )
-        .await?;
-        let group = read_column_manifest_checked(
-            store.as_ref(),
-            &path,
-            &reference.manifest_path,
-            reference.manifest_size,
-        )
-        .await?;
+        let cached = if let Some(cache) = group_manifest_cache {
+            let key = ColumnManifestKey {
+                path: &reference.manifest_path,
+                base_id: reference.base_id,
+            };
+            cache
+                .get_with_key(&key)
+                .await
+                .filter(|group| group.group_id == reference.group_id)
+        } else {
+            None
+        };
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) = crate::manifest::group_manifest_location(
+                object_store,
+                base,
+                &manifest.base_paths,
+                reference,
+            )
+            .await?;
+            Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            )
+        };
         if !group.indices.is_empty() {
-            previous.insert(reference.group_id, group.indices);
+            previous.insert(reference.group_id, group.indices.clone());
         }
     }
     Ok(previous)
@@ -480,6 +504,7 @@ async fn publish_manifest(
         Option<&mut InitialManifestPublication>,
     )>,
     may_change_schema: bool,
+    group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
@@ -656,7 +681,7 @@ async fn publish_manifest(
             }
         }
         let previous_group_indices =
-            read_group_indices_for_commit(object_store, base_path, manifest)
+            read_group_indices_for_commit(object_store, base_path, manifest, group_manifest_cache)
                 .await
                 .map_err(CommitError::OtherError)?;
         for (reference, group) in split

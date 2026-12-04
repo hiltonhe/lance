@@ -38,8 +38,8 @@ pub use migration::{
 };
 #[doc(hidden)]
 pub use publish::{
-    MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
-    write_transaction_file,
+    MAX_INLINE_TRANSACTION_BYTES, read_group_indices_for_commit, read_transaction_file,
+    write_manifest_file, write_transaction_file,
 };
 #[doc(hidden)]
 pub use transaction::{

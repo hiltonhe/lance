@@ -4519,6 +4519,22 @@ pub(crate) async fn group_manifest_location(
 }
 
 #[cfg(test)]
+pub(crate) async fn read_group_indices_for_commit(
+    object_store: &ObjectStore,
+    base: &Path,
+    manifest: &Manifest,
+    group_manifest_cache: Option<&lance_table_runtime::caches::DSMetadataCache>,
+) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
+    lance_table_runtime::commit::read_group_indices_for_commit(
+        object_store,
+        base,
+        manifest,
+        group_manifest_cache,
+    )
+    .await
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
     object_store: &ObjectStore,

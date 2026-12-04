@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
-use lance_table::feature_flags::CoveringContract;
+use lance_table::feature_flags::{CoveringContract, FLAG_COLUMN_GROUP_INDEX};
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::column_manifest::read_column_manifest_checked;
@@ -21,7 +21,9 @@ use lance_table::transaction::{Operation, action::Action};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
+use crate::caches::{
+    ColumnManifestKey, DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey,
+};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::io::deletion::{read_table_deletion_file, revives_rows};
 use crate::{Table, TableState, TableView};
@@ -39,26 +41,57 @@ async fn append_group_indices(
     if manifest.column_manifests.is_empty() {
         return Ok(());
     }
+    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
+        & FLAG_COLUMN_GROUP_INDEX
+        != 0;
+    if !group_index_flag
+        && !manifest
+            .column_manifests
+            .iter()
+            .any(|reference| reference.has_indices == Some(true))
+    {
+        return Ok(());
+    }
     let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
     for reference in &manifest.column_manifests {
-        if reference.manifest_path.is_empty() {
+        if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
-        let (store, path) = crate::manifest::group_manifest_location(
-            &state.object_store,
-            &state.base,
-            &manifest.base_paths,
-            reference,
-        )
-        .await?;
-        let group = read_column_manifest_checked(
-            store.as_ref(),
-            &path,
-            &reference.manifest_path,
-            reference.manifest_size,
-        )
-        .await?;
-        for index in group.indices {
+        let key = ColumnManifestKey {
+            path: &reference.manifest_path,
+            base_id: reference.base_id,
+        };
+        let cached = state
+            .metadata_cache
+            .get_with_key(&key)
+            .await
+            .filter(|group| group.group_id == reference.group_id);
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) = crate::manifest::group_manifest_location(
+                &state.object_store,
+                &state.base,
+                &manifest.base_paths,
+                reference,
+            )
+            .await?;
+            let group = Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
+            state
+                .metadata_cache
+                .insert_with_key(&key, group.clone())
+                .await;
+            group
+        };
+        for index in group.indices.clone() {
             if seen.insert(index.uuid) {
                 indices.push(index);
             }
