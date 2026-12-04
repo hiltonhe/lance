@@ -60,7 +60,7 @@ use crate::dataset::rowids::load_spilled_row_lineage;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::{
     ManifestWriteConfig, NewTransactionResult, TRANSACTIONS_DIR, load_new_transactions,
-    write_manifest_file,
+    write_manifest_file_with_group_cache,
 };
 use crate::index::frag_reuse_with_stable_row_ids::history::{
     ReadSnapshot, validate_frag_reuse_history,
@@ -646,7 +646,7 @@ async fn do_commit_new_dataset(
         fix_schema(&mut manifest)?;
     }
 
-    let result = write_manifest_file(
+    let result = write_manifest_file_with_group_cache(
         object_store,
         commit_handler.as_ref(),
         base_path,
@@ -660,6 +660,7 @@ async fn do_commit_new_dataset(
         manifest_naming_scheme,
         inline_transaction.then(|| pb_transaction.into()),
         may_change_schema,
+        Some(metadata_cache),
     )
     .await;
 
@@ -1466,7 +1467,7 @@ pub(crate) async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.ensure_branch_exists().await?;
-        let result = write_manifest_file(
+        let result = write_manifest_file_with_group_cache(
             object_store,
             commit_handler,
             &dataset.base,
@@ -1480,6 +1481,7 @@ pub(crate) async fn do_commit_detached_transaction(
             ManifestNamingScheme::V2,
             inline_tx.take(),
             may_change_schema,
+            Some(dataset.metadata_cache.as_ref()),
         )
         .await;
 
@@ -2132,7 +2134,7 @@ pub(crate) async fn commit_transaction(
 
         // Try to commit the manifest
         original_dataset.ensure_branch_exists().await?;
-        let result = write_manifest_file(
+        let result = write_manifest_file_with_group_cache(
             object_store,
             commit_handler,
             &dataset.base,
@@ -2146,6 +2148,7 @@ pub(crate) async fn commit_transaction(
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
             may_change_schema,
+            Some(dataset.metadata_cache.as_ref()),
         )
         .await;
         // Deletion can race the manifest PUT. Never acknowledge an orphaned

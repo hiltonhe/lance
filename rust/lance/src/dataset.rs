@@ -5588,6 +5588,7 @@ async fn read_group_indices_for_commit(
     object_store: &ObjectStore,
     base: &Path,
     manifest: &Manifest,
+    group_manifest_cache: Option<&DSMetadataCache>,
 ) -> Result<std::collections::HashMap<u32, Vec<IndexMetadata>>> {
     let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
         & FLAG_COLUMN_GROUP_INDEX
@@ -5609,25 +5610,101 @@ async fn read_group_indices_for_commit(
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
-        let (store, path) =
-            group_manifest_location(object_store, base, &manifest.base_paths, reference).await?;
-        let group = read_column_manifest_checked(
-            store.as_ref(),
-            &path,
-            &reference.manifest_path,
-            reference.manifest_size,
-        )
-        .await?;
+        let cached = if let Some(cache) = group_manifest_cache {
+            let key = ColumnManifestKey {
+                path: &reference.manifest_path,
+            };
+            cache
+                .get_with_key(&key)
+                .await
+                .filter(|group| group.group_id == reference.group_id)
+        } else {
+            None
+        };
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) =
+                group_manifest_location(object_store, base, &manifest.base_paths, reference)
+                    .await?;
+            Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            )
+        };
         if !group.indices.is_empty() {
-            previous.insert(reference.group_id, group.indices);
+            previous.insert(reference.group_id, group.indices.clone());
         }
     }
     Ok(previous)
 }
 
 /// Commit a manifest file and create a copy at the latest manifest path.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestWriteConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    may_change_schema: bool,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    write_manifest_file_impl(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        may_change_schema,
+        None,
+    )
+    .await
+}
+
+/// Commit a manifest file, reusing already-loaded group manifests while
+/// carrying group-owned indices forward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_manifest_file_with_group_cache(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestWriteConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    may_change_schema: bool,
+    group_manifest_cache: Option<&DSMetadataCache>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    write_manifest_file_impl(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        may_change_schema,
+        group_manifest_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_manifest_file_impl(
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
@@ -5637,6 +5714,7 @@ pub(crate) async fn write_manifest_file(
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
     may_change_schema: bool,
+    group_manifest_cache: Option<&DSMetadataCache>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
     validate_paired_feature_flags(manifest)?;
@@ -5776,7 +5854,7 @@ pub(crate) async fn write_manifest_file(
             }
         }
         let previous_group_indices =
-            read_group_indices_for_commit(object_store, base_path, manifest)
+            read_group_indices_for_commit(object_store, base_path, manifest, group_manifest_cache)
                 .await
                 .map_err(CommitError::OtherError)?;
         for (reference, group) in split

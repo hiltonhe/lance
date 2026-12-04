@@ -4708,12 +4708,17 @@ async fn group_index_hint_skips_unindexed_group_manifest_reads() {
         dataset.object_store.as_ref(),
         &dataset.base,
         dataset.manifest(),
+        None,
     )
     .await
     .unwrap();
     assert!(
         previous.is_empty(),
         "the commit path must not read groups that the hint says are index-free"
+    );
+    assert!(
+        dataset.load_indices().await.unwrap().is_empty(),
+        "index listing must also skip index-free group manifests"
     );
 }
 
@@ -4943,4 +4948,108 @@ async fn append_without_base_id_stays_on_the_group_base() {
     let batch = scan.try_into_batch().await.unwrap();
     assert_eq!(batch.num_columns(), 2);
     assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+/// Once a dataset is open, its immutable group manifests are in the metadata
+/// cache. A later commit and index listing must reuse those cached manifests
+/// instead of re-downloading every indexed group object.
+#[tokio::test]
+async fn indexed_group_commit_reuses_metadata_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("cache-a".into()), false),
+                BasePath::new(2, base2_path, Some("cache-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    // A full open caches every immutable group manifest.
+    let mut cached = Dataset::open(uri).await.unwrap();
+    for reference in cached.manifest().column_manifests.clone() {
+        let (store, path) = crate::dataset::group_manifest_location(
+            cached.object_store.as_ref(),
+            &cached.base,
+            &cached.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        store.as_ref().delete(&path).await.unwrap();
+    }
+
+    // Both the index listing and the next commit can still reach the indexed
+    // group through the cache. Removing the objects above makes any fallback
+    // read fail loudly.
+    cached.load_indices_by_name("tl_red_idx").await.unwrap();
+    cached
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("rain".into(), "col_1".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "weather".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["rain".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let loaded = cached.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+    assert!(
+        filtered_rows(&cached, "tl_red = 0").await > 0,
+        "the cached group manifest must keep the index usable after commit"
+    );
 }

@@ -357,23 +357,59 @@ async fn load_group_indices(dataset: &Dataset) -> Result<Vec<IndexMetadata>> {
     if dataset.manifest.column_manifests.is_empty() {
         return Ok(Vec::new());
     }
+    let group_index_flag = (dataset.manifest.reader_feature_flags
+        | dataset.manifest.writer_feature_flags)
+        & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX
+        != 0;
+    if !group_index_flag
+        && !dataset
+            .manifest
+            .column_manifests
+            .iter()
+            .any(|reference| reference.has_indices == Some(true))
+    {
+        return Ok(Vec::new());
+    }
+
     let mut indices = Vec::new();
     for reference in &dataset.manifest.column_manifests {
-        let (store, path) = crate::dataset::group_manifest_location(
-            dataset.object_store.as_ref(),
-            &dataset.base,
-            &dataset.manifest.base_paths,
-            reference,
-        )
-        .await?;
-        let group = read_column_manifest_checked(
-            store.as_ref(),
-            &path,
-            &reference.manifest_path,
-            reference.manifest_size,
-        )
-        .await?;
-        indices.extend(group.indices);
+        if reference.has_indices == Some(false) {
+            continue;
+        }
+        let key = crate::session::caches::ColumnManifestKey {
+            path: &reference.manifest_path,
+        };
+        let cached = dataset
+            .metadata_cache
+            .get_with_key(&key)
+            .await
+            .filter(|group| group.group_id == reference.group_id);
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) = crate::dataset::group_manifest_location(
+                dataset.object_store.as_ref(),
+                &dataset.base,
+                &dataset.manifest.base_paths,
+                reference,
+            )
+            .await?;
+            let group = Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
+            dataset
+                .metadata_cache
+                .insert_with_key(&key, group.clone())
+                .await;
+            group
+        };
+        indices.extend(group.indices.clone());
     }
     Ok(indices)
 }
