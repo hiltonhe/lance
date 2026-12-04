@@ -1,0 +1,898 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>Column-Group Manifest: Implementation Notes (Unstable) — Lance</title>
+
+
+<meta name="description" content="Documentation for Lance, an open lakehouse format for Multimodal AI">
+
+<link rel="canonical" href="https://lance.org/format/table/column_group_implementation_notes/">
+<link rel="icon" href="../../../logo/logo.png">
+<link rel="stylesheet" href="../../../assets/tokens.css">
+<link rel="stylesheet" href="../../../assets/site.css">
+<script>
+/* Set the theme before first paint to avoid a light-mode flash. */
+(function () {
+  try {
+    var t = localStorage.getItem("ld-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.dataset.theme = t;
+  } catch (e) { document.documentElement.dataset.theme = "light"; }
+})();
+</script>
+</head>
+<body>
+<div class="ld-shell">
+  <header class="ld-header">
+    <a class="ld-brand" href="../../.." aria-label="Lance">
+      <img src="../../../logo/wide.png" alt="Lance">
+    </a>
+    <nav class="ld-topnav" aria-label="Sections">
+      <a class="ld-toptab" href="../../..">Home</a>
+      <a class="ld-toptab" href="../../../quickstart/">Getting Started</a>
+      <a class="ld-toptab" href="../../../guide/read_and_write/">User Guide</a>
+      <a class="ld-toptab active" href="../../">Specification</a>
+      <a class="ld-toptab" href="../../../examples/python/llm_dataset_creation/">Examples</a>
+      <a class="ld-toptab" href="../../../integrations/">Integrations</a>
+      <a class="ld-toptab" href="../../../community/">Community</a>
+      <a class="ld-toptab" href="../../../sdk_docs/">SDK Docs</a>
+    </nav>
+    <div class="ld-header__actions">
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="search-open" type="button" aria-label="Search docs" title="Search (/)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--ghost" href="https://github.com/lance-format/lance" target="_blank" rel="noopener" aria-label="Lance on GitHub">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span class="ld-btn__label">GitHub</span>
+        <span class="ld-btn__count" id="gh-stars" hidden></span>
+      </a>
+      <a class="ld-btn ld-btn--ghost ld-btn--icon" href="https://discord.gg/lance" target="_blank" rel="noopener" aria-label="Join the Lance Discord" title="Discord">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.27 18.27 0 0 0-5.48 0 12.64 12.64 0 0 0-.62-1.25.08.08 0 0 0-.08-.04c-1.71.3-3.35.81-4.88 1.52a.07.07 0 0 0-.04.03C.53 9.05-.32 13.58.1 18.06c0 .02.01.04.03.05a19.9 19.9 0 0 0 6 3.03c.03.01.06 0 .08-.02.46-.63.87-1.3 1.22-2a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 2 .02.02.05.03.08.02a19.84 19.84 0 0 0 6.02-3.03.08.08 0 0 0 .03-.05c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03ZM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42Zm7.97 0c-1.18 0-2.15-1.08-2.15-2.42 0-1.33.95-2.42 2.15-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42Z"/></svg>
+      </a>
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="theme-toggle" type="button" aria-label="Toggle light / dark theme" title="Toggle theme">
+        <svg class="ld-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        <svg class="ld-icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--primary" href="../../../quickstart/">Get started</a>
+    </div>
+  </header>
+
+  
+
+  <main class="ld-docs">
+    <button class="ld-sidenav-toggle" type="button" aria-expanded="false" aria-controls="ld-sidenav">
+      Specification
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <aside class="ld-sidenav" id="ld-sidenav" aria-label="Section pages">
+        
+          <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Specification</div>
+      
+    <a href="../../">Overview</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">File Format</div>
+      
+    <a href="../../file/">Specification</a>
+      
+    <a href="../../file/encoding/">Encoding Strategy</a>
+      
+    <a href="../../file/versioning/">Versioning</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Table Format</div>
+      
+    <a href="../">Lance Table Format</a>
+      
+    <a href="../schema/">Schema</a>
+      
+    <a href="../blob/">Blob v2</a>
+      
+    <a href="../table_config/">Table Config</a>
+      
+    <a href="../versioning/">Versioning</a>
+      
+    <a href="../transaction/">Transactions</a>
+      
+    <a href="../layout/">Layout</a>
+      
+    <a href="../branch_tag/">Branch &amp; Tag</a>
+      
+    <a href="../row_id_lineage/">Row ID &amp; Lineage</a>
+      
+    <a href="../data_overlay_file/">Data Overlay Files</a>
+      
+    <a href="../clustering/">Clustering Metadata</a>
+      
+    <a href="../fragment_metadata/">Fragment Metadata Tree</a>
+      
+    <a href="../mem_wal/">MemTable &amp; WAL</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Index Formats</div>
+      
+    <a href="../../index/">Overview</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Scalar Indices</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../index/scalar/btree/">BTree</a>
+        
+    <a href="../../index/scalar/bitmap/">Bitmap</a>
+        
+    <a href="../../index/scalar/label_list/">Label List</a>
+        
+    <a href="../../index/scalar/zonemap/">Zone Map</a>
+        
+    <a href="../../index/scalar/zone_write_seeds/">Zone Write Seeds</a>
+        
+    <a href="../../index/scalar/bloom_filter/">Bloom Filter</a>
+        
+    <a href="../../index/scalar/fts/">Full Text Search</a>
+        
+    <a href="../../index/scalar/ngram/">N-gram</a>
+        
+    <a href="../../index/scalar/minhash_lsh/">MinHash LSH (experimental)</a>
+        
+    <a href="../../index/scalar/fmindex/">FM-Index</a>
+        
+    <a href="../../index/scalar/rtree/">RTree</a>
+        
+    <a href="../../index/scalar/json/">JSON</a>
+        
+    <a href="../../index/scalar/list_element/">List Element (experimental)</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Vector Indices</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../index/vector/">Vector Indices</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>System Indices</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../index/system/frag_reuse/">Fragment Reuse</a>
+        
+    <a href="../../index/system/mem_wal/">MemWAL</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Catalog Specs</div>
+      
+    <a href="../../catalog/">Overview</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Directory Catalog</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../catalog/dir/">Lance Directory Catalog</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>REST Catalog</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../catalog/rest/">Lance REST Catalog</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Namespace Client Spec</div>
+      
+    <a href="../../namespace/">Overview</a>
+      
+    <a href="../../namespace/object-relationship/">Objects &amp; Relationships</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../namespace/operations/">Overview</a>
+        
+    <a href="../../namespace/operations/errors/">Errors</a>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Models</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../namespace/operations/models/">Operation Models</a>
+        
+    <a href="../../namespace/operations/models/AddColumnsEntry/">AddColumnsEntry</a>
+        
+    <a href="../../namespace/operations/models/AddVirtualColumnEntry/">AddVirtualColumnEntry</a>
+        
+    <a href="../../namespace/operations/models/AlterColumnsEntry/">AlterColumnsEntry</a>
+        
+    <a href="../../namespace/operations/models/AlterTableAddColumnsRequest/">AlterTableAddColumnsRequest</a>
+        
+    <a href="../../namespace/operations/models/AlterTableAddColumnsResponse/">AlterTableAddColumnsResponse</a>
+        
+    <a href="../../namespace/operations/models/AlterTableAlterColumnsRequest/">AlterTableAlterColumnsRequest</a>
+        
+    <a href="../../namespace/operations/models/AlterTableAlterColumnsResponse/">AlterTableAlterColumnsResponse</a>
+        
+    <a href="../../namespace/operations/models/AlterTableBackfillColumnsRequest/">AlterTableBackfillColumnsRequest</a>
+        
+    <a href="../../namespace/operations/models/AlterTableBackfillColumnsResponse/">AlterTableBackfillColumnsResponse</a>
+        
+    <a href="../../namespace/operations/models/AlterTableDropColumnsRequest/">AlterTableDropColumnsRequest</a>
+        
+    <a href="../../namespace/operations/models/AlterTableDropColumnsResponse/">AlterTableDropColumnsResponse</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionAction/">AlterTransactionAction</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionRequest/">AlterTransactionRequest</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionResponse/">AlterTransactionResponse</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionSetProperty/">AlterTransactionSetProperty</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionSetStatus/">AlterTransactionSetStatus</a>
+        
+    <a href="../../namespace/operations/models/AlterTransactionUnsetProperty/">AlterTransactionUnsetProperty</a>
+        
+    <a href="../../namespace/operations/models/AlterVirtualColumnEntry/">AlterVirtualColumnEntry</a>
+        
+    <a href="../../namespace/operations/models/AnalyzeTableQueryPlanRequest/">AnalyzeTableQueryPlanRequest</a>
+        
+    <a href="../../namespace/operations/models/AnalyzeTableQueryPlanResponse/">AnalyzeTableQueryPlanResponse</a>
+        
+    <a href="../../namespace/operations/models/BatchCommitTablesRequest/">BatchCommitTablesRequest</a>
+        
+    <a href="../../namespace/operations/models/BatchCommitTablesResponse/">BatchCommitTablesResponse</a>
+        
+    <a href="../../namespace/operations/models/BatchCreateTableVersionsRequest/">BatchCreateTableVersionsRequest</a>
+        
+    <a href="../../namespace/operations/models/BatchCreateTableVersionsResponse/">BatchCreateTableVersionsResponse</a>
+        
+    <a href="../../namespace/operations/models/BatchDeleteTableVersionsRequest/">BatchDeleteTableVersionsRequest</a>
+        
+    <a href="../../namespace/operations/models/BatchDeleteTableVersionsResponse/">BatchDeleteTableVersionsResponse</a>
+        
+    <a href="../../namespace/operations/models/BooleanQuery/">BooleanQuery</a>
+        
+    <a href="../../namespace/operations/models/BoostQuery/">BoostQuery</a>
+        
+    <a href="../../namespace/operations/models/CommitTableOperation/">CommitTableOperation</a>
+        
+    <a href="../../namespace/operations/models/CommitTableResult/">CommitTableResult</a>
+        
+    <a href="../../namespace/operations/models/CountTableRowsRequest/">CountTableRowsRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateNamespaceRequest/">CreateNamespaceRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateNamespaceResponse/">CreateNamespaceResponse</a>
+        
+    <a href="../../namespace/operations/models/CreateTableIndexRequest/">CreateTableIndexRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateTableIndexResponse/">CreateTableIndexResponse</a>
+        
+    <a href="../../namespace/operations/models/CreateTableRequest/">CreateTableRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateTableResponse/">CreateTableResponse</a>
+        
+    <a href="../../namespace/operations/models/CreateTableScalarIndexResponse/">CreateTableScalarIndexResponse</a>
+        
+    <a href="../../namespace/operations/models/CreateTableTagRequest/">CreateTableTagRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateTableTagResponse/">CreateTableTagResponse</a>
+        
+    <a href="../../namespace/operations/models/CreateTableVersionEntry/">CreateTableVersionEntry</a>
+        
+    <a href="../../namespace/operations/models/CreateTableVersionRequest/">CreateTableVersionRequest</a>
+        
+    <a href="../../namespace/operations/models/CreateTableVersionResponse/">CreateTableVersionResponse</a>
+        
+    <a href="../../namespace/operations/models/DeclareTableRequest/">DeclareTableRequest</a>
+        
+    <a href="../../namespace/operations/models/DeclareTableResponse/">DeclareTableResponse</a>
+        
+    <a href="../../namespace/operations/models/DeleteFromTableRequest/">DeleteFromTableRequest</a>
+        
+    <a href="../../namespace/operations/models/DeleteFromTableResponse/">DeleteFromTableResponse</a>
+        
+    <a href="../../namespace/operations/models/DeleteTableTagRequest/">DeleteTableTagRequest</a>
+        
+    <a href="../../namespace/operations/models/DeleteTableTagResponse/">DeleteTableTagResponse</a>
+        
+    <a href="../../namespace/operations/models/DeregisterTableRequest/">DeregisterTableRequest</a>
+        
+    <a href="../../namespace/operations/models/DeregisterTableResponse/">DeregisterTableResponse</a>
+        
+    <a href="../../namespace/operations/models/DescribeNamespaceRequest/">DescribeNamespaceRequest</a>
+        
+    <a href="../../namespace/operations/models/DescribeNamespaceResponse/">DescribeNamespaceResponse</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableIndexStatsRequest/">DescribeTableIndexStatsRequest</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableIndexStatsResponse/">DescribeTableIndexStatsResponse</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableRequest/">DescribeTableRequest</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableResponse/">DescribeTableResponse</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableVersionRequest/">DescribeTableVersionRequest</a>
+        
+    <a href="../../namespace/operations/models/DescribeTableVersionResponse/">DescribeTableVersionResponse</a>
+        
+    <a href="../../namespace/operations/models/DescribeTransactionRequest/">DescribeTransactionRequest</a>
+        
+    <a href="../../namespace/operations/models/DescribeTransactionResponse/">DescribeTransactionResponse</a>
+        
+    <a href="../../namespace/operations/models/DropNamespaceRequest/">DropNamespaceRequest</a>
+        
+    <a href="../../namespace/operations/models/DropNamespaceResponse/">DropNamespaceResponse</a>
+        
+    <a href="../../namespace/operations/models/DropTableIndexRequest/">DropTableIndexRequest</a>
+        
+    <a href="../../namespace/operations/models/DropTableIndexResponse/">DropTableIndexResponse</a>
+        
+    <a href="../../namespace/operations/models/DropTableRequest/">DropTableRequest</a>
+        
+    <a href="../../namespace/operations/models/DropTableResponse/">DropTableResponse</a>
+        
+    <a href="../../namespace/operations/models/ErrorResponse/">ErrorResponse</a>
+        
+    <a href="../../namespace/operations/models/ExplainTableQueryPlanRequest/">ExplainTableQueryPlanRequest</a>
+        
+    <a href="../../namespace/operations/models/ExplainTableQueryPlanResponse/">ExplainTableQueryPlanResponse</a>
+        
+    <a href="../../namespace/operations/models/FragmentStats/">FragmentStats</a>
+        
+    <a href="../../namespace/operations/models/FragmentSummary/">FragmentSummary</a>
+        
+    <a href="../../namespace/operations/models/FtsQuery/">FtsQuery</a>
+        
+    <a href="../../namespace/operations/models/GetTableStatsRequest/">GetTableStatsRequest</a>
+        
+    <a href="../../namespace/operations/models/GetTableStatsResponse/">GetTableStatsResponse</a>
+        
+    <a href="../../namespace/operations/models/GetTableTagVersionRequest/">GetTableTagVersionRequest</a>
+        
+    <a href="../../namespace/operations/models/GetTableTagVersionResponse/">GetTableTagVersionResponse</a>
+        
+    <a href="../../namespace/operations/models/Identity/">Identity</a>
+        
+    <a href="../../namespace/operations/models/IndexContent/">IndexContent</a>
+        
+    <a href="../../namespace/operations/models/InsertIntoTableRequest/">InsertIntoTableRequest</a>
+        
+    <a href="../../namespace/operations/models/InsertIntoTableResponse/">InsertIntoTableResponse</a>
+        
+    <a href="../../namespace/operations/models/JsonArrowDataType/">JsonArrowDataType</a>
+        
+    <a href="../../namespace/operations/models/JsonArrowField/">JsonArrowField</a>
+        
+    <a href="../../namespace/operations/models/JsonArrowSchema/">JsonArrowSchema</a>
+        
+    <a href="../../namespace/operations/models/ListNamespacesRequest/">ListNamespacesRequest</a>
+        
+    <a href="../../namespace/operations/models/ListNamespacesResponse/">ListNamespacesResponse</a>
+        
+    <a href="../../namespace/operations/models/ListTableIndicesRequest/">ListTableIndicesRequest</a>
+        
+    <a href="../../namespace/operations/models/ListTableIndicesResponse/">ListTableIndicesResponse</a>
+        
+    <a href="../../namespace/operations/models/ListTableTagsRequest/">ListTableTagsRequest</a>
+        
+    <a href="../../namespace/operations/models/ListTableTagsResponse/">ListTableTagsResponse</a>
+        
+    <a href="../../namespace/operations/models/ListTableVersionsRequest/">ListTableVersionsRequest</a>
+        
+    <a href="../../namespace/operations/models/ListTableVersionsResponse/">ListTableVersionsResponse</a>
+        
+    <a href="../../namespace/operations/models/ListTablesRequest/">ListTablesRequest</a>
+        
+    <a href="../../namespace/operations/models/ListTablesResponse/">ListTablesResponse</a>
+        
+    <a href="../../namespace/operations/models/MatchQuery/">MatchQuery</a>
+        
+    <a href="../../namespace/operations/models/MergeInsertIntoTableRequest/">MergeInsertIntoTableRequest</a>
+        
+    <a href="../../namespace/operations/models/MergeInsertIntoTableResponse/">MergeInsertIntoTableResponse</a>
+        
+    <a href="../../namespace/operations/models/MultiMatchQuery/">MultiMatchQuery</a>
+        
+    <a href="../../namespace/operations/models/NamespaceExistsRequest/">NamespaceExistsRequest</a>
+        
+    <a href="../../namespace/operations/models/PartitionField/">PartitionField</a>
+        
+    <a href="../../namespace/operations/models/PartitionSpec/">PartitionSpec</a>
+        
+    <a href="../../namespace/operations/models/PartitionTransform/">PartitionTransform</a>
+        
+    <a href="../../namespace/operations/models/PhraseQuery/">PhraseQuery</a>
+        
+    <a href="../../namespace/operations/models/QueryTableRequest/">QueryTableRequest</a>
+        
+    <a href="../../namespace/operations/models/QueryTableRequestColumns/">QueryTableRequestColumns</a>
+        
+    <a href="../../namespace/operations/models/QueryTableRequestFullTextQuery/">QueryTableRequestFullTextQuery</a>
+        
+    <a href="../../namespace/operations/models/QueryTableRequestVector/">QueryTableRequestVector</a>
+        
+    <a href="../../namespace/operations/models/RefreshMaterializedViewRequest/">RefreshMaterializedViewRequest</a>
+        
+    <a href="../../namespace/operations/models/RefreshMaterializedViewResponse/">RefreshMaterializedViewResponse</a>
+        
+    <a href="../../namespace/operations/models/RegisterTableRequest/">RegisterTableRequest</a>
+        
+    <a href="../../namespace/operations/models/RegisterTableResponse/">RegisterTableResponse</a>
+        
+    <a href="../../namespace/operations/models/RenameTableRequest/">RenameTableRequest</a>
+        
+    <a href="../../namespace/operations/models/RenameTableResponse/">RenameTableResponse</a>
+        
+    <a href="../../namespace/operations/models/RestoreTableRequest/">RestoreTableRequest</a>
+        
+    <a href="../../namespace/operations/models/RestoreTableResponse/">RestoreTableResponse</a>
+        
+    <a href="../../namespace/operations/models/StringFtsQuery/">StringFtsQuery</a>
+        
+    <a href="../../namespace/operations/models/StructuredFtsQuery/">StructuredFtsQuery</a>
+        
+    <a href="../../namespace/operations/models/TableBasicStats/">TableBasicStats</a>
+        
+    <a href="../../namespace/operations/models/TableExistsRequest/">TableExistsRequest</a>
+        
+    <a href="../../namespace/operations/models/TableVersion/">TableVersion</a>
+        
+    <a href="../../namespace/operations/models/TagContents/">TagContents</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableRequest/">UpdateTableRequest</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableResponse/">UpdateTableResponse</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableSchemaMetadataRequest/">UpdateTableSchemaMetadataRequest</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableSchemaMetadataResponse/">UpdateTableSchemaMetadataResponse</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableTagRequest/">UpdateTableTagRequest</a>
+        
+    <a href="../../namespace/operations/models/UpdateTableTagResponse/">UpdateTableTagResponse</a>
+        
+    <a href="../../namespace/operations/models/VersionRange/">VersionRange</a>
+      </div>
+    </details>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Supported Catalogs</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../namespace/supported-catalogs/">Overview</a>
+        
+    <a href="../../namespace/supported-catalogs/lance-dir/">Lance Directory Catalog</a>
+        
+    <a href="../../namespace/supported-catalogs/lance-rest/">Lance REST Catalog</a>
+        
+    <a href="../../namespace/supported-catalogs/gravitino/">Apache Gravitino</a>
+        
+    <a href="../../namespace/supported-catalogs/hive2/">Apache Hive MetaStore V2</a>
+        
+    <a href="../../namespace/supported-catalogs/hive3/">Apache Hive MetaStore V3</a>
+        
+    <a href="../../namespace/supported-catalogs/iceberg/">Apache Iceberg REST Catalog</a>
+        
+    <a href="../../namespace/supported-catalogs/polaris/">Apache Polaris</a>
+        
+    <a href="../../namespace/supported-catalogs/glue/">AWS Glue</a>
+        
+    <a href="../../namespace/supported-catalogs/biglake/">Google BigLake</a>
+        
+    <a href="../../namespace/supported-catalogs/dataproc/">Google Dataproc</a>
+        
+    <a href="../../namespace/supported-catalogs/onelake/">Microsoft OneLake</a>
+        
+    <a href="../../namespace/supported-catalogs/unity/">Unity Catalog</a>
+        
+    <a href="../../namespace/supported-catalogs/template/">Template</a>
+      </div>
+    </details>
+  </div>
+    </aside>
+
+    <div class="ld-article-col">
+      <div class="ld-crumbs">
+        <span>Docs</span>
+        <span>/</span><span>Specification</span>
+        <span>/</span><span>Table Format</span>
+        <span>/</span><b>Column-Group Manifest: Implementation Notes (Unstable)</b>
+      </div>
+
+      <article class="ld-article">
+        <h1 id="column-group-manifest-implementation-notes-unstable">Column-Group Manifest: Implementation Notes (Unstable)<a class="headerlink" href="#column-group-manifest-implementation-notes-unstable" title="Permanent link">&para;</a></h1>
+<p>This page records the implementation status that accompanies the
+<a href="../column_group_manifest/">format specification</a>. It is not part of the stable
+format contract.</p>
+<h2 id="read-paths">Read paths<a class="headerlink" href="#read-paths" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>API</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Dataset::open</code></td>
+<td>Reassembles every group; the in-memory manifest is complete.</td>
+</tr>
+<tr>
+<td><code>ProjectedDataset::open(uri, columns)</code></td>
+<td>Loads only groups intersecting <code>columns</code>; read-only.</td>
+</tr>
+<tr>
+<td><code>LazyDataset::open(uri)</code></td>
+<td>Reads only the root manifest; loads groups per scan.</td>
+</tr>
+<tr>
+<td><code>Dataset::open_lazy(uri)</code></td>
+<td>Convenience wrapper for <code>LazyDataset::open</code>.</td>
+</tr>
+<tr>
+<td><code>DatasetBuilder::load_lazy()</code></td>
+<td>Configurable root-only open (version/session/options/branches).</td>
+</tr>
+<tr>
+<td><code>DatasetBuilder::load_projected(columns)</code></td>
+<td>Configurable projection-scoped open; same settings as <code>load()</code>.</td>
+</tr>
+<tr>
+<td><code>LazyDataset::scan_with_filter</code></td>
+<td>Filter columns must be part of the scan projection.</td>
+</tr>
+<tr>
+<td><code>ProjectedDataset::scan_with_filter</code></td>
+<td>Same contract as the lazy variant.</td>
+</tr>
+</tbody>
+</table>
+<p>Projection-scoped scans narrow the schema to the requested columns. A filter on
+any other column fails during planning instead of reading absent files as nulls.</p>
+<h2 id="metadata-cost-measured">Metadata cost (measured)<a class="headerlink" href="#metadata-cost-measured" title="Permanent link">&para;</a></h2>
+<p>The root manifest message and one group dominate a projected open. Measured on
+a 64-fragment fixture (<code>root_metadata_composition</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Fixture</th>
+<th style="text-align: right;">Root message</th>
+<th style="text-align: right;">of which schema</th>
+<th style="text-align: right;">One group</th>
+<th style="text-align: right;">Full open</th>
+<th style="text-align: right;">Projected open</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>544 columns</td>
+<td style="text-align: right;">21.4 KB</td>
+<td style="text-align: right;">18.3 KB (85%)</td>
+<td style="text-align: right;">42.3 KB</td>
+<td style="text-align: right;">299 KB</td>
+<td style="text-align: right;"><strong>63.7 KB (4.7×)</strong></td>
+</tr>
+<tr>
+<td>1,056 columns</td>
+<td style="text-align: right;">40.9 KB</td>
+<td style="text-align: right;">35.7 KB (87%)</td>
+<td style="text-align: right;">42.3 KB</td>
+<td style="text-align: right;">451 KB</td>
+<td style="text-align: right;"><strong>83.2 KB (5.4×)</strong></td>
+</tr>
+</tbody>
+</table>
+<p>Two consequences:</p>
+<ul>
+<li>The <strong>group object</strong>, not the schema, is the largest part of a projected read
+  at this width. Its size is driven by the number of files per fragment: one
+  singleton file per added column means eight file entries for an eight-column
+  group. Writing one file per group would cut both the group object and the
+  data-file count by roughly the same factor.</li>
+<li>The <strong>schema</strong> is 85–87% of the root message and grows with the column count.
+  <code>lance.column_groups.shard_schema=true</code> moves the field definitions into the
+  group objects and leaves an ordered top-level directory in the root (see
+  below).</li>
+</ul>
+<p>The inline transaction in the manifest object is not read when a dataset is
+opened (the reader fetches the manifest message range), so moving it out of line
+does not change open cost.</p>
+<h2 id="schema-sharding">Schema sharding<a class="headerlink" href="#schema-sharding" title="Permanent link">&para;</a></h2>
+<p>Set <code>lance.column_groups.shard_schema=true</code> on a grouped dataset. The next
+commit writes the root manifest with an ordered top-level <code>schema_directory</code>
+and no field definitions; each column-group manifest carries the definitions of
+its own fields. The split is by top-level field: a group's <code>fields</code> is the flat,
+pre-order list of its top-level fields and all their descendants, and the root
+directory lists one <code>(name, id)</code> per top-level field. The commit sets
+<code>FLAG_COLUMN_GROUP_SCHEMA</code>, so a reader that does not understand the layout
+refuses the dataset.</p>
+<ul>
+<li><code>Dataset::open</code> loads every group and assembles the full schema. Total bytes
+  are similar to the unsharded layout; the root object itself shrinks.</li>
+<li><code>ProjectedDataset</code> and <code>LazyDataset</code> resolve column names through the
+  directory and assemble only the projected fields. On the 544-column fixture
+  the root manifest object drops from 45,959 B to 10,126 B, the root message
+  from 21,394 B to 2,063 B, and a projected open from 63,741 B to 52,658 B.
+  The remaining cost is the group's file table, which consolidation reduces.</li>
+<li>Dictionary-encoded schemas keep the unsharded layout: their dictionaries are
+  populated from the manifest object before groups are read.</li>
+<li>A later <code>add_columns</code>, <code>compact_files</code>, or <code>drop_columns</code> keeps the sharded
+  layout; the directory and the group definitions are rebuilt from the schema
+  each commit.</li>
+</ul>
+<h2 id="nested-columns">Nested columns<a class="headerlink" href="#nested-columns" title="Permanent link">&para;</a></h2>
+<p>Group membership is decided on <strong>top-level</strong> fields: a group's <code>field_ids</code> and
+the root <code>schema_directory</code> only ever list top-level ids. Data files record
+physical column ids, so a struct or list file stores its leaf ids (<code>s.a</code>, <code>s.b</code>)
+rather than <code>s</code>. Before a file is placed, its ids are mapped to the top-level
+field that owns them:</p>
+<ul>
+<li>a file covering a single top-level field moves into that field's group, even
+  when the field is a struct or list;</li>
+<li>a file covering fields from several groups stays in the root, as before;</li>
+<li>a file naming a dropped column or spilled lineage stays in the root.</li>
+</ul>
+<p>The mapping needs the field tree, so a group that owns a struct or list carries
+its field definitions (<code>ColumnManifest.fields</code>) even when schema sharding is off.
+Flat groups keep the legacy empty-<code>fields</code> layout, so the persisted bytes of a
+flat table are unchanged. <code>compact_files</code> consolidation and <code>regroup</code> use the
+same mapping, so a nested group is merged and repacked like a flat one.</p>
+<p>Every top-level field ends up in a group, including one with no data file: an
+all-null column added as metadata has nothing to derive a group from, so the
+first split packs any field the files do not cover into the remaining room (or a
+new group). A sharded root's <code>schema_directory</code> therefore always resolves.</p>
+<h2 id="write-paths">Write paths<a class="headerlink" href="#write-paths" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Creating a table with <code>ColumnGroupMode::Auto</code> or <code>ColumnGroupMode::Fixed</code>
+  writes one file per group while the rows are being written: the writer opens
+  one file per group (plus a root file for blob and spilled lineage), and the
+  fragmentation loop closes them together so all files of a fragment share
+  their rows. The commit places each file in its group, and the create-time
+  regroup finds nothing to rewrite.</li>
+<li>Appends and compaction/update rewrites to a grouped table reuse the persisted
+  groups, so their new fragments are one file per group as well; a rewrite no
+  longer needs the post-commit regrouping pass to rebuild the layout. Writes
+  that cannot be grouped (V1 files, dictionary-typed columns, a fixed output
+  file name, target bases, overwrite) keep the single-file path.</li>
+<li>A table created without rows has no fragments to anchor its groups, so its
+  create commit persists no group refs. The first write derives the groups from
+  the width stored in <code>lance.column_groups.pack_size</code>, so it still produces one
+  file per group instead of one all-column file that the commit would place in
+  a single group covering every column.</li>
+<li>A derived layout that would open more than
+  <code>MAX_COLUMN_GROUP_FILES_PER_FRAGMENT</code> (256) data files per fragment is
+  rejected with an error instead of falling back to one all-column file. An
+  existing layout is always honored, even if it predates the limit, so
+  maintenance never silently stops writing the groups it was given. An explicit
+  <code>Dataset::regroup_column_groups()</code> is held to the same limit. Schema evolution
+  through <code>add_columns</code> adds groups through the commit split rather than the
+  writer, so it can still produce a layout above the limit; later writes honor
+  it, and an explicit regroup cannot shrink it because regrouping only splits
+  groups.</li>
+<li><code>add_columns</code> uses <code>Operation::MergeDelta</code> on grouped data and keeps refs.
+  A single call that adds columns from several groups writes one file per
+  group, so no file spans groups and none falls back to the root.</li>
+<li><code>compaction</code> rewrites fragments and runs <code>regroup_columns</code> automatically. That
+  pass keeps the persisted group width: it only repacks files whose fields span
+  groups. Splitting an oversized (anchored) group is left to the explicit
+  <code>Dataset::regroup_column_groups()</code>, which targets the configured width.</li>
+<li><code>update</code> rewrites fragments and runs <code>regroup_columns</code> when it would otherwise
+  drop the groups.</li>
+<li>A plain table keeps all-column files until an explicit
+  <code>Dataset::regroup_column_groups()</code>; <code>WriteParams::regroup_column_groups</code> asks
+  an append or overwrite to run that pass after its commit.</li>
+<li><code>add_columns_with_groups</code> places one batch in a business-named group: the new
+  fields carry <code>lance.column_group</code> / <code>lance.column_group_version</code> metadata, the
+  commit split joins or creates the group by that key, and a legacy unkeyed
+  <code>add_columns</code> never fills a named group (it opens anonymous groups instead).
+  One group per call is supported for now.</li>
+<li>A group's data files can be written to a registered base by setting
+  <code>ColumnGroupSpec::base_id</code>; the group object stays at the dataset root and
+  readers resolve each data file through its <code>DataFile::base_id</code>. This is the
+  multi-OSS placement path.
+  The multi-base test uses local <code>file://</code> bases by default and switches to
+  external object stores when <code>LANCE_OSS_BASE_1</code> / <code>LANCE_OSS_BASE_2</code> are set
+  (<code>oss://bucket/prefix</code> for the Aliyun OSS provider).</li>
+<li>P2 adds <code>Dataset::list_column_groups</code>, <code>drop_column_group</code>, and
+  <code>name_column_group</code>. Drop goes through <code>drop_columns</code>; naming only changes
+  field metadata and commits a projection.</li>
+<li><code>Dataset::move_column_group</code> copies an existing group's data files to another
+  registered base and commits the new paths/base ids with a no-value-change
+  merge. The old objects remain for time travel and are removed by normal GC.</li>
+<li>Index entries use fragment ids/row addresses, not data-file paths, so moving
+  a group's data files to another base does not invalidate its index; the
+  reader resolves the moved file through <code>DataFile::base_id</code>.</li>
+<li>P3a can copy index files to a registered base (<code>create_index_on_base</code> /
+  <code>move_index_to_base</code>) and set <code>IndexMetadata::base_id</code>.</li>
+<li>P3b/P3c add <code>indices</code> to <code>ColumnManifest</code>: a group's manifest is written on
+  its data base and owns the index metadata whose files/fields are colocated;
+  <code>load_all_indices</code> merges root global indices with group-local ones. Root
+  manifests keep only global indices. Group indices are carried across later
+  commits and removed by <code>drop_index</code>.</li>
+<li>Blob files, spilled-lineage files, and files with unknown/dropped field ids
+  stay in the root and are never moved into a group.</li>
+<li>A manually written multi-file fragment (one file per group) is covered by a
+  test.</li>
+</ul>
+<h2 id="consolidation">Consolidation<a class="headerlink" href="#consolidation" title="Permanent link">&para;</a></h2>
+<p>Every <code>add_columns</code> backfill appends one file per fragment, so a table that adds
+columns one at a time accumulates many small files per group. An explicit
+<code>compact_files</code> call consolidates them: when a column group holds at least
+<code>CompactionOptions::max_data_files_per_column_group</code> files in a fragment
+(default 8), its files are repacked into one file for that group. The repack
+keeps rows, fragment ids, deletion files, overlays, and index coverage
+(<code>data_change: false</code>) and reads only that group's columns.</p>
+<p>The threshold is also a dataset config key,
+<code>lance.compaction.max_data_files_per_column_group</code>; <code>none</code> disables
+consolidation. Writes never consolidate on their own: the flush happens when the
+application calls <code>compact_files</code>, so the caller controls when the additional
+I/O happens. A group with one file is never rewritten.</p>
+<h2 id="cleanup-gc">Cleanup / GC<a class="headerlink" href="#cleanup-gc" title="Permanent link">&para;</a></h2>
+<p>Cleanup lists <code>_column_manifests/</code>, records refs from retained and expiring
+manifests, and deletes objects that no retained manifest references. Objects
+referenced only by expiring manifests are deleted as verified files; orphaned
+objects follow the normal unverified-age rule. Removal counts are exposed as
+<code>RemovalStats::column_manifests_removed</code>.</p>
+<h2 id="compatibility">Compatibility<a class="headerlink" href="#compatibility" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Raw readers fail closed on a grouped root.</li>
+<li>Branch and shallow clone of grouped data are refused.</li>
+<li>Restore is group-aware.</li>
+<li>Java, Python, namespace, and CLI round-trips are covered; Java/Python require
+  <code>LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1</code> for release builds.</li>
+<li>Non-primary <code>base_id</code> is refused.</li>
+</ul>
+<h2 id="group-width-at-creation">Group width at creation<a class="headerlink" href="#group-width-at-creation" title="Permanent link">&para;</a></h2>
+<p><code>WriteParams::column_groups</code> selects the width for a table created in
+<code>WriteMode::Create</code>:</p>
+<ul>
+<li><code>Disabled</code> (default): no <code>pack_size</code> config is written.</li>
+<li><code>Auto</code>: derives a width from the schema with
+  <code>default_column_group_pack_size</code>; the width is a power of two that targets
+  about 16 groups, narrowed when the average top-level column expands into many
+  physical columns, and clamped to 8..128.</li>
+<li><code>Fixed(n)</code>: uses <code>n</code> top-level columns per group.</li>
+</ul>
+<p>The value is persisted as <code>lance.column_groups.pack_size</code>. Creation also runs
+the post-write regroup, so the initial all-column files are rewritten into
+files of the chosen width instead of staying in one anchored group. The mode
+is ignored for appends and overwrites; changing the config on an existing
+dataset only affects groups created later, not the already-materialized ones.</p>
+<h2 id="defaults">Defaults<a class="headerlink" href="#defaults" title="Permanent link">&para;</a></h2>
+<p>Two defaults are intentionally not enabled:</p>
+<ol>
+<li><strong>Eager open remains the default.</strong> <code>Dataset</code> has synchronous manifest
+   accessors; making it lazy by default would change the meaning of
+   <code>manifest()</code>, <code>count_rows</code>, and every maintenance API. The root-only view is
+   explicit (<code>LazyDataset</code>).</li>
+<li><strong>The writer still writes one all-column file per fragment.</strong> A true
+   group-aware writer needs a multi-writer fragment abstraction; the design
+   review recommends doing that only after the format/proto/flag review settles.
+   Post-write regroup is the opt-in bridge.</li>
+</ol>
+<h2 id="verification">Verification<a class="headerlink" href="#verification" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>lance</code>: 11,156 passed</li>
+<li><code>lance-table</code>: 1,690 passed</li>
+<li><code>lance-tools</code>: 33 passed</li>
+<li><code>lance-namespace-impls</code>: 483 passed</li>
+<li>Java grouped roundtrip: passed with the unstable flag</li>
+<li>Python grouped pickle: passed with the unstable flag</li>
+<li><code>dataset_column_groups</code>: 30 e2e + 2 ignored large fixtures</li>
+</ul>
+      </article>
+
+      <div class="ld-pagenav">
+        <a href="../clustering/">
+          <div class="ld-pagenav__k">← Previous</div>
+          <div class="ld-pagenav__t">Clustering Metadata</div>
+        </a>
+        <a class="next" href="../column_group_manifest/">
+          <div class="ld-pagenav__k">Next →</div>
+          <div class="ld-pagenav__t">Column-Group Manifests (Unstable)</div>
+        </a>
+      </div>
+    </div>
+
+    <aside class="ld-toc" aria-label="On this page">
+      <div class="ld-toc__label">On this page</div>
+      <a class="ld-toc__h2" href="#read-paths">Read paths</a>
+      <a class="ld-toc__h2" href="#metadata-cost-measured">Metadata cost (measured)</a>
+      <a class="ld-toc__h2" href="#schema-sharding">Schema sharding</a>
+      <a class="ld-toc__h2" href="#nested-columns">Nested columns</a>
+      <a class="ld-toc__h2" href="#write-paths">Write paths</a>
+      <a class="ld-toc__h2" href="#consolidation">Consolidation</a>
+      <a class="ld-toc__h2" href="#cleanup-gc">Cleanup / GC</a>
+      <a class="ld-toc__h2" href="#compatibility">Compatibility</a>
+      <a class="ld-toc__h2" href="#group-width-at-creation">Group width at creation</a>
+      <a class="ld-toc__h2" href="#defaults">Defaults</a>
+      <a class="ld-toc__h2" href="#verification">Verification</a>
+    </aside>
+  </main>
+
+
+  <footer class="ld-footer">
+    <div class="ld-footer__brand">
+      <img src="../../../logo/wide.png" alt="Lance">
+      <p>Lance is an open-source columnar format for multimodal AI. Apache-2.0. © 2025 Lance Format. All rights reserved.</p>
+    </div>
+    <div class="ld-footer__cols">
+      <div class="ld-footer__col">
+        <h5>Format</h5>
+        <a href="../../">Specification</a>
+        <a href="../../file/">File format</a>
+        <a href="../">Table format</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Develop</h5>
+        <a href="../../../quickstart/">Getting started</a>
+        <a href="../../../guide/read_and_write/">User guide</a>
+        <a href="../../../sdk_docs/">SDK docs</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Community</h5>
+        <a href="https://github.com/lance-format/lance" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://discord.gg/lance" target="_blank" rel="noopener">Discord</a>
+        <a href="https://groups.google.com/a/lance.org/g/dev" target="_blank" rel="noopener">Mailing list</a>
+        <a href="../../../community/contributing/">Contributing</a>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Search overlay -->
+<div class="ld-search" id="search-overlay" hidden>
+  <div class="ld-search__scrim" data-search-close></div>
+  <div class="ld-search__panel" role="dialog" aria-label="Search documentation">
+    <div class="ld-search__bar">
+      <input class="ld-search__input" id="search-input" type="search" placeholder="Search documentation…" autocomplete="off" spellcheck="false">
+      <button class="ld-search__close" type="button" data-search-close aria-label="Close search">Esc</button>
+    </div>
+    <div class="ld-search__results" id="search-results"></div>
+  </div>
+</div>
+
+<script>window.LD_BASE = "../../..";</script>
+<script src="../../../assets/site.js" defer></script>
+</body>
+</html>
