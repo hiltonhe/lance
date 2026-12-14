@@ -216,7 +216,7 @@ fn planned_write_groups(
         }
         return Err(Error::invalid_input(format!(
             "column group layout needs {files_per_fragment} files per fragment, \
-             exceeding the limit of {}",
+             exceeds the limit of {}",
             lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT
         )));
     }
@@ -1905,6 +1905,7 @@ mod tests {
             None,
             None,
             Some(vec![vec![ids[0]], vec![ids[1]]]),
+            None,
         )
         .await
         .unwrap_err();
@@ -2076,6 +2077,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,

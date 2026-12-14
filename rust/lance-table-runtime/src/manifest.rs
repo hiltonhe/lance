@@ -191,7 +191,10 @@ pub(crate) async fn get_manifest_projected(
     session: &TableSession,
     columns: &[String],
 ) -> Result<Arc<Manifest>> {
-    let manifest = Table::load_manifest(object_store, location, base, uri, session).await?;
+    // Read only the root here; `assemble_projected_manifest` loads just the
+    // groups that intersect `columns`. Reassembling the full manifest first
+    // would read every group and defeat projection-scoped open.
+    let manifest = load_root_manifest(object_store, location, uri, session).await?;
     Ok(Arc::new(
         assemble_projected_manifest(object_store, base, uri, session, manifest, columns).await?,
     ))

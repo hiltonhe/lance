@@ -5221,8 +5221,8 @@ async fn compact_preserves_groups_on_multiple_bases() {
             .unwrap();
         assert_eq!(reference.base_id, Some(expected_base), "{name} moved base");
         let (store, path) = crate::dataset::group_manifest_location(
-            dataset.object_store.as_ref(),
-            &dataset.base,
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
             &dataset.manifest.base_paths,
             reference,
         )
