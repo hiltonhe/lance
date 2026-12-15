@@ -1552,7 +1552,7 @@ mod tests {
                 false,
                 false
             ),
-            Some(expected.clone())
+            Some(expected)
         );
 
         // Paths that must keep the single-file writer.

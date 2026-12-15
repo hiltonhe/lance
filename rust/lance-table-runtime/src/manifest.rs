@@ -123,7 +123,7 @@ pub async fn group_manifest_location(
 ///
 /// Group objects are content-addressed and immutable, so they are cached by
 /// path in the session metadata cache and stay valid across table versions.
-pub(crate) async fn reassemble_column_groups(
+pub async fn reassemble_column_groups(
     object_store: &ObjectStore,
     base: &Path,
     uri: &str,
@@ -167,7 +167,7 @@ pub(crate) async fn reassemble_column_groups(
 
 /// Read a manifest without populating the version-keyed manifest cache, but
 /// still reassembling column groups (which are cached by immutable path).
-pub(crate) async fn load_manifest_for_read(
+pub async fn load_manifest_for_read(
     object_store: &ObjectStore,
     base: &Path,
     location: &ManifestLocation,
@@ -183,7 +183,7 @@ pub(crate) async fn load_manifest_for_read(
 /// Used by the projection-scoped view. The partial manifest is deliberately
 /// never stored in the version-keyed manifest cache, so a later full open
 /// cannot observe an incomplete fragment list.
-pub(crate) async fn get_manifest_projected(
+pub async fn get_manifest_projected(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     base: &Path,
@@ -203,7 +203,7 @@ pub(crate) async fn get_manifest_projected(
 /// Read only the root manifest for a lazy dataset handle, deferring all group
 /// loads to per-scan projections. This bypasses the version-keyed manifest
 /// cache so the root-only snapshot cannot poison later full opens.
-pub(crate) async fn load_root_manifest(
+pub async fn load_root_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     uri: &str,

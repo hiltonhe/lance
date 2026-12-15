@@ -1315,7 +1315,9 @@ mod tests {
         )
     }
 
-    fn file_signature(manifest: &Manifest) -> Vec<(u64, Vec<(String, Vec<i32>)>)> {
+    type FileSignature = Vec<(u64, Vec<(String, Vec<i32>)>)>;
+
+    fn file_signature(manifest: &Manifest) -> FileSignature {
         let mut fragments: Vec<_> = manifest
             .fragments
             .iter()
@@ -1402,7 +1404,7 @@ mod tests {
         assert_eq!(file_signature(&full), before);
 
         // The split result is a valid input for another split (refs persist).
-        manifest.column_manifests = split.root.column_manifests.clone();
+        manifest.column_manifests = split.root.column_manifests;
         let split_again = manifest.split_for_storage(2).unwrap().unwrap();
         assert_eq!(split_again.groups[0].field_ids, vec![0, 1]);
     }
@@ -1763,7 +1765,7 @@ mod tests {
     #[test]
     fn new_from_previous_keeps_group_refs() {
         let manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0])])]);
-        let mut previous = manifest.clone();
+        let mut previous = manifest;
         previous.column_manifests = vec![reference(0, &[0, 1])];
         let next = Manifest::new_from_previous(
             &previous,
