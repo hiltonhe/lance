@@ -7,7 +7,7 @@
 //! split. These tests reopen the dataset (which reassembles the groups) and
 //! compare it with a plain dataset built by the same operations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -23,6 +23,7 @@ use crate::Dataset;
 use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
 use crate::dataset::{
@@ -36,6 +37,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -49,6 +51,36 @@ const BASE_COLUMNS: usize = 8;
 const LABELS: usize = 24;
 const FRAGMENTS: usize = 32;
 const ROWS: usize = 16;
+
+/// Authorize cross-store bases when the OSS smoke env vars are set.
+///
+/// Upstream current main refuses registered bases outside the dataset's storage
+/// authority unless they are explicitly granted. Local `file://` bases stay on
+/// the default authority path, so these helpers are no-ops for local runs.
+fn oss_base_store_params() -> Option<HashMap<String, ObjectStoreParams>> {
+    let mut params = HashMap::new();
+    for key in ["LANCE_OSS_BASE_1", "LANCE_OSS_BASE_2"] {
+        if let Ok(base) = std::env::var(key) {
+            params.insert(base, ObjectStoreParams::default());
+        }
+    }
+    (!params.is_empty()).then_some(params)
+}
+
+fn with_oss_base_authorization(mut builder: DatasetBuilder) -> DatasetBuilder {
+    if let Some(params) = oss_base_store_params() {
+        for (base, store_params) in params {
+            builder = builder.with_base_store_params(base, store_params);
+        }
+    }
+    builder
+}
+
+async fn open_oss_authorized(uri: &str) -> lance_core::Result<Dataset> {
+    with_oss_base_authorization(DatasetBuilder::from_uri(uri))
+        .load()
+        .await
+}
 
 async fn build(uri: &str, grouped: bool) -> Dataset {
     build_sized(uri, grouped, BASE_COLUMNS, LABELS, FRAGMENTS).await
@@ -821,6 +853,7 @@ async fn named_groups_can_use_different_bases() {
                 BasePath::new(2, base2_path, Some("labels-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -906,7 +939,7 @@ async fn named_groups_can_use_different_bases() {
         }
     }
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let mut scan = reopened.scan();
     scan.project(&["tl_red", "rain"]).unwrap();
     let batch = scan.try_into_batch().await.unwrap();
@@ -1079,6 +1112,7 @@ async fn move_an_existing_group_to_another_base() {
                 BasePath::new(2, base2_path, Some("move-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1126,7 +1160,7 @@ async fn move_an_existing_group_to_another_base() {
         .await
         .unwrap();
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let groups = reopened.list_column_groups().unwrap();
     let moved = groups
         .iter()
@@ -1206,6 +1240,7 @@ async fn index_survives_group_move_across_bases() {
                 BasePath::new(2, base2_path, Some("idx-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1249,7 +1284,7 @@ async fn index_survives_group_move_across_bases() {
         .await
         .unwrap();
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     assert_eq!(
         reopened.describe_indices(None).await.unwrap().len(),
         indices_before,
@@ -1324,6 +1359,7 @@ async fn index_files_can_live_on_a_base() {
                 BasePath::new(2, base2_path, Some("idx-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1396,7 +1432,7 @@ async fn index_files_can_live_on_a_base() {
         "non-BTree direct build must not stage under the dataset root"
     );
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let loaded = reopened.load_indices_by_name("col_0_idx").await.unwrap();
     assert!(loaded.iter().all(|index| index.base_id == Some(2)));
     assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
@@ -1429,6 +1465,7 @@ async fn group_manifest_owns_colocated_index() {
                 BasePath::new(2, base2_path, Some("idx-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1463,7 +1500,7 @@ async fn group_manifest_owns_colocated_index() {
         .await
         .unwrap();
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let reference = reopened
         .manifest()
         .column_manifests
@@ -1524,7 +1561,7 @@ async fn group_manifest_owns_colocated_index() {
     assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 1);
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
 
-    let mut compacted = Dataset::open(uri).await.unwrap();
+    let mut compacted = open_oss_authorized(uri).await.unwrap();
     compact_files(
         &mut compacted,
         CompactionOptions {
@@ -1535,7 +1572,7 @@ async fn group_manifest_owns_colocated_index() {
     )
     .await
     .unwrap();
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     assert_eq!(
         reopened
             .load_indices_by_name("tl_red_idx")
@@ -1548,20 +1585,20 @@ async fn group_manifest_owns_colocated_index() {
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
 
     // A later data move must carry the group-owned index metadata forward.
-    let mut moved = Dataset::open(uri).await.unwrap();
+    let mut moved = open_oss_authorized(uri).await.unwrap();
     moved
         .move_column_group("traffic_light", "v1", 1)
         .await
         .unwrap();
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
     assert_eq!(loaded.len(), 1, "group index metadata must survive a move");
     assert_eq!(loaded[0].base_id, Some(2));
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
 
-    let mut dropped = Dataset::open(uri).await.unwrap();
+    let mut dropped = open_oss_authorized(uri).await.unwrap();
     dropped.drop_index("tl_red_idx").await.unwrap();
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     assert!(
         reopened
             .load_indices_by_name("tl_red_idx")
@@ -1611,6 +1648,7 @@ async fn cleanup_removes_group_index_files() {
                 BasePath::new(2, base2_path, Some("gc-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1661,7 +1699,7 @@ async fn cleanup_removes_group_index_files() {
     .map(|entries| entries.filter_map(Result::ok).count())
     .unwrap_or(0);
     dataset.drop_index("tl_red_idx").await.unwrap();
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let current = reopened.version_id();
     crate::dataset::cleanup::cleanup_old_versions(
         &reopened,
@@ -1727,6 +1765,7 @@ async fn group_and_global_indices_coexist() {
                 BasePath::new(2, base2_path, Some("idx-b".into()), false),
             ]),
             skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
             ..Default::default()
         }),
     )
@@ -1771,7 +1810,7 @@ async fn group_and_global_indices_coexist() {
         .await
         .unwrap();
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let mut names: Vec<String> = reopened
         .load_indices()
         .await
@@ -1785,9 +1824,9 @@ async fn group_and_global_indices_coexist() {
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
     assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
 
-    let mut dropped = Dataset::open(uri).await.unwrap();
+    let mut dropped = open_oss_authorized(uri).await.unwrap();
     dropped.drop_index("col_0_idx").await.unwrap();
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
     let names: Vec<String> = reopened
         .load_indices()
         .await
