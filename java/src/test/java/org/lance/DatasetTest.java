@@ -4760,7 +4760,6 @@ public class DatasetTest {
                   allocator, stream, tempDir.resolve("missing").toString(), appendNext()));
     }
   }
-}
 
   @Test
   void testColumnGroupManifestRoundtrip(@TempDir Path tempDir) throws Exception {
