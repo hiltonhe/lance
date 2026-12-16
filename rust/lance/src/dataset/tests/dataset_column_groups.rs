@@ -39,6 +39,7 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
@@ -51,6 +52,16 @@ const BASE_COLUMNS: usize = 8;
 const LABELS: usize = 24;
 const FRAGMENTS: usize = 32;
 const ROWS: usize = 16;
+
+// W1-G: a greenfield table starts with base columns only; every later label
+// batch is a new named group written directly to B or C (never root -> move).
+// Keep the defaults small enough to run in a debug build; the point is a fixed,
+// repeatable workload with per-bucket evidence, not a release benchmark.
+const W1G_BASE_COLUMNS: usize = 64;
+const W1G_BASE_GROUP_WIDTH: usize = 16;
+const W1G_BATCHES: usize = 4;
+const W1G_COLUMNS_PER_BATCH: usize = 16;
+const W1G_FRAGMENTS: usize = 16;
 
 /// Authorize cross-store bases when the OSS smoke env vars are set.
 ///
@@ -80,6 +91,28 @@ async fn open_oss_authorized(uri: &str) -> lance_core::Result<Dataset> {
     with_oss_base_authorization(DatasetBuilder::from_uri(uri))
         .load()
         .await
+}
+
+/// Count and total-byte audit for a local base directory. This is the physical
+/// object evidence behind the per-bucket assertions; it deliberately walks the
+/// base directory rather than reading manifest bookkeeping.
+fn local_object_audit(base: &std::path::Path) -> (usize, u64) {
+    fn walk(dir: &std::path::Path, objects: &mut usize, bytes: &mut u64) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                walk(&entry.path(), objects, bytes);
+            } else {
+                *objects += 1;
+                *bytes += metadata.len();
+            }
+        }
+    }
+    let mut objects = 0;
+    let mut bytes = 0;
+    walk(base, &mut objects, &mut bytes);
+    (objects, bytes)
 }
 
 async fn build(uri: &str, grouped: bool) -> Dataset {
@@ -2202,6 +2235,308 @@ async fn column_group_benchmark() {
         );
         drop(dir);
     }
+}
+
+#[ignore = "W1-G greenfield multi-bucket benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1_greenfield_multibucket_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    // Local file stores share one process-wide store/tracker, so use explicit
+    // per-base wrappers when we want per-bucket IO evidence.
+    let tracker1 = Arc::new(IOTracker::default());
+    let tracker2 = Arc::new(IOTracker::default());
+    let base_store_params = || {
+        Some(HashMap::from([
+            (
+                base1_path.clone(),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(tracker1.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                base2_path.clone(),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(tracker2.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]))
+    };
+
+    let (schema, batches) = bench_batches(W1G_BASE_COLUMNS, W1G_FRAGMENTS);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(W1G_BASE_GROUP_WIDTH),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path.clone(), Some("w1g-b1".into()), false),
+                BasePath::new(2, base2_path.clone(), Some("w1g-b2".into()), false),
+            ]),
+            base_store_params: base_store_params(),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(local_object_audit(base1.path()), (0usize, 0u64));
+    assert_eq!(local_object_audit(base2.path()), (0usize, 0u64));
+    println!(
+        "W1G create base_columns={} fragments={} batches={} columns_per_batch={} create_ms={create_ms:.1}",
+        W1G_BASE_COLUMNS, W1G_FRAGMENTS, W1G_BATCHES, W1G_COLUMNS_PER_BATCH
+    );
+
+    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                (reference.field_ids.clone(), reference.manifest_path.clone()),
+            )
+        })
+        .collect();
+    let mut previous_base_counts = [(0usize, 0u64); 2];
+
+    for batch_idx in 0..W1G_BATCHES {
+        let target_base = if batch_idx % 2 == 0 { 1 } else { 2 };
+        let other_base = if target_base == 1 { 2 } else { 1 };
+        let columns: Vec<String> = (0..W1G_COLUMNS_PER_BATCH)
+            .map(|column| format!("w1g_b{batch_idx}_{column}"))
+            .collect();
+        let expressions = columns
+            .iter()
+            .map(|column| (column.clone(), "col_0".to_string()))
+            .collect();
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: "w1g_labels".to_string(),
+                version: format!("v{}", batch_idx + 1),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: columns.clone(),
+            base_id: Some(target_base),
+        };
+
+        let before_objects: [usize; 2] = [
+            local_object_audit(base1.path()).0,
+            local_object_audit(base2.path()).0,
+        ];
+        assert_eq!(
+            before_objects,
+            [previous_base_counts[0].0, previous_base_counts[1].0],
+            "base object counts moved before the batch"
+        );
+
+        let root_store = dataset.table_state.object_store.clone();
+        let _ = tracker1.incremental_stats();
+        let _ = tracker2.incremental_stats();
+        let _ = root_store.as_ref().io_stats_incremental();
+
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                spec,
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+
+        let base1_io = tracker1.incremental_stats();
+        let base2_io = tracker2.incremental_stats();
+        let root_io = root_store.as_ref().io_stats_incremental();
+        let (target_write_bytes, target_write_iops) = if target_base == 1 {
+            (base1_io.written_bytes, base1_io.write_iops)
+        } else {
+            (base2_io.written_bytes, base2_io.write_iops)
+        };
+        let (other_write_bytes, other_write_iops) = if other_base == 1 {
+            (base1_io.written_bytes, base1_io.write_iops)
+        } else {
+            (base2_io.written_bytes, base2_io.write_iops)
+        };
+        assert!(
+            target_write_bytes > 0,
+            "batch {batch_idx} wrote no bytes to target base {target_base}"
+        );
+        assert_eq!(
+            other_write_bytes, 0,
+            "batch {batch_idx} wrote {other_write_bytes} bytes to the non-target base {other_base}"
+        );
+
+        let after_objects = [
+            local_object_audit(base1.path()),
+            local_object_audit(base2.path()),
+        ];
+        assert_eq!(
+            after_objects[(other_base - 1) as usize].0,
+            before_objects[(other_base - 1) as usize],
+            "batch {batch_idx} changed non-target base {other_base} objects"
+        );
+        previous_base_counts = after_objects;
+
+        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                (
+                    reference.group_id,
+                    (reference.field_ids.clone(), reference.manifest_path.clone()),
+                )
+            })
+            .collect();
+        for (group_id, (fields, path)) in &previous_refs {
+            assert_eq!(
+                after_refs.get(group_id),
+                Some(&(fields.clone(), path.clone())),
+                "batch {batch_idx} rewrote existing group {group_id}"
+            );
+        }
+        let new_groups: Vec<_> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|reference| !previous_refs.contains_key(&reference.group_id))
+            .collect();
+        assert_eq!(new_groups.len(), 1, "one new group per batch");
+        let new_ref = new_groups[0];
+        assert_eq!(new_ref.base_id, Some(target_base));
+        assert_eq!(new_ref.field_ids.len(), W1G_COLUMNS_PER_BATCH);
+        previous_refs = after_refs;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_bytes = version.manifest_size.unwrap_or(0);
+        let group_bytes: u64 = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+        let group_count = dataset.manifest().column_manifests.len();
+        let old_groups_reused = group_count - 1;
+        println!(
+            "W1G batch={batch_idx} target_base={target_base} add_ms={add_ms:.1} \
+             root_bytes={root_bytes} group_bytes={group_bytes} groups={group_count} \
+             old_groups_reused={old_groups_reused} base1_objects={} base1_bytes={} \
+             base2_objects={} base2_bytes={} target_write_bytes={target_write_bytes} \
+             target_write_iops={target_write_iops} other_write_bytes={other_write_bytes} \
+             other_write_iops={other_write_iops} root_write_bytes={} root_write_iops={}",
+            after_objects[0].0,
+            after_objects[0].1,
+            after_objects[1].0,
+            after_objects[1].1,
+            root_io.written_bytes,
+            root_io.write_iops
+        );
+
+        // After the first batch, every later batch must leave an older label
+        // group's base untouched during a projected read.
+        if batch_idx > 0 {
+            let old_column = format!("w1g_b{}_0", batch_idx - 1);
+            let old_base = if (batch_idx - 1) % 2 == 0 { 1 } else { 2 };
+            assert_ne!(old_base, target_base);
+
+            let _ = tracker1.incremental_stats();
+            let _ = tracker2.incremental_stats();
+
+            let start = std::time::Instant::now();
+            let projected = DatasetBuilder::from_uri(uri)
+                .with_base_store_params(
+                    &base1_path,
+                    ObjectStoreParams {
+                        object_store_wrapper: Some(tracker1.clone()),
+                        ..Default::default()
+                    },
+                )
+                .with_base_store_params(
+                    &base2_path,
+                    ObjectStoreParams {
+                        object_store_wrapper: Some(tracker2.clone()),
+                        ..Default::default()
+                    },
+                )
+                .load_projected(&[old_column.as_str()])
+                .await
+                .unwrap();
+            let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let open_base1 = tracker1.incremental_stats();
+            let open_base2 = tracker2.incremental_stats();
+
+            let start = std::time::Instant::now();
+            let old_batch = projected
+                .scan(&[old_column.as_str()])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let scan_base1 = tracker1.incremental_stats();
+            let scan_base2 = tracker2.incremental_stats();
+            assert_eq!(old_batch.num_rows(), W1G_FRAGMENTS * ROWS);
+            let old_base_read = if old_base == 1 {
+                scan_base1.read_bytes
+            } else {
+                scan_base2.read_bytes
+            };
+            let new_base_read = if target_base == 1 {
+                scan_base1.read_bytes
+            } else {
+                scan_base2.read_bytes
+            };
+            assert!(
+                old_base_read > 0,
+                "old projection read no bytes from old base {old_base}"
+            );
+            assert_eq!(
+                new_base_read, 0,
+                "old projection read {new_base_read} bytes from newer base {target_base}"
+            );
+            println!(
+                "W1G read batch={batch_idx} old_col={old_column} old_base={old_base} \
+                 open_ms={open_ms:.1} scan_ms={scan_ms:.1} open_b1_read={} open_b2_read={} \
+                 scan_b1_read={} scan_b2_read={} scan_b1_iops={} scan_b2_iops={}",
+                open_base1.read_bytes,
+                open_base2.read_bytes,
+                scan_base1.read_bytes,
+                scan_base2.read_bytes,
+                scan_base1.read_iops,
+                scan_base2.read_iops
+            );
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        previous_refs.len()
+    );
+    let expected = single_column_values(&reopened, "col_0").await;
+    let first_label = single_column_values(&reopened, "w1g_b0_0").await;
+    assert_eq!(first_label, expected);
+    println!(
+        "W1G final groups={} base1_objects={} base2_objects={} values_checked={}",
+        reopened.manifest().column_manifests.len(),
+        local_object_audit(base1.path()).0,
+        local_object_audit(base2.path()).0,
+        expected.len()
+    );
 }
 
 #[tokio::test]
