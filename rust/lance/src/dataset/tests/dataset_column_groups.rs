@@ -63,6 +63,16 @@ const W1G_BATCHES: usize = 4;
 const W1G_COLUMNS_PER_BATCH: usize = 16;
 const W1G_FRAGMENTS: usize = 16;
 
+// W1: the table starts with base columns and an initial label batch in root/A;
+// every later refresh is a new named group written to B. This is the "old
+// batches were already written before the multi-bucket switch" case.
+const W1_BASE_COLUMNS: usize = 32;
+const W1_INITIAL_LABELS: usize = 32;
+const W1_GROUP_WIDTH: usize = 16;
+const W1_BATCHES: usize = 4;
+const W1_COLUMNS_PER_BATCH: usize = 16;
+const W1_FRAGMENTS: usize = 16;
+
 /// Authorize cross-store bases when the OSS smoke env vars are set.
 ///
 /// Upstream current main refuses registered bases outside the dataset's storage
@@ -113,6 +123,42 @@ fn local_object_audit(base: &std::path::Path) -> (usize, u64) {
     let mut bytes = 0;
     walk(base, &mut objects, &mut bytes);
     (objects, bytes)
+}
+
+fn tracked_base_store_params(tracker: &Arc<IOTracker>) -> ObjectStoreParams {
+    ObjectStoreParams {
+        object_store_wrapper: Some(tracker.clone()),
+        ..Default::default()
+    }
+}
+
+fn w1_initial_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let columns = W1_BASE_COLUMNS + W1_INITIAL_LABELS;
+    let schema = Arc::new(ArrowSchema::new(
+        (0..columns)
+            .map(|column| {
+                let name = if column < W1_BASE_COLUMNS {
+                    format!("col_{column}")
+                } else {
+                    format!("init_label_{}", column - W1_BASE_COLUMNS)
+                };
+                ArrowField::new(name, DataType::Int32, true)
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let batches = (0..W1_FRAGMENTS)
+        .map(|fragment| {
+            let arrays = (0..columns)
+                .map(|column| {
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|row| ((fragment * 100 + column + row) % 1_000) as i32),
+                    )) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(schema.clone(), arrays).unwrap()
+        })
+        .collect::<Vec<_>>();
+    (schema, batches)
 }
 
 async fn build(uri: &str, grouped: bool) -> Dataset {
@@ -2536,6 +2582,261 @@ async fn w1_greenfield_multibucket_benchmark() {
         local_object_audit(base1.path()).0,
         local_object_audit(base2.path()).0,
         expected.len()
+    );
+}
+
+#[ignore = "W1 batch-refresh isolation benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1_batch_refresh_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let tracker1 = Arc::new(IOTracker::default());
+
+    let (schema, batches) = w1_initial_batches();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(W1_GROUP_WIDTH),
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                base1_path.clone(),
+                Some("w1-b1".into()),
+                false,
+            )]),
+            base_store_params: Some(HashMap::from([(
+                base1_path.clone(),
+                tracked_base_store_params(&tracker1),
+            )])),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(local_object_audit(base1.path()), (0usize, 0u64));
+    let initial_values = single_column_values(&dataset, "init_label_0").await;
+    assert_eq!(initial_values.len(), W1_FRAGMENTS * ROWS);
+    let initial_root_bytes = dataset
+        .versions()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .manifest_size
+        .unwrap_or(0);
+    let initial_group_bytes: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let initial_groups = dataset.manifest().column_manifests.len();
+    println!(
+        "W1 create base_columns={} initial_labels={} fragments={} batches={} columns_per_batch={} \
+         create_ms={create_ms:.1} root_bytes={initial_root_bytes} group_bytes={initial_group_bytes} \
+         groups={initial_groups}",
+        W1_BASE_COLUMNS, W1_INITIAL_LABELS, W1_FRAGMENTS, W1_BATCHES, W1_COLUMNS_PER_BATCH
+    );
+
+    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                (reference.field_ids.clone(), reference.manifest_path.clone()),
+            )
+        })
+        .collect();
+    let mut previous_base_objects = 0usize;
+
+    for batch_idx in 0..W1_BATCHES {
+        let columns: Vec<String> = (0..W1_COLUMNS_PER_BATCH)
+            .map(|column| format!("w1_b{batch_idx}_{column}"))
+            .collect();
+        let expressions = columns
+            .iter()
+            .map(|column| (column.clone(), "col_0".to_string()))
+            .collect();
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: "w1_labels".to_string(),
+                version: format!("v{}", batch_idx + 1),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: columns.clone(),
+            base_id: Some(1),
+        };
+
+        assert_eq!(
+            local_object_audit(base1.path()).0,
+            previous_base_objects,
+            "base1 object count moved before batch {batch_idx}"
+        );
+        let root_store = dataset.table_state.object_store.clone();
+        let _ = tracker1.incremental_stats();
+        let _ = root_store.as_ref().io_stats_incremental();
+
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                spec,
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let base1_io = tracker1.incremental_stats();
+        let root_io = root_store.as_ref().io_stats_incremental();
+        assert!(base1_io.written_bytes > 0);
+        assert!(root_io.written_bytes > 0);
+
+        let base1_objects = local_object_audit(base1.path());
+        assert!(
+            base1_objects.0 > previous_base_objects,
+            "batch {batch_idx} wrote no objects to base1"
+        );
+        previous_base_objects = base1_objects.0;
+
+        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                (
+                    reference.group_id,
+                    (reference.field_ids.clone(), reference.manifest_path.clone()),
+                )
+            })
+            .collect();
+        for (group_id, (fields, path)) in &previous_refs {
+            assert_eq!(
+                after_refs.get(group_id),
+                Some(&(fields.clone(), path.clone())),
+                "batch {batch_idx} rewrote existing group {group_id}"
+            );
+        }
+        let new_groups: Vec<_> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|reference| !previous_refs.contains_key(&reference.group_id))
+            .collect();
+        assert_eq!(new_groups.len(), 1, "one new group per batch");
+        assert_eq!(new_groups[0].base_id, Some(1));
+        assert_eq!(new_groups[0].field_ids.len(), W1_COLUMNS_PER_BATCH);
+        previous_refs = after_refs;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_bytes = version.manifest_size.unwrap_or(0);
+        let group_bytes: u64 = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+        let group_count = dataset.manifest().column_manifests.len();
+        println!(
+            "W1 batch={batch_idx} add_ms={add_ms:.1} root_bytes={root_bytes} group_bytes={group_bytes} \
+             groups={group_count} old_groups_reused={} base1_objects={} base1_bytes={} \
+             base1_write_bytes={} base1_write_iops={} root_write_bytes={} root_write_iops={}",
+            group_count - 1,
+            base1_objects.0,
+            base1_objects.1,
+            base1_io.written_bytes,
+            base1_io.write_iops,
+            root_io.written_bytes,
+            root_io.write_iops
+        );
+
+        // The initial label group lives in root/A. Every refresh must leave it
+        // readable without touching B.
+        let _ = tracker1.incremental_stats();
+        let _ = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let start = std::time::Instant::now();
+        let projected = DatasetBuilder::from_uri(uri)
+            .with_base_store_params(&base1_path, tracked_base_store_params(&tracker1))
+            .load_projected(&["init_label_0"])
+            .await
+            .unwrap();
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let root_open = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let base_open = tracker1.incremental_stats();
+
+        let start = std::time::Instant::now();
+        let old_batch = projected
+            .scan(&["init_label_0"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let root_scan = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let base_scan = tracker1.incremental_stats();
+        assert_eq!(old_batch.num_rows(), W1_FRAGMENTS * ROWS);
+        let old_values = old_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        assert_eq!(old_values, initial_values);
+        assert_eq!(base_open.read_bytes, 0);
+        assert_eq!(base_scan.read_bytes, 0);
+        assert!(root_open.read_bytes + root_scan.read_bytes > 0);
+        println!(
+            "W1 read batch={batch_idx} column=init_label_0 open_ms={open_ms:.1} scan_ms={scan_ms:.1} \
+             root_open_read_bytes={} root_scan_read_bytes={} base1_open_read_bytes={} \
+             base1_scan_read_bytes={} root_scan_iops={} base1_scan_iops={}",
+            root_open.read_bytes,
+            root_scan.read_bytes,
+            base_open.read_bytes,
+            base_scan.read_bytes,
+            root_scan.read_iops,
+            base_scan.read_iops
+        );
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        previous_refs.len()
+    );
+    assert_eq!(
+        single_column_values(&reopened, "init_label_0").await,
+        initial_values
+    );
+    println!(
+        "W1 final groups={} base1_objects={} values_checked={}",
+        reopened.manifest().column_manifests.len(),
+        local_object_audit(base1.path()).0,
+        initial_values.len()
     );
 }
 
