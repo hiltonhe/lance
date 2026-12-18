@@ -32,6 +32,7 @@ use crate::dataset::{
 };
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
+use crate::utils::test::FailingProxyStore;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
@@ -161,7 +162,7 @@ fn w1_initial_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     (schema, batches)
 }
 
-fn w5_mixed_batches(fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+fn w5_mixed_batches(fragments: usize, rows: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     const NUM_I: usize = 48;
     const NUM_S: usize = 48;
     const NUM_L: usize = 48;
@@ -203,20 +204,20 @@ fn w5_mixed_batches(fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
             let mut arrays: Vec<ArrayRef> = Vec::new();
             for column in 0..NUM_I {
                 arrays.push(Arc::new(Int32Array::from_iter_values(
-                    (0..ROWS).map(|row| ((fragment * 100 + column * 10 + row) % 1_000) as i32),
+                    (0..rows).map(|row| ((fragment * 100 + column * 10 + row) % 1_000) as i32),
                 )) as ArrayRef);
             }
             for column in 0..NUM_S {
                 arrays.push(Arc::new(StringArray::from_iter_values(
-                    (0..ROWS).map(|row| format!("f{fragment}_s{column}_r{row}")),
+                    (0..rows).map(|row| format!("f{fragment}_s{column}_r{row}")),
                 )) as ArrayRef);
             }
             for column in 0..NUM_L {
                 let values = Int32Array::from_iter_values(
-                    (0..ROWS * 2).map(|k| ((fragment * 100 + column * 10 + k) % 1_000) as i32),
+                    (0..rows * 2).map(|k| ((fragment * 100 + column * 10 + k) % 1_000) as i32),
                 );
                 let offsets = OffsetBuffer::new(
-                    (0..=ROWS)
+                    (0..=rows)
                         .map(|row| (row * 2) as i32)
                         .collect::<Vec<_>>()
                         .into(),
@@ -226,11 +227,11 @@ fn w5_mixed_batches(fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
             }
             for column in 0..NUM_ST {
                 let x =
-                    Arc::new(Int32Array::from_iter_values((0..ROWS).map(|row| {
+                    Arc::new(Int32Array::from_iter_values((0..rows).map(|row| {
                         ((fragment * 100 + column * 10 + row) % 1_000) as i32
                     }))) as ArrayRef;
                 let y = Arc::new(Float32Array::from_iter_values(
-                    (0..ROWS).map(|row| ((fragment * 100 + column + row) % 1_000) as f32),
+                    (0..rows).map(|row| ((fragment * 100 + column + row) % 1_000) as f32),
                 )) as ArrayRef;
                 let structure =
                     StructArray::try_new(struct_fields.clone(), vec![x, y], None).unwrap();
@@ -238,7 +239,7 @@ fn w5_mixed_batches(fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
             }
             for column in 0..NUM_EMB {
                 let values = Float32Array::from_iter_values(
-                    (0..ROWS * EMB_DIM as usize)
+                    (0..rows * EMB_DIM as usize)
                         .map(|k| ((fragment * 100 + column + k) % 1_000) as f32),
                 );
                 let vector = FixedSizeListArray::try_new_from_values(values, EMB_DIM).unwrap();
@@ -3093,7 +3094,7 @@ async fn w5_scale_benchmark() {
 async fn w5_mixed_schema_benchmark() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let (schema, batches) = w5_mixed_batches(8);
+    let (schema, batches) = w5_mixed_batches(8, ROWS);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     let start = std::time::Instant::now();
     let dataset = Dataset::write(
@@ -3156,6 +3157,99 @@ async fn w5_mixed_schema_benchmark() {
             .saturating_sub(open_bytes);
         println!(
             "W5_MIXED read type={tag} projection={projection} open_ms={open_ms:.1} \
+             open_bytes={open_bytes} scan_ms={scan_ms:.1} scan_bytes={scan_bytes} rows={}",
+            batch.num_rows()
+        );
+        drop(projected);
+    }
+}
+
+#[ignore = "W5 production-like mixed schema/rows benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_production_like_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fragments = 16usize;
+    let rows = 1_024usize;
+    let (schema, batches) = w5_mixed_batches(fragments, rows);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: rows,
+            max_rows_per_group: rows,
+            column_groups: ColumnGroupMode::Auto,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let version = dataset.versions().await.unwrap().pop().unwrap();
+    let root_bytes = version.manifest_size.unwrap_or(0);
+    let group_count = dataset.manifest().column_manifests.len();
+    let group_bytes: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    println!(
+        "W5_PROD create columns=256 fragments={fragments} rows={} create_ms={create_ms:.1} \
+         root_bytes={root_bytes} groups={group_count} group_bytes={group_bytes}",
+        fragments * rows
+    );
+    let start = std::time::Instant::now();
+    let full = Dataset::open(uri).await.unwrap();
+    let full_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!(
+        "W5_PROD read full_open_ms={full_open_ms:.1} full_bytes={full_bytes} rows={}",
+        fragments * rows
+    );
+    drop(full);
+    for (projection, tag) in [
+        ("s_0", "string"),
+        ("st_0", "struct"),
+        ("emb_0", "embedding"),
+    ] {
+        let start = std::time::Instant::now();
+        let projected = ProjectedDataset::open(uri, &[projection]).await.unwrap();
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let open_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        let start = std::time::Instant::now();
+        let batch = projected
+            .scan(&[projection])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let scan_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes
+            .saturating_sub(open_bytes);
+        println!(
+            "W5_PROD read type={tag} projection={projection} open_ms={open_ms:.1} \
              open_bytes={open_bytes} scan_ms={scan_ms:.1} scan_bytes={scan_bytes} rows={}",
             batch.num_rows()
         );
@@ -3516,6 +3610,367 @@ async fn oss_multibucket_benchmark() {
         reopened.manifest().column_manifests.len(),
         base1_path,
         base2_path
+    );
+}
+
+async fn concurrent_add_batch(mut dataset: Dataset, batch_idx: usize) -> lance_core::Result<()> {
+    let columns: Vec<String> = (0..16)
+        .map(|column| format!("conc_b{batch_idx}_{column}"))
+        .collect();
+    let expressions = columns
+        .iter()
+        .map(|column| (column.clone(), "col_0".to_string()))
+        .collect();
+    let spec = ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "conc_batch".to_string(),
+            version: format!("v{}", batch_idx + 1),
+        },
+        mode: ColumnGroupWriteMode::NewGeneration,
+        columns,
+        base_id: Some(if batch_idx % 2 == 0 { 1 } else { 2 }),
+    };
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            spec,
+        )
+        .await
+}
+
+#[ignore = "W1-G concurrent-write benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1g_concurrent_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("conc-b1".into()), false),
+                BasePath::new(2, base2_path, Some("conc-b2".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let initial_groups = dataset.manifest().column_manifests.len();
+
+    let d0 = Dataset::open(uri).await.unwrap();
+    let d1 = Dataset::open(uri).await.unwrap();
+    let d2 = Dataset::open(uri).await.unwrap();
+    let d3 = Dataset::open(uri).await.unwrap();
+    let start = std::time::Instant::now();
+    let (r0, r1, r2, r3) = tokio::join!(
+        concurrent_add_batch(d0, 0),
+        concurrent_add_batch(d1, 1),
+        concurrent_add_batch(d2, 2),
+        concurrent_add_batch(d3, 3),
+    );
+    let join_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let results = [r0, r1, r2, r3];
+    let first_ok = results.iter().filter(|result| result.is_ok()).count();
+    let mut retried = 0usize;
+    let mut already_present = 0usize;
+    let mut retry_ms = 0.0;
+    for (batch_idx, result) in results.into_iter().enumerate() {
+        if result.is_ok() {
+            continue;
+        }
+        let latest = Dataset::open(uri).await.unwrap();
+        if latest
+            .schema()
+            .field(&format!("conc_b{batch_idx}_0"))
+            .is_some()
+        {
+            already_present += 1;
+            continue;
+        }
+        let start = std::time::Instant::now();
+        concurrent_add_batch(latest, batch_idx).await.unwrap();
+        retry_ms += start.elapsed().as_secs_f64() * 1_000.0;
+        retried += 1;
+    }
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        initial_groups + 4
+    );
+    for batch_idx in 0..4 {
+        assert!(
+            reopened
+                .schema()
+                .field(&format!("conc_b{batch_idx}_0"))
+                .is_some()
+        );
+    }
+    println!(
+        "CONC tasks=4 first_ok={first_ok} retried={retried} already_present={already_present} \
+         join_ms={join_ms:.1} retry_ms={retry_ms:.1} groups={}",
+        reopened.manifest().column_manifests.len()
+    );
+}
+
+#[ignore = "W1-G failure/retry benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1g_failure_retry_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let failing = Arc::new(FailingProxyStore::new());
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("fail-b1".into()), false),
+                BasePath::new(2, base2_path, Some("fail-b2".into()), false),
+            ]),
+            base_store_params: Some(HashMap::from([(
+                format!("file://{}", base2.path().display()),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(failing.clone()),
+                    ..Default::default()
+                },
+            )])),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups_before = dataset.manifest().column_manifests.len();
+    let base2_before = local_object_audit(base2.path());
+    for method in ["put", "put_multipart", "put_opts"] {
+        failing.fail_when(method, ".lance", "injected base2 data write failure");
+    }
+    let columns: Vec<String> = (0..16).map(|column| format!("fail_b_{column}")).collect();
+    let expressions: Vec<(String, String)> = columns
+        .iter()
+        .map(|column| (column.clone(), "col_0".to_string()))
+        .collect();
+    let spec = ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "fail_group".to_string(),
+            version: "v1".to_string(),
+        },
+        mode: ColumnGroupWriteMode::NewGeneration,
+        columns: columns.clone(),
+        base_id: Some(2),
+    };
+    let start = std::time::Instant::now();
+    let result = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions.clone()),
+            None,
+            None,
+            spec.clone(),
+        )
+        .await;
+    let fail_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let error = result
+        .err()
+        .expect("injected failure should fail the write");
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before);
+    let base2_after_fail = local_object_audit(base2.path());
+    for method in ["put", "put_multipart", "put_opts"] {
+        failing.clear_fail_when(method, ".lance");
+    }
+    let mut retry_dataset = Dataset::open(uri).await.unwrap();
+    let start = std::time::Instant::now();
+    retry_dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    let retry_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        groups_before + 1
+    );
+    let base2_after_retry = local_object_audit(base2.path());
+    assert!(base2_after_retry.0 > base2_after_fail.0);
+    println!(
+        "FAILURE fail_ms={fail_ms:.1} retry_ms={retry_ms:.1} groups={} \
+         base2_before={} base2_after_fail={} base2_after_retry={} error={error}",
+        reopened.manifest().column_manifests.len(),
+        base2_before.0,
+        base2_after_fail.0,
+        base2_after_retry.0
+    );
+}
+
+#[ignore = "W5 history migration/update benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_history_update_benchmark() {
+    // Grouped historical table: name and move every initial group to B/C.
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(128, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut grouped = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("hist-b1".into()), false),
+                BasePath::new(2, base2_path, Some("hist-b2".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups = grouped.list_column_groups().unwrap();
+    let group_ids: Vec<u32> = groups.iter().map(|group| group.group_id).collect();
+    let start = std::time::Instant::now();
+    for (index, group_id) in group_ids.iter().enumerate() {
+        grouped
+            .name_column_group(*group_id, &format!("hist_{index}"), "v1")
+            .await
+            .unwrap();
+    }
+    let name_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let old_version = grouped.version_id();
+    let base1_before = local_object_audit(base1.path());
+    let base2_before = local_object_audit(base2.path());
+    let start = std::time::Instant::now();
+    for (index, _) in group_ids.iter().enumerate() {
+        let target = if index % 2 == 0 { 1 } else { 2 };
+        grouped
+            .move_column_group(&format!("hist_{index}"), "v1", target)
+            .await
+            .unwrap();
+    }
+    let move_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let moved_groups = grouped.list_column_groups().unwrap();
+    assert_eq!(moved_groups.len(), group_ids.len());
+    assert!(
+        grouped
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.base_id.is_some())
+    );
+    let historical = grouped.checkout_version(old_version).await.unwrap();
+    assert_eq!(
+        historical.manifest().column_manifests.len(),
+        group_ids.len()
+    );
+    assert!(
+        historical
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.base_id.is_none())
+    );
+    let base1_after = local_object_audit(base1.path());
+    let base2_after = local_object_audit(base2.path());
+    println!(
+        "HIST grouped groups={} name_ms={name_ms:.1} move_ms={move_ms:.1} \
+         base1_objects={}->{} base2_objects={}->{}",
+        group_ids.len(),
+        base1_before.0,
+        base1_after.0,
+        base2_before.0,
+        base2_after.0
+    );
+
+    // Legacy plain table: enabling groups requires a rewrite.
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut plain = Dataset::write(
+        reader,
+        plain_uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    plain
+        .update_config([("lance.column_groups.pack_size", "16")])
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let metrics = plain.regroup_column_groups().await.unwrap();
+    let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let (fragments, added, removed) = metrics
+        .map(|metrics| {
+            (
+                metrics.fragments,
+                metrics.files_added,
+                metrics.files_removed,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    println!(
+        "HIST plain_regroup groups={} regroup_ms={regroup_ms:.1} fragments={fragments} \
+         added={added} removed={removed}",
+        plain.manifest().column_manifests.len()
+    );
+
+    // Current UpdateBuilder path (RewriteRows) on a grouped table.
+    let update_dir = tempfile::tempdir().unwrap();
+    let update_uri = update_dir.path().to_str().unwrap();
+    let dataset = build(update_uri, true).await;
+    let groups_before = dataset.list_column_groups().unwrap().len();
+    let start = std::time::Instant::now();
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("col_0 >= 0")
+        .unwrap()
+        .set("label_17", "label_17 + 1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    let update_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let updated = Arc::try_unwrap(updated).unwrap_or_else(|dataset| dataset.as_ref().clone());
+    println!(
+        "HIST update update_ms={update_ms:.1} groups_before={groups_before} groups_after={}",
+        updated.list_column_groups().unwrap().len()
     );
 }
 
