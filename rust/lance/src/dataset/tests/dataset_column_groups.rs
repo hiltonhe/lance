@@ -48,6 +48,9 @@ use lance_table::io::column_manifest::{
     read_column_manifest_checked, resolve_column_manifest_path,
 };
 use lance_table::io::manifest::read_manifest_indexes;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use roaring::RoaringBitmap;
 
 const BASE_COLUMNS: usize = 8;
@@ -7423,4 +7426,477 @@ async fn sharded_schema_named_group_roundtrips() {
         assert_eq!(single_column_values(&reopened, name).await, expected);
     }
     assert_eq!(single_column_values(&reopened, "col_0").await, expected);
+}
+
+// ---------------------------------------------------------------------------
+// MB-E15: 100-label historical ETL fixed fixture.
+//
+// The old table has two base columns and 100 label columns. A fixed seed
+// selects 10 labels for base A and 10 for base B; the remaining 80 are kept at
+// the root. To preserve the old schema order, all 100 labels are added in one
+// multi-group call, which requires assigning every new column to a group; the
+// 80 root labels therefore live in a named root group (`etl_unmigrated`). See
+// `design/column-group/historical-etl-fixture.md` for this assumption.
+// ---------------------------------------------------------------------------
+
+const ETL_LABELS: usize = 100;
+const ETL_LABELS_A: usize = 10;
+const ETL_LABELS_B: usize = 10;
+const ETL_FRAGMENTS: usize = 4;
+const ETL_ROWS: usize = 8;
+const ETL_GROUP_SEED: u64 = 2026_12_21;
+
+fn etl_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let mut fields = vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("asset_time", DataType::Int32, false),
+    ];
+    fields.extend(
+        (0..ETL_LABELS)
+            .map(|label| ArrowField::new(format!("label_{label:03}"), DataType::Int32, true)),
+    );
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let batches = (0..ETL_FRAGMENTS)
+        .map(|fragment| {
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(ETL_LABELS + 2);
+            let ids: Vec<i32> = (0..ETL_ROWS)
+                .map(|row| (fragment * ETL_ROWS + row) as i32)
+                .collect();
+            let asset_times: Vec<i32> = ids.iter().map(|id| 1_700_000_000 + *id).collect();
+            columns.push(Arc::new(Int32Array::from(ids)) as ArrayRef);
+            columns.push(Arc::new(Int32Array::from(asset_times)) as ArrayRef);
+            for label in 0..ETL_LABELS {
+                let values: Vec<i32> = (0..ETL_ROWS)
+                    .map(|row| (fragment * 10_000 + label * 37 + row * 3) as i32)
+                    .collect();
+                columns.push(Arc::new(Int32Array::from(values)) as ArrayRef);
+            }
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        })
+        .collect();
+    (schema, batches)
+}
+
+fn etl_group_selection() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut indices: Vec<usize> = (0..ETL_LABELS).collect();
+    let mut rng = StdRng::seed_from_u64(ETL_GROUP_SEED);
+    indices.shuffle(&mut rng);
+    let names = |slice: &[usize]| {
+        slice
+            .iter()
+            .map(|index| format!("label_{index:03}"))
+            .collect::<Vec<_>>()
+    };
+    (
+        names(&indices[..ETL_LABELS_A]),
+        names(&indices[ETL_LABELS_A..ETL_LABELS_A + ETL_LABELS_B]),
+        names(&indices[ETL_LABELS_A + ETL_LABELS_B..]),
+    )
+}
+
+#[tokio::test]
+async fn mb_e15_historical_etl_100_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_uri = dir.path().join("source.lance");
+    let target_uri = dir.path().join("target.lance");
+    let source_uri = source_uri.to_str().unwrap();
+    let target_uri = target_uri.to_str().unwrap();
+
+    let (a_names, b_names, control_names) = etl_group_selection();
+    assert_eq!(
+        etl_group_selection(),
+        (a_names.clone(), b_names.clone(), control_names.clone()),
+        "the fixed seed must reproduce the same group mapping"
+    );
+    assert_eq!(a_names.len(), ETL_LABELS_A);
+    assert_eq!(b_names.len(), ETL_LABELS_B);
+    assert_eq!(
+        control_names.len(),
+        ETL_LABELS - ETL_LABELS_A - ETL_LABELS_B
+    );
+    let selected: HashSet<&String> = a_names
+        .iter()
+        .chain(&b_names)
+        .chain(&control_names)
+        .collect();
+    assert_eq!(selected.len(), ETL_LABELS, "group mapping must be disjoint");
+    println!(
+        "MB_E15_MAPPING seed={ETL_GROUP_SEED} bucket_a={a_names:?} bucket_b={b_names:?} \
+         root_control={} columns",
+        control_names.len()
+    );
+
+    let (schema, batches) = etl_batches();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let source = Dataset::write(
+        reader,
+        source_uri,
+        Some(WriteParams {
+            max_rows_per_file: ETL_ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source_before = source.scan().try_into_batch().await.unwrap();
+    let source_version = source.version_id();
+    assert_eq!(source_before.num_columns(), ETL_LABELS + 2);
+    assert_eq!(source_before.num_rows(), ETL_FRAGMENTS * ETL_ROWS);
+
+    let bases_are_local = std::env::var("LANCE_OSS_BASE_1").is_err();
+    let base_a_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base_b_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base_a = base_a_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base_b = base_b_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base_a_path = base_a_env
+        .unwrap_or_else(|| format!("file://{}", local_base_a.as_ref().unwrap().path().display()));
+    let base_b_path = base_b_env
+        .unwrap_or_else(|| format!("file://{}", local_base_b.as_ref().unwrap().path().display()));
+
+    let base_names = ["id", "asset_time"];
+    let base_batches = source
+        .scan()
+        .project(&base_names)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let base_schema = base_batches[0].schema();
+    let base_reader = RecordBatchIterator::new(base_batches.into_iter().map(Ok), base_schema);
+    let mut target = Dataset::write(
+        base_reader,
+        target_uri,
+        Some(WriteParams {
+            max_rows_per_file: ETL_ROWS,
+            column_groups: ColumnGroupMode::Fixed(2),
+            initial_bases: Some(vec![
+                BasePath::new(1, base_a_path, Some("etl-a".into()), false),
+                BasePath::new(2, base_b_path, Some("etl-b".into()), false),
+            ]),
+            base_store_params: oss_base_store_params(),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let target_base_version = target.version_id();
+    assert_eq!(target.schema().fields.len(), 2);
+
+    let all_label_names: Vec<String> = (0..ETL_LABELS)
+        .map(|label| format!("label_{label:03}"))
+        .collect();
+    let label_refs: Vec<&str> = all_label_names.iter().map(String::as_str).collect();
+    let label_batches = source
+        .scan()
+        .project(&label_refs)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let label_schema = label_batches[0].schema();
+    let label_reader = RecordBatchIterator::new(label_batches.into_iter().map(Ok), label_schema);
+    target
+        .add_columns_with_group_specs(
+            NewColumnTransform::Reader(Box::new(label_reader)),
+            None,
+            None,
+            vec![
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_bucket_a".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: a_names.clone(),
+                    base_id: Some(1),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_bucket_b".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: b_names.clone(),
+                    base_id: Some(2),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_unmigrated".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: control_names.clone(),
+                    base_id: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let target_labels_version = target.version_id();
+
+    let source_arrow = ArrowSchema::from(source.schema());
+    let target_arrow = ArrowSchema::from(target.schema());
+    let schema_shape = |schema: &ArrowSchema| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        schema_shape(&target_arrow),
+        schema_shape(&source_arrow),
+        "the target must keep all 102 columns in source order"
+    );
+
+    let index_a_column = a_names[0].clone();
+    let index_b_column = b_names[0].clone();
+    target
+        .create_index_on_base(
+            &[index_a_column.as_str()],
+            IndexType::BTree,
+            Some("etl_a_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            1,
+        )
+        .await
+        .unwrap();
+    target
+        .create_index_on_base(
+            &[index_b_column.as_str()],
+            IndexType::BTree,
+            Some("etl_b_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(target_uri).await.unwrap();
+    let listed = reopened.list_column_groups().unwrap();
+    let find_group = |name: &str| {
+        listed
+            .iter()
+            .find(|group| group.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing group {name}"))
+    };
+    for (name, expected_base, expected_fields) in [
+        ("etl_bucket_a", Some(1u32), &a_names),
+        ("etl_bucket_b", Some(2u32), &b_names),
+        ("etl_unmigrated", None, &control_names),
+    ] {
+        let info = find_group(name);
+        assert_eq!(info.base_id, expected_base, "{name} base_id");
+        let mut actual = info.field_names.clone();
+        let mut expected = expected_fields.clone();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{name} fields");
+        let reference = reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == info.group_id)
+            .unwrap();
+        assert_eq!(reference.base_id, expected_base);
+        let (store, path) = crate::dataset::group_manifest_location(
+            reopened.table_state.object_store.as_ref(),
+            &reopened.table_state.base,
+            &reopened.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        let bases: Vec<Option<u32>> = group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| file.base_id))
+            .collect();
+        assert!(!bases.is_empty(), "{name} should have data files");
+        assert!(
+            bases.iter().all(|base| *base == expected_base),
+            "{name} files on unexpected bases: {bases:?}"
+        );
+    }
+    assert_eq!(
+        listed.iter().filter(|group| group.name.is_none()).count(),
+        1,
+        "the base table's anonymous column group should remain"
+    );
+
+    for (group_name, index_name, expected_base) in [
+        ("etl_bucket_a", "etl_a_idx", 1u32),
+        ("etl_bucket_b", "etl_b_idx", 2u32),
+    ] {
+        let info = find_group(group_name);
+        let reference = reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == info.group_id)
+            .unwrap();
+        assert_eq!(reference.has_indices, Some(true));
+        let (store, path) = crate::dataset::group_manifest_location(
+            reopened.table_state.object_store.as_ref(),
+            &reopened.table_state.base,
+            &reopened.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert_eq!(group.indices.len(), 1, "{group_name} index count");
+        assert_eq!(group.indices[0].name, index_name);
+        assert_eq!(group.indices[0].base_id, Some(expected_base));
+        let loaded = reopened.load_indices_by_name(index_name).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].base_id, Some(expected_base));
+        assert!(
+            !base_index_dir_entries(&reopened, expected_base)
+                .await
+                .is_empty(),
+            "base {expected_base} should hold index files"
+        );
+    }
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices
+            .iter()
+            .all(|index| index.name != "etl_a_idx" && index.name != "etl_b_idx"),
+        "group-owned indices must not be duplicated in the root index section"
+    );
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 2);
+
+    let target_batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(target_batch.num_columns(), source_before.num_columns());
+    assert_eq!(target_batch.num_rows(), source_before.num_rows());
+    for (column, field) in target_arrow.fields().iter().enumerate() {
+        assert_eq!(
+            target_batch.column(column).as_ref(),
+            source_before.column_by_name(field.name()).unwrap().as_ref(),
+            "column {} must match the old table",
+            field.name()
+        );
+    }
+
+    let projection = [
+        a_names[0].as_str(),
+        b_names[0].as_str(),
+        control_names[0].as_str(),
+    ];
+    let projected = reopened
+        .scan()
+        .project(&projection)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    for (column, name) in projection.iter().enumerate() {
+        assert_eq!(
+            projected.column(column).as_ref(),
+            source_before.column_by_name(name).unwrap().as_ref(),
+            "projection of {name}"
+        );
+    }
+
+    for (index_name, column_name) in [
+        ("etl_a_idx", &index_a_column),
+        ("etl_b_idx", &index_b_column),
+    ] {
+        let first_value = source_before
+            .column_by_name(column_name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0);
+        assert!(
+            filtered_rows(&reopened, &format!("{column_name} = {first_value}")).await > 0,
+            "{index_name} should serve the filter query"
+        );
+    }
+
+    let source_after = Dataset::open(source_uri).await.unwrap();
+    assert_eq!(source_after.version_id(), source_version);
+    let source_after_batch = source_after.scan().try_into_batch().await.unwrap();
+    for (column, field) in source_arrow.fields().iter().enumerate() {
+        assert_eq!(
+            source_after_batch.column(column).as_ref(),
+            source_before.column_by_name(field.name()).unwrap().as_ref(),
+            "old table must stay unchanged"
+        );
+    }
+
+    let base_old = reopened
+        .checkout_version(target_base_version)
+        .await
+        .unwrap();
+    assert_eq!(base_old.schema().fields.len(), 2);
+    assert_eq!(
+        base_old.scan().try_into_batch().await.unwrap().num_rows(),
+        ETL_FRAGMENTS * ETL_ROWS
+    );
+    let labels_old = reopened
+        .checkout_version(target_labels_version)
+        .await
+        .unwrap();
+    assert_eq!(labels_old.schema().fields.len(), ETL_LABELS + 2);
+    assert!(
+        labels_old.describe_indices(None).await.unwrap().is_empty(),
+        "the pre-index version must not have indexes"
+    );
+    assert_eq!(
+        labels_old.scan().try_into_batch().await.unwrap().num_rows(),
+        ETL_FRAGMENTS * ETL_ROWS
+    );
+
+    if bases_are_local {
+        for (local_base, label) in [
+            (local_base_a.as_ref().unwrap(), "base A"),
+            (local_base_b.as_ref().unwrap(), "base B"),
+        ] {
+            let (objects, bytes) = local_object_audit(local_base.path());
+            assert!(
+                objects > 0 && bytes > 0,
+                "{label} must hold physical objects"
+            );
+        }
+    }
 }
