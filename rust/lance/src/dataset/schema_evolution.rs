@@ -478,8 +478,13 @@ fn find_column_group<'a>(
     )))
 }
 
-/// Copy a group's existing data files to another registered base and commit
-/// the new paths/base ids. Rows and field ids do not change.
+/// Copy a group's existing data files and co-located indices to another
+/// registered base and commit the new paths/base ids. Rows and field ids do
+/// not change.
+///
+/// Data files and indices are committed separately because group-owned index
+/// metadata lives in the group manifest; the move is idempotent so a retry
+/// after a partial failure completes the remaining index relocation.
 pub(super) async fn move_column_group(
     dataset: &mut Dataset,
     name: &str,
@@ -492,9 +497,6 @@ pub(super) async fn move_column_group(
         )));
     }
     let reference = find_column_group(dataset, name, version)?.clone();
-    if reference.base_id == Some(target_base) {
-        return Ok(());
-    }
     let (group_store, group_path) = crate::dataset::group_manifest_location(
         &dataset.table_state.object_store,
         &dataset.table_state.base,
@@ -510,52 +512,68 @@ pub(super) async fn move_column_group(
     )
     .await?;
 
-    let target_store = dataset.object_store(Some(target_base)).await?;
-    let target_dir = dataset.data_file_dir_for_base(Some(target_base))?;
-    let mut replacements: HashMap<(u64, String), DataFile> = HashMap::new();
-    for fragment in &group.fragments {
-        for file in &fragment.files {
-            let (source_store, source_path) = dataset.resolve_data_file_location(file).await?;
-            let bytes = source_store.read_one_all(&source_path).await?;
-            let target_path = target_dir.clone().join(file.path.as_str());
-            target_store.put(&target_path, &bytes).await?;
-            let mut moved = file.clone();
-            moved.base_id = Some(target_base);
-            replacements.insert((fragment.fragment_id, file.path.clone()), moved);
+    let mut group_index_names = Vec::new();
+    let mut seen_index_names = HashSet::new();
+    for index in &group.indices {
+        if seen_index_names.insert(index.name.clone()) {
+            group_index_names.push(index.name.clone());
         }
     }
-    if replacements.is_empty() {
-        return Err(Error::invalid_input(format!(
-            "column group `{name}` version `{version}` has no data files to move"
-        )));
-    }
 
-    let mut fragments = (*dataset.manifest.fragments).clone();
-    let mut moved = 0usize;
-    for fragment in &mut fragments {
-        for file in &mut fragment.files {
-            if let Some(replacement) = replacements.get(&(fragment.id, file.path.clone())) {
-                *file = replacement.clone();
-                moved += 1;
+    if reference.base_id != Some(target_base) {
+        let target_store = dataset.object_store(Some(target_base)).await?;
+        let target_dir = dataset.data_file_dir_for_base(Some(target_base))?;
+        let mut replacements: HashMap<(u64, String), DataFile> = HashMap::new();
+        for fragment in &group.fragments {
+            for file in &fragment.files {
+                let (source_store, source_path) = dataset.resolve_data_file_location(file).await?;
+                let bytes = source_store.read_one_all(&source_path).await?;
+                let target_path = target_dir.clone().join(file.path.as_str());
+                target_store.put(&target_path, &bytes).await?;
+                let mut moved = file.clone();
+                moved.base_id = Some(target_base);
+                replacements.insert((fragment.fragment_id, file.path.clone()), moved);
             }
         }
-    }
-    if moved != replacements.len() {
-        return Err(Error::internal(format!(
-            "column group `{name}` version `{version}` has {} files outside the live manifest",
-            replacements.len() - moved
-        )));
+        if replacements.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "column group `{name}` version `{version}` has no data files to move"
+            )));
+        }
+
+        let mut fragments = (*dataset.manifest.fragments).clone();
+        let mut moved = 0usize;
+        for fragment in &mut fragments {
+            for file in &mut fragment.files {
+                if let Some(replacement) = replacements.get(&(fragment.id, file.path.clone())) {
+                    *file = replacement.clone();
+                    moved += 1;
+                }
+            }
+        }
+        if moved != replacements.len() {
+            return Err(Error::internal(format!(
+                "column group `{name}` version `{version}` has {} files outside the live manifest",
+                replacements.len() - moved
+            )));
+        }
+
+        let operation = Operation::Merge {
+            fragments,
+            schema: dataset.schema().clone(),
+            preserves_nullability: true,
+        };
+        let transaction = Transaction::new(dataset.manifest.version, operation, None);
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await?;
     }
 
-    let operation = Operation::Merge {
-        fragments,
-        schema: dataset.schema().clone(),
-        preserves_nullability: true,
-    };
-    let transaction = Transaction::new(dataset.manifest.version, operation, None);
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
+    if !group_index_names.is_empty() {
+        dataset
+            .move_indices_to_base(&group_index_names, target_base)
+            .await?;
+    }
     Ok(())
 }
 

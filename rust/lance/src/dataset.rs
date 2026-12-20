@@ -4145,11 +4145,17 @@ impl Dataset {
         schema_evolution::drop_column_group(self, name, version).await
     }
 
-    /// Move an existing group's data files to another registered base.
+    /// Move an existing group's data files and co-located indices to another
+    /// registered base.
     ///
     /// This copies the group's files (not just metadata), then commits the new
-    /// paths/base ids with a no-value-change merge. The group manifest follows
-    /// the data to the target base; rows and field ids do not change.
+    /// paths/base ids with a no-value-change merge. The group manifest and any
+    /// indices owned by the group follow the data to the target base; rows and
+    /// field ids do not change and root/global indices are left in place.
+    ///
+    /// Data relocation and index relocation are separate commits. The operation
+    /// is idempotent, so calling it again completes a move that was interrupted
+    /// after the data commit.
     pub async fn move_column_group(
         &mut self,
         name: &str,

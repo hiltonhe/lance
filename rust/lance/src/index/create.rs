@@ -41,7 +41,11 @@ use lance_index::{
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
 use object_store::path::Path;
-use std::{collections::HashMap, future::IntoFuture, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    future::IntoFuture,
+    sync::Arc,
+};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
@@ -1444,16 +1448,42 @@ impl Dataset {
     /// Copy an existing index's files to a registered base and update
     /// `IndexMetadata::base_id`. The old files stay for old versions and GC.
     pub async fn move_index_to_base(&mut self, name: &str, target_base: u32) -> Result<()> {
+        let names = [name.to_string()];
+        self.move_indices_to_base(&names, target_base).await
+    }
+
+    /// Copy the files of one or more logical indices to `target_base` and
+    /// replace their metadata in a single commit.
+    ///
+    /// This is the bulk form of [`Self::move_index_to_base`], used when a
+    /// column group and all of its co-located indices move together.
+    pub(crate) async fn move_indices_to_base(
+        &mut self,
+        names: &[String],
+        target_base: u32,
+    ) -> Result<()> {
         if !self.manifest.base_paths.contains_key(&target_base) {
             return Err(Error::invalid_input(format!(
                 "index base id {target_base} is not registered on this dataset"
             )));
         }
-        let indices = self.load_indices_by_name(name).await?;
+        let mut indices = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            let found = self.load_indices_by_name(name).await?;
+            if found.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "index `{name}` does not exist"
+                )));
+            }
+            for index in found {
+                if seen.insert(index.uuid) {
+                    indices.push(index);
+                }
+            }
+        }
         if indices.is_empty() {
-            return Err(Error::invalid_input(format!(
-                "index `{name}` does not exist"
-            )));
+            return Ok(());
         }
         let field_ids: Vec<i32> = indices
             .iter()

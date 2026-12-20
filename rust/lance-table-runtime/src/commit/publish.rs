@@ -684,6 +684,11 @@ async fn publish_manifest(
             read_group_indices_for_commit(object_store, base_path, manifest, group_manifest_cache)
                 .await
                 .map_err(CommitError::OtherError)?;
+        // A group-owned index is served by its group manifest. If a group's
+        // base changes, the old copy of its index carried by `indices` no
+        // longer matches the new group base and would otherwise remain in the
+        // root index section as a duplicate of the group's copy.
+        let mut group_index_uuids: HashSet<Uuid> = HashSet::new();
         for (reference, group) in split
             .root
             .column_manifests
@@ -702,6 +707,7 @@ async fn publish_manifest(
                     }
                 }
             }
+            group_index_uuids.extend(group.indices.iter().map(|index| index.uuid));
             reference.has_indices = Some(!group.indices.is_empty());
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
@@ -744,6 +750,9 @@ async fn publish_manifest(
                 }
                 reference.manifest_size = Some(size);
             }
+        }
+        if let Some(indices) = indices.as_mut() {
+            indices.retain(|index| !group_index_uuids.contains(&index.uuid));
         }
         if !split.groups.is_empty() {
             split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;

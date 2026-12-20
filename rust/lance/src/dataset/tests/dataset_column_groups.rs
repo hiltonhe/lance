@@ -47,6 +47,7 @@ use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_o
 use lance_table::io::column_manifest::{
     read_column_manifest_checked, resolve_column_manifest_path,
 };
+use lance_table::io::manifest::read_manifest_indexes;
 use roaring::RoaringBitmap;
 
 const BASE_COLUMNS: usize = 8;
@@ -1487,6 +1488,12 @@ fn count_files_recursive(dir: &std::path::Path) -> usize {
         .sum()
 }
 
+async fn base_index_dir_entries(dataset: &Dataset, base_id: u32) -> Vec<String> {
+    let store = dataset.object_store(Some(base_id)).await.unwrap();
+    let root = dataset.index_dir_for_base(Some(base_id)).unwrap();
+    store.read_dir(root).await.unwrap()
+}
+
 async fn filtered_rows(dataset: &Dataset, filter: &str) -> usize {
     let batches = dataset
         .scan()
@@ -1607,8 +1614,8 @@ async fn index_files_can_live_on_a_base() {
     assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
 }
 
-/// P3b: an index whose files live on the group's base is stored in the group
-/// manifest, not in the root index section.
+/// P3b/Q4: an index whose files live on the group's base is stored in the group
+/// manifest, not in the root index section, and follows the group when it moves.
 #[tokio::test]
 async fn group_manifest_owns_colocated_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -1753,7 +1760,10 @@ async fn group_manifest_owns_colocated_index() {
     );
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
 
-    // A later data move must carry the group-owned index metadata forward.
+    let version_before_move = reopened.version_id();
+    let rows_before_move = filtered_rows(&reopened, "tl_red = 0").await;
+
+    // A later move takes the group-owned index files and metadata with it.
     let mut moved = open_oss_authorized(uri).await.unwrap();
     moved
         .move_column_group("traffic_light", "v1", 1)
@@ -1762,8 +1772,188 @@ async fn group_manifest_owns_colocated_index() {
     let reopened = open_oss_authorized(uri).await.unwrap();
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
     assert_eq!(loaded.len(), 1, "group index metadata must survive a move");
-    assert_eq!(loaded[0].base_id, Some(2));
-    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert_eq!(
+        loaded[0].base_id,
+        Some(1),
+        "a group-owned index must follow its group to the new base"
+    );
+    assert_eq!(
+        filtered_rows(&reopened, "tl_red = 0").await,
+        rows_before_move
+    );
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices.iter().all(|index| index.name != "tl_red_idx"),
+        "a moved group index must not also remain in the root index section"
+    );
+
+    let moved_reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(moved_reference.base_id, Some(1));
+    let (group_store, group_path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        moved_reference,
+    )
+    .await
+    .unwrap();
+    let moved_group = read_column_manifest_checked(
+        group_store.as_ref(),
+        &group_path,
+        &moved_reference.manifest_path,
+        moved_reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved_group.indices.len(), 1);
+    assert_eq!(moved_group.indices[0].base_id, Some(1));
+    assert!(
+        moved_group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id == Some(1)),
+        "the moved group's data must stay on its new base"
+    );
+
+    let old = reopened
+        .checkout_version(version_before_move)
+        .await
+        .unwrap();
+    let old_loaded = old.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(old_loaded.len(), 1);
+    assert_eq!(
+        old_loaded[0].base_id,
+        Some(2),
+        "old versions must keep reading the index from the old base"
+    );
+    assert_eq!(
+        filtered_rows(&old, "tl_red = 0").await,
+        rows_before_move,
+        "old versions must remain queryable through the old bucket"
+    );
+
+    assert_eq!(
+        reopened.version_id(),
+        version_before_move + 2,
+        "a group move with a co-located index should commit data and index relocation"
+    );
+    let intermediate = reopened
+        .checkout_version(version_before_move + 1)
+        .await
+        .unwrap();
+    let intermediate_root_indices = read_manifest_indexes(
+        intermediate.table_state.object_store.as_ref(),
+        intermediate.manifest_location(),
+        intermediate.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        intermediate_root_indices
+            .iter()
+            .all(|index| index.name != "tl_red_idx"),
+        "a group index must not be duplicated into the root index section"
+    );
+    let intermediate_loaded = intermediate
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(
+        intermediate_loaded[0].base_id,
+        Some(2),
+        "the intermediate version keeps the index on the old base"
+    );
+    assert_eq!(
+        filtered_rows(&intermediate, "tl_red = 0").await,
+        rows_before_move
+    );
+
+    let version_after_move = reopened.version_id();
+    let mut again = open_oss_authorized(uri).await.unwrap();
+    again
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    let reopened_again = open_oss_authorized(uri).await.unwrap();
+    assert_eq!(
+        reopened_again.version_id(),
+        version_after_move,
+        "repeating a completed group move must not create another version"
+    );
+    let loaded_again = reopened_again
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(loaded_again.len(), 1);
+    assert_eq!(loaded_again[0].base_id, Some(1));
+
+    let index_uuid = loaded_again[0].uuid.to_string();
+    assert!(
+        base_index_dir_entries(&reopened_again, 2)
+            .await
+            .contains(&index_uuid),
+        "old base must still hold the index files for old versions"
+    );
+    assert!(
+        base_index_dir_entries(&reopened_again, 1)
+            .await
+            .contains(&index_uuid),
+        "new base must hold the moved index files"
+    );
+
+    let current_version = reopened_again.version_id();
+    crate::dataset::cleanup::cleanup_old_versions(
+        &reopened_again,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(current_version),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_cleanup = open_oss_authorized(uri).await.unwrap();
+    let cleaned_loaded = after_cleanup
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(cleaned_loaded.len(), 1);
+    assert_eq!(cleaned_loaded[0].base_id, Some(1));
+    assert_eq!(
+        filtered_rows(&after_cleanup, "tl_red = 0").await,
+        rows_before_move
+    );
+    assert!(
+        !base_index_dir_entries(&after_cleanup, 2)
+            .await
+            .contains(&index_uuid),
+        "cleanup should reclaim old-base index files once old versions are gone"
+    );
+    assert!(
+        base_index_dir_entries(&after_cleanup, 1)
+            .await
+            .contains(&index_uuid),
+        "cleanup must keep the new-base index files"
+    );
 
     let mut dropped = open_oss_authorized(uri).await.unwrap();
     dropped.drop_index("tl_red_idx").await.unwrap();
@@ -1790,6 +1980,107 @@ async fn group_manifest_owns_colocated_index() {
             .all(|reference| reference.has_indices == Some(false)),
         "all group references must clear the index hint"
     );
+}
+
+#[tokio::test]
+async fn move_group_moves_all_colocated_indices_in_one_index_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(8, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(4),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("multi-a".into()), false),
+                BasePath::new(2, base2_path, Some("multi-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("tl_red".into(), "col_0".into()),
+                ("tl_green".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string(), "tl_green".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_green"],
+            IndexType::Bitmap,
+            Some("tl_green_bitmap".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    let version_before_move = dataset.version_id();
+    dataset
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.version_id(),
+        version_before_move + 2,
+        "the data move and all group indices should commit as two versions"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    for name in ["tl_red_idx", "tl_green_bitmap"] {
+        let loaded = reopened.load_indices_by_name(name).await.unwrap();
+        assert_eq!(loaded.len(), 1, "{name} should survive the group move");
+        assert_eq!(loaded[0].base_id, Some(1), "{name} should follow the group");
+    }
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices.is_empty(),
+        "both moved indices must live only in the group manifest"
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "tl_green = 0").await > 0);
 }
 
 #[tokio::test]

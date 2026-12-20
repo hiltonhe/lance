@@ -753,6 +753,15 @@ async fn validate_unhooked_index_coverage(
     }
     let registered = table.load_index_metadata().await?;
     for index in older {
+        if registered
+            .iter()
+            .any(|previous| index.is_relocated_from(previous))
+        {
+            // Relocating an existing segment to another base does not publish
+            // new coverage; its files are copies of the already-registered
+            // segment and its metadata is otherwise unchanged.
+            continue;
+        }
         let mut unverified = unregistered_live_coverage(table, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;
