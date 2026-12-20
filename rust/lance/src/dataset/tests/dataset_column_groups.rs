@@ -7075,3 +7075,53 @@ async fn compact_preserves_groups_on_multiple_bases() {
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
     assert!(filtered_rows(&reopened, "rain = 0").await > 0);
 }
+
+#[tokio::test]
+async fn sharded_schema_named_group_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_grouped(uri, 64, 4).await;
+    let version_before = dataset.version_id();
+
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+
+    let transforms = NewColumnTransform::SqlExpressions(
+        (0..16)
+            .map(|column| (format!("named_label_{column:02}"), "col_0".to_string()))
+            .collect(),
+    );
+    let columns: Vec<String> = (0..16)
+        .map(|column| format!("named_label_{column:02}"))
+        .collect();
+    dataset
+        .add_columns_with_groups(
+            transforms,
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "sharded_labels".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns,
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.version_id() > version_before);
+    assert!(reopened.list_column_groups().unwrap().iter().any(|group| {
+        group.name.as_deref() == Some("sharded_labels") && group.version.as_deref() == Some("v1")
+    }));
+    let expected = single_column_values(&reopened, "col_0").await;
+    for name in ["named_label_00", "named_label_15"] {
+        assert_eq!(single_column_values(&reopened, name).await, expected);
+    }
+    assert_eq!(single_column_values(&reopened, "col_0").await, expected);
+}

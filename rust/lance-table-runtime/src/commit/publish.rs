@@ -735,7 +735,13 @@ async fn publish_manifest(
                         .await
                         .map_err(CommitError::OtherError)?,
                 };
-                debug_assert_eq!(written, path);
+                if written != path {
+                    return Err(CommitError::OtherError(Error::internal(format!(
+                        "column-group manifest {} was written to '{written}', \
+                         but its content address is '{path}'",
+                        group.group_id
+                    ))));
+                }
                 reference.manifest_size = Some(size);
             }
         }

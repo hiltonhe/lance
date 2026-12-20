@@ -50,11 +50,18 @@ adding a new group never renumbers existing groups. Field ids appear in exactly
 one ref.
 
 Group manifests use the same file framing as the root manifest (length-prefixed
-protobuf, position, version, magic). Their object path is content-addressed:
+protobuf, position, version, magic). Their object path is content-addressed
+over a canonical protobuf encoding:
 
 ```
-_column_manifests/{blake3(pb)[..2]}/{blake3(pb)}.manifest
+_column_manifests/{blake3(canonical(pb))[..2]}/{blake3(canonical(pb))}.manifest
 ```
+
+Canonicalization preserves every protobuf field. Entries of the maps reachable
+from `ColumnManifest` (`Field.metadata`, `IndexMetadata.metadata`, and
+`IndexMetadata.local_fragment_aliases`) are sorted by their encoded entry bytes,
+because protobuf map iteration order is not stable across re-encodings. Messages
+without these maps encode byte-for-byte as before.
 
 Writing the same group twice is idempotent. A reader MUST verify that the decoded
 group hashes to the path in the ref and MUST reject a mismatch.
