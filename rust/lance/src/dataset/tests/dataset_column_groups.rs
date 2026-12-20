@@ -1110,6 +1110,14 @@ async fn named_groups_can_use_different_bases() {
     }
 
     let reopened = open_oss_authorized(uri).await.unwrap();
+    let listed = reopened.list_column_groups().unwrap();
+    for (name, base_id) in [("traffic_light", 1), ("weather", 2)] {
+        let group = listed
+            .iter()
+            .find(|group| group.name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(group.base_id, Some(base_id));
+    }
     let mut scan = reopened.scan();
     scan.project(&["tl_red", "rain"]).unwrap();
     let batch = scan.try_into_batch().await.unwrap();

@@ -221,6 +221,22 @@ files of the chosen width instead of staying in one anchored group. The mode
 is ignored for appends and overwrites; changing the config on an existing
 dataset only affects groups created later, not the already-materialized ones.
 
+## Python entry points
+
+- `lance.write_dataset(..., column_groups="auto" | "disabled" | <positive int>)`
+  forwards the creation mode above; an integer width is passed as
+  `ColumnGroupMode::Fixed(n)`. `initial_bases` registers the target bases.
+- `lance.write_dataset(..., regroup_column_groups=True)` forwards the post-write
+  regroup option. On overwrite of a grouped table this re-applies the persisted
+  group layout; without it the overwrite writes all-column fragments and drops
+  the group refs. The grouped append writer already aligns new fragments to
+  existing groups.
+- `LanceDataset.add_columns_with_groups` accepts SQL-expression dicts, batch
+  UDFs, or `ReaderLike` inputs (the reader path uses `add_columns_from_reader`
+  with a `ColumnGroupSpec`); `base_id` selects a registered target base.
+- `LanceDataset.list_column_groups()` reports each group's `base_id` (`None`
+  for primary storage) in addition to names, fields, and manifest location.
+
 ## Defaults
 
 Two defaults are intentionally not enabled:

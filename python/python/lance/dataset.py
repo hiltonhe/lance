@@ -2738,7 +2738,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def add_columns_with_groups(
         self,
-        transforms: Dict[str, str] | BatchUDF,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
         group_name: str,
         group_version: str,
         mode: str = "ensure",
@@ -2746,6 +2746,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_id: Optional[int] = None,
         read_columns: List[str] | None = None,
         batch_size: Optional[int] = None,
+        reader_schema: Optional[pa.Schema] = None,
     ):
         """Add new columns and place them in a business-named column group.
 
@@ -2756,8 +2757,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        transforms : dict or BatchUDF
-            New column names and their SQL expressions, or a batch UDF.
+        transforms : dict, BatchUDF, or ReaderLike
+            New column names and their SQL expressions, a batch UDF, or a
+            reader providing the new column values from an external source.
         group_name : str
             Business name of the label family, e.g. ``"traffic_light"``.
         group_version : str
@@ -2774,8 +2776,22 @@ class LanceDataset(pa.dataset.Dataset):
             Columns a UDF reads; inferred for SQL expressions.
         batch_size : int, optional
             Batch size for the backfill.
+        reader_schema : pa.Schema, optional
+            Only valid when ``transforms`` is a ``ReaderLike`` object. Used to
+            determine the reader schema when it cannot be inferred.
         """
-        transforms = normalize_transform(transforms, self, read_columns, None)
+        transforms = normalize_transform(transforms, self, read_columns, reader_schema)
+        if isinstance(transforms, pa.RecordBatchReader):
+            self._ds.add_columns_from_reader_with_groups(
+                transforms,
+                group_name,
+                group_version,
+                mode,
+                columns,
+                base_id,
+                batch_size,
+            )
+            return
         self._ds.add_columns_with_groups(
             transforms,
             group_name,
@@ -2792,8 +2808,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Named groups include ``name`` and ``version``; groups created by width
         packing have ``None`` for both. Each entry also has ``group_id``,
-        ``field_ids``, ``field_names``, ``manifest_path``, and
-        ``manifest_size``.
+        ``base_id`` (registered base holding the group data/manifest, or
+        ``None`` for the primary storage), ``field_ids``, ``field_names``,
+        ``manifest_path``, and ``manifest_size``.
         """
         return self._ds.list_column_groups()
 
@@ -2806,10 +2823,13 @@ class LanceDataset(pa.dataset.Dataset):
         self._ds.name_column_group(group_id, name, version)
 
     def move_column_group(self, name: str, version: str, target_base: int):
-        """Copy an existing group's data files to another registered base.
+        """Move an existing group's data and co-located indices to another base.
 
-        The old files remain until the normal cleanup path removes unreferenced
-        versions; rows and field ids do not change.
+        Group-owned index files and metadata follow the group; root/global
+        indices stay in place. Data and index relocation are two idempotent
+        commits (not one atomic commit), and only this method currently follows
+        indices across bases. Old objects remain for time travel and are removed
+        by the normal cleanup path; rows and field ids do not change.
         """
         self._ds.move_column_group(name, version, target_base)
 
@@ -6718,6 +6738,35 @@ def _validate_commit_lock(
         raise ValueError("Omit commit_lock for a namespace-managed table")
 
 
+def _normalize_column_groups(
+    column_groups: Optional[Union[Literal["auto", "disabled"], int]],
+) -> Optional[str]:
+    if column_groups is None:
+        return None
+    if isinstance(column_groups, bool):
+        raise TypeError(
+            "column_groups must be 'auto', 'disabled', or a positive integer width"
+        )
+    if isinstance(column_groups, int):
+        if column_groups <= 0:
+            raise ValueError("column_groups width must be positive")
+        return f"fixed:{column_groups}"
+    if isinstance(column_groups, str):
+        normalized = column_groups.strip().lower()
+        if normalized in ("auto", "disabled"):
+            return normalized
+        if normalized.startswith("fixed:"):
+            width = normalized.split(":", 1)[1]
+            if width.isdigit() and int(width) > 0:
+                return f"fixed:{int(width)}"
+        raise ValueError(
+            "column_groups must be 'auto', 'disabled', or a positive integer width"
+        )
+    raise TypeError(
+        "column_groups must be 'auto', 'disabled', or a positive integer width"
+    )
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -6744,6 +6793,8 @@ def write_dataset(
     commit_message: Optional[str] = None,
     transaction_properties: Optional[Dict[str, str]] = None,
     initial_bases: Optional[List[DatasetBasePath]] = None,
+    column_groups: Optional[Union[Literal["auto", "disabled"], int]] = None,
+    regroup_column_groups: bool = False,
     target_bases: Optional[List[str]] = None,
     target_all_bases: Optional[bool] = None,
     base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
@@ -6877,6 +6928,19 @@ def write_dataset(
     initial_bases: list of DatasetBasePath, optional
         New base paths to register in the manifest. Only used in **CREATE mode**.
         Cannot be specified in APPEND or OVERWRITE modes.
+    column_groups: {"auto", "disabled"} or int, optional
+        Column-group layout for a newly created dataset. ``"auto"`` derives a
+        group width from the schema; a positive integer groups that many
+        top-level columns; ``None`` or ``"disabled"`` keeps the legacy
+        ungrouped layout. Only used in **CREATE mode**. Use
+        :meth:`LanceDataset.add_columns_with_groups` (or
+        :meth:`LanceDataset.add_columns`) to write columns after creation.
+    regroup_column_groups: bool, default False
+        On OVERWRITE of an already grouped dataset, re-apply the persisted
+        column-group layout after the write (the overwrite itself drops group
+        refs otherwise). Appended fragments are aligned to existing groups
+        automatically by the grouped writer; setting this on append is harmless.
+        Ignored for ungrouped tables.
     target_bases: list of str, optional
         References to base paths where data should be written. Can be
         specified in all modes.
@@ -7051,6 +7115,8 @@ def write_dataset(
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,
         "initial_bases": initial_bases,
+        "column_groups": _normalize_column_groups(column_groups),
+        "regroup_column_groups": regroup_column_groups,
         "target_bases": target_bases,
         "target_all_bases": target_all_bases,
         "base_store_params": base_store_params,

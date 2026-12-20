@@ -3938,6 +3938,36 @@ impl Dataset {
         Ok(())
     }
 
+    /// Add new columns read from an Arrow stream and place them in a
+    /// business-named column group.
+    #[pyo3(signature = (reader, group_name, group_version, mode, columns = None, base_id = None, batch_size = None))]
+    fn add_columns_from_reader_with_groups(
+        &mut self,
+        reader: &Bound<'_, PyAny>,
+        group_name: String,
+        group_version: String,
+        mode: &str,
+        columns: Option<Vec<String>>,
+        base_id: Option<u32>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let transforms = NewColumnTransform::Reader(Box::new(batches));
+        let column_group = column_group_spec(group_name, group_version, mode, columns, base_id)?;
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_groups(transforms, None, batch_size, column_group)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
     /// Add new columns and place them in a business-named column group.
     #[pyo3(signature = (transforms, group_name, group_version, mode, columns = None, base_id = None, read_columns = None, batch_size = None))]
     fn add_columns_with_groups(
@@ -3953,25 +3983,7 @@ impl Dataset {
         batch_size: Option<u32>,
     ) -> PyResult<()> {
         let transforms = transforms_from_python(py, transforms)?;
-        let mode = match mode {
-            "new_generation" | "new" => ColumnGroupWriteMode::NewGeneration,
-            "append" => ColumnGroupWriteMode::Append,
-            "ensure" => ColumnGroupWriteMode::Ensure,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown column group mode `{other}`; expected new_generation, append, or ensure"
-                )));
-            }
-        };
-        let column_group = ColumnGroupSpec {
-            key: ColumnGroupKey {
-                name: group_name,
-                version: group_version,
-            },
-            mode,
-            columns: columns.unwrap_or_default(),
-            base_id,
-        };
+        let column_group = column_group_spec(group_name, group_version, mode, columns, base_id)?;
         let mut new_self = self.ds.as_ref().clone();
         let new_self = rt()
             .spawn(None, async move {
@@ -3998,6 +4010,7 @@ impl Dataset {
                 let dict = PyDict::new(py);
                 dict.set_item("name", group.name)?;
                 dict.set_item("version", group.version)?;
+                dict.set_item("base_id", group.base_id)?;
                 dict.set_item("group_id", group.group_id)?;
                 dict.set_item("field_ids", group.field_ids)?;
                 dict.set_item("field_names", group.field_names)?;
@@ -4022,12 +4035,7 @@ impl Dataset {
     }
 
     /// Name an anonymous group without moving its data.
-    fn name_column_group(
-        &mut self,
-        group_id: u32,
-        name: String,
-        version: String,
-    ) -> PyResult<()> {
+    fn name_column_group(&mut self, group_id: u32, name: String, version: String) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let new_self = rt()
             .spawn(None, async move {
@@ -5683,6 +5691,35 @@ fn prepare_vector_index_params(
             .insert("lancedb.accelerator".to_string(), acc.to_string());
     }
     Ok(params)
+}
+
+fn parse_column_group_write_mode(mode: &str) -> PyResult<ColumnGroupWriteMode> {
+    match mode {
+        "new_generation" | "new" => Ok(ColumnGroupWriteMode::NewGeneration),
+        "append" => Ok(ColumnGroupWriteMode::Append),
+        "ensure" => Ok(ColumnGroupWriteMode::Ensure),
+        other => Err(PyValueError::new_err(format!(
+            "unknown column group mode `{other}`; expected new_generation, append, or ensure"
+        ))),
+    }
+}
+
+fn column_group_spec(
+    group_name: String,
+    group_version: String,
+    mode: &str,
+    columns: Option<Vec<String>>,
+    base_id: Option<u32>,
+) -> PyResult<ColumnGroupSpec> {
+    Ok(ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: group_name,
+            version: group_version,
+        },
+        mode: parse_column_group_write_mode(mode)?,
+        columns: columns.unwrap_or_default(),
+        base_id,
+    })
 }
 
 #[cfg(test)]

@@ -411,6 +411,9 @@ pub struct ColumnGroupInfo {
     pub name: Option<String>,
     /// Business version/generation, or `None` for an anonymous group.
     pub version: Option<String>,
+    /// Registered base holding the group's data and manifest, or `None` for
+    /// the dataset root/primary storage.
+    pub base_id: Option<u32>,
     /// Internal group id (the smallest field id in the group).
     pub group_id: u32,
     pub field_ids: Vec<i32>,
@@ -450,6 +453,7 @@ pub(super) fn list_column_groups(dataset: &Dataset) -> Result<Vec<ColumnGroupInf
         groups.push(ColumnGroupInfo {
             name: key.as_ref().map(|(name, _)| name.clone()),
             version: key.map(|(_, version)| version),
+            base_id: reference.base_id,
             group_id: reference.group_id,
             field_ids: reference.field_ids.clone(),
             field_names,
