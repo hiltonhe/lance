@@ -280,10 +280,19 @@ async fn explain_and_execute_agree_on_base_group_manifests() {
         .collect::<Vec<_>>();
     let base_manifest_paths = dataset
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .filter(|reference| reference.base_id == Some(7))
-        .map(|reference| reference.manifest_path.clone())
+        .filter(|definition| definition.base_id == Some(7))
+        .map(|definition| {
+            dataset
+                .manifest()
+                .column_manifests
+                .iter()
+                .find(|reference| reference.group_id == definition.group_id)
+                .expect("every definition has a reference")
+                .manifest_path
+                .clone()
+        })
         .collect::<Vec<_>>();
     assert!(
         !base_manifest_paths.is_empty(),

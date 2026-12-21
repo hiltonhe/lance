@@ -47,7 +47,10 @@ use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
+use lance_table::format::{
+    BasePath, ColumnGroupDefinition, ColumnManifestRef, DataFile, file_top_level_fields,
+    top_level_owner_map,
+};
 use lance_table::io::column_manifest::{
     read_column_manifest_checked, resolve_column_manifest_path,
 };
@@ -422,9 +425,12 @@ async fn create_writes_one_file_per_column_group() {
             let tops = file_top_level_fields(file, &owners).expect("known fields");
             let matches = dataset
                 .manifest()
-                .column_manifests
+                .column_groups
                 .iter()
-                .filter(|reference| tops.iter().all(|field| reference.field_ids.contains(field)))
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
                 .count();
             assert_eq!(matches, 1, "file {:?} must belong to one group", file.path);
         }
@@ -695,15 +701,61 @@ async fn persisted_layout_above_the_writer_limit_is_honored() {
 }
 
 fn group_refs(dataset: &Dataset) -> Vec<(u32, Vec<i32>, String)> {
-    dataset
-        .manifest()
+    let manifest = dataset.manifest();
+    manifest
         .column_manifests
         .iter()
         .map(|reference| {
             (
                 reference.group_id,
-                reference.field_ids.clone(),
+                manifest.group_field_ids(reference.group_id).unwrap(),
                 reference.manifest_path.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The authoritative definition and pointer reference of the group owning
+/// `field_name`.
+fn group_for_field<'a>(
+    dataset: &'a Dataset,
+    field_name: &str,
+) -> (ColumnGroupDefinition, &'a ColumnManifestRef) {
+    let field_id = dataset
+        .schema()
+        .field(field_name)
+        .unwrap_or_else(|| panic!("missing field {field_name}"))
+        .id;
+    let manifest = dataset.manifest();
+    let definition = manifest
+        .column_groups
+        .iter()
+        .find(|definition| definition.field_ids.contains(&field_id))
+        .unwrap_or_else(|| panic!("no column group owns field {field_name}"))
+        .clone();
+    let reference = manifest
+        .column_manifests
+        .iter()
+        .find(|reference| reference.group_id == definition.group_id)
+        .expect("every definition has a reference");
+    (definition, reference)
+}
+
+/// Snapshot of every group's authoritative definition plus its pointer path.
+fn group_versions(dataset: &Dataset) -> HashMap<u32, (Vec<i32>, String)> {
+    let manifest = dataset.manifest();
+    manifest
+        .column_groups
+        .iter()
+        .map(|definition| {
+            let reference = manifest
+                .column_manifests
+                .iter()
+                .find(|reference| reference.group_id == definition.group_id)
+                .expect("every definition has a reference");
+            (
+                definition.group_id,
+                (definition.field_ids.clone(), reference.manifest_path.clone()),
             )
         })
         .collect()
@@ -932,9 +984,9 @@ async fn ensure_and_empty_columns_place_the_batch() {
     assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
     let group = dataset
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .find(|reference| reference.field_ids.len() == 2)
+        .find(|definition| definition.field_ids.len() == 2)
         .expect("both columns should share one group");
     assert_eq!(group.field_ids.len(), 2);
 }
@@ -1065,14 +1117,20 @@ async fn named_groups_can_use_different_bases() {
         .unwrap();
 
     let mut seen = Vec::new();
-    for reference in &dataset.manifest().column_manifests {
-        let is_ours = reference.field_ids.iter().any(|id| {
+    for definition in &dataset.manifest().column_groups {
+        let is_ours = definition.field_ids.iter().any(|id| {
             let field = dataset.schema().field_by_id(*id).unwrap();
             field.name == "tl_red" || field.name == "rain"
         });
         if !is_ours {
             continue;
         }
+        let reference = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == definition.group_id)
+            .expect("every definition has a reference");
         let (group_store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
@@ -1693,20 +1751,8 @@ async fn group_manifest_owns_colocated_index() {
         .unwrap();
 
     let reopened = open_oss_authorized(uri).await.unwrap();
-    let reference = reopened
-        .manifest()
-        .column_manifests
-        .iter()
-        .find(|reference| {
-            reference.field_ids.iter().any(|id| {
-                reopened
-                    .schema()
-                    .field_by_id(*id)
-                    .is_some_and(|field| field.name == "tl_red")
-            })
-        })
-        .unwrap();
-    assert_eq!(reference.base_id, Some(2));
+    let (definition, reference) = group_for_field(&reopened, "tl_red");
+    assert_eq!(definition.base_id, Some(2));
     assert_eq!(
         reference.has_indices,
         Some(true),
@@ -1813,20 +1859,8 @@ async fn group_manifest_owns_colocated_index() {
         "a moved group index must not also remain in the root index section"
     );
 
-    let moved_reference = reopened
-        .manifest()
-        .column_manifests
-        .iter()
-        .find(|reference| {
-            reference.field_ids.iter().any(|id| {
-                reopened
-                    .schema()
-                    .field_by_id(*id)
-                    .is_some_and(|field| field.name == "tl_red")
-            })
-        })
-        .unwrap();
-    assert_eq!(moved_reference.base_id, Some(1));
+    let (moved_definition, moved_reference) = group_for_field(&reopened, "tl_red");
+    assert_eq!(moved_definition.base_id, Some(1));
     let (group_store, group_path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
         &reopened.table_state.base,
@@ -2751,17 +2785,7 @@ async fn w1_greenfield_multibucket_benchmark() {
         W1G_BASE_COLUMNS, W1G_FRAGMENTS, W1G_BATCHES, W1G_COLUMNS_PER_BATCH
     );
 
-    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-        .manifest()
-        .column_manifests
-        .iter()
-        .map(|reference| {
-            (
-                reference.group_id,
-                (reference.field_ids.clone(), reference.manifest_path.clone()),
-            )
-        })
-        .collect();
+    let mut previous_refs = group_versions(&dataset);
     let mut previous_base_counts = [(0usize, 0u64); 2];
 
     for batch_idx in 0..W1G_BATCHES {
@@ -2844,17 +2868,7 @@ async fn w1_greenfield_multibucket_benchmark() {
         );
         previous_base_counts = after_objects;
 
-        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-            .manifest()
-            .column_manifests
-            .iter()
-            .map(|reference| {
-                (
-                    reference.group_id,
-                    (reference.field_ids.clone(), reference.manifest_path.clone()),
-                )
-            })
-            .collect();
+        let after_refs = group_versions(&dataset);
         for (group_id, (fields, path)) in &previous_refs {
             assert_eq!(
                 after_refs.get(group_id),
@@ -2870,8 +2884,13 @@ async fn w1_greenfield_multibucket_benchmark() {
             .collect();
         assert_eq!(new_groups.len(), 1, "one new group per batch");
         let new_ref = new_groups[0];
-        assert_eq!(new_ref.base_id, Some(target_base));
-        assert_eq!(new_ref.field_ids.len(), W1G_COLUMNS_PER_BATCH);
+        let new_definition = dataset
+            .manifest()
+            .group_by_id(new_ref.group_id)
+            .unwrap()
+            .expect("new reference has a definition");
+        assert_eq!(new_definition.base_id, Some(target_base));
+        assert_eq!(new_definition.field_ids.len(), W1G_COLUMNS_PER_BATCH);
         previous_refs = after_refs;
 
         let version = dataset.versions().await.unwrap().pop().unwrap();
@@ -3053,17 +3072,7 @@ async fn w1_batch_refresh_benchmark() {
         W1_BASE_COLUMNS, W1_INITIAL_LABELS, W1_FRAGMENTS, W1_BATCHES, W1_COLUMNS_PER_BATCH
     );
 
-    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-        .manifest()
-        .column_manifests
-        .iter()
-        .map(|reference| {
-            (
-                reference.group_id,
-                (reference.field_ids.clone(), reference.manifest_path.clone()),
-            )
-        })
-        .collect();
+    let mut previous_refs = group_versions(&dataset);
     let mut previous_base_objects = 0usize;
 
     for batch_idx in 0..W1_BATCHES {
@@ -3116,17 +3125,7 @@ async fn w1_batch_refresh_benchmark() {
         );
         previous_base_objects = base1_objects.0;
 
-        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-            .manifest()
-            .column_manifests
-            .iter()
-            .map(|reference| {
-                (
-                    reference.group_id,
-                    (reference.field_ids.clone(), reference.manifest_path.clone()),
-                )
-            })
-            .collect();
+        let after_refs = group_versions(&dataset);
         for (group_id, (fields, path)) in &previous_refs {
             assert_eq!(
                 after_refs.get(group_id),
@@ -3141,8 +3140,13 @@ async fn w1_batch_refresh_benchmark() {
             .filter(|reference| !previous_refs.contains_key(&reference.group_id))
             .collect();
         assert_eq!(new_groups.len(), 1, "one new group per batch");
-        assert_eq!(new_groups[0].base_id, Some(1));
-        assert_eq!(new_groups[0].field_ids.len(), W1_COLUMNS_PER_BATCH);
+        let new_definition = dataset
+            .manifest()
+            .group_by_id(new_groups[0].group_id)
+            .unwrap()
+            .expect("new reference has a definition");
+        assert_eq!(new_definition.base_id, Some(1));
+        assert_eq!(new_definition.field_ids.len(), W1_COLUMNS_PER_BATCH);
         previous_refs = after_refs;
 
         let version = dataset.versions().await.unwrap().pop().unwrap();
@@ -3726,17 +3730,7 @@ async fn oss_multibucket_benchmark() {
         "OSS_MB create root={root_uri} base1={base1_path} base2={base2_path} \
          base_columns=64 fragments=16 batches=4 columns_per_batch=16 create_ms={create_ms:.1}"
     );
-    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-        .manifest()
-        .column_manifests
-        .iter()
-        .map(|reference| {
-            (
-                reference.group_id,
-                (reference.field_ids.clone(), reference.manifest_path.clone()),
-            )
-        })
-        .collect();
+    let mut previous_refs = group_versions(&dataset);
 
     for batch_idx in 0..4usize {
         let target_base = if batch_idx % 2 == 0 { 1 } else { 2 };
@@ -3794,17 +3788,7 @@ async fn oss_multibucket_benchmark() {
         assert!(target_write_bytes > 0);
         assert_eq!(other_write_bytes, 0);
 
-        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
-            .manifest()
-            .column_manifests
-            .iter()
-            .map(|reference| {
-                (
-                    reference.group_id,
-                    (reference.field_ids.clone(), reference.manifest_path.clone()),
-                )
-            })
-            .collect();
+        let after_refs = group_versions(&dataset);
         for (group_id, (fields, path)) in &previous_refs {
             assert_eq!(
                 after_refs.get(group_id),
@@ -3819,8 +3803,13 @@ async fn oss_multibucket_benchmark() {
             .filter(|reference| !previous_refs.contains_key(&reference.group_id))
             .collect();
         assert_eq!(new_groups.len(), 1);
-        assert_eq!(new_groups[0].base_id, Some(target_base));
-        assert_eq!(new_groups[0].field_ids.len(), 16);
+        let new_definition = dataset
+            .manifest()
+            .group_by_id(new_groups[0].group_id)
+            .unwrap()
+            .expect("new reference has a definition");
+        assert_eq!(new_definition.base_id, Some(target_base));
+        assert_eq!(new_definition.field_ids.len(), 16);
         previous_refs = after_refs;
         println!(
             "OSS_MB batch={batch_idx} target_base={target_base} add_ms={add_ms:.1} \
@@ -4200,9 +4189,9 @@ async fn w5_history_update_benchmark() {
     assert!(
         grouped
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|reference| reference.base_id.is_some())
+            .all(|definition| definition.base_id.is_some())
     );
     let historical = grouped.checkout_version(old_version).await.unwrap();
     assert_eq!(
@@ -4212,9 +4201,9 @@ async fn w5_history_update_benchmark() {
     assert!(
         historical
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|reference| reference.base_id.is_none())
+            .all(|definition| definition.base_id.is_none())
     );
     let base1_after = local_object_audit(base1.path());
     let base2_after = local_object_audit(base2.path());
@@ -4413,9 +4402,12 @@ async fn append_and_compaction_write_grouped_fragments() {
             assert!(
                 dataset
                     .manifest()
-                    .column_manifests
+                    .column_groups
                     .iter()
-                    .any(|reference| tops.iter().all(|field| reference.field_ids.contains(field))),
+                    .any(|definition| {
+                        tops.iter()
+                            .all(|field| definition.field_ids.contains(field))
+                    }),
                 "file {:?} spans column groups",
                 file.path
             );
@@ -4533,7 +4525,7 @@ async fn compaction_regroups_rewritten_fragments() {
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "col_3").await, expected);
-    let refs = &reopened.manifest().column_manifests;
+    let definitions = &reopened.manifest().column_groups;
     let total_files: usize = reopened
         .manifest()
         .fragments
@@ -4541,13 +4533,13 @@ async fn compaction_regroups_rewritten_fragments() {
         .map(|fragment| fragment.files.len())
         .sum();
     println!(
-        "COLUMN_GROUP_COMPACT refs_after={} files={total_files}",
-        refs.len()
+        "COLUMN_GROUP_COMPACT groups_after={} files={total_files}",
+        definitions.len()
     );
     // Compaction rewrote every column into one file; the automatic regroup
     // must have split it again instead of dropping the column-group layout.
-    assert!(!refs.is_empty());
-    assert!(total_files >= refs.len());
+    assert!(!definitions.is_empty());
+    assert!(total_files >= definitions.len());
     assert!(
         reopened
             .manifest()
@@ -4558,12 +4550,12 @@ async fn compaction_regroups_rewritten_fragments() {
     );
     for fragment in reopened.manifest().fragments.iter() {
         for file in &fragment.files {
-            let matching = refs
+            let matching = definitions
                 .iter()
-                .filter(|reference| {
+                .filter(|definition| {
                     file.fields
                         .iter()
-                        .all(|field| reference.field_ids.contains(field))
+                        .all(|field| definition.field_ids.contains(field))
                 })
                 .count();
             assert_eq!(matching, 1, "file should belong to exactly one group");
@@ -4579,9 +4571,9 @@ async fn compact_files_consolidates_files_within_a_column_group() {
     let expected = single_column_values(&dataset, "label_17").await;
     let groups_before: Vec<Vec<i32>> = dataset
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .map(|reference| reference.field_ids.clone())
+        .map(|definition| definition.field_ids.clone())
         .collect();
     let files_before = dataset
         .manifest()
@@ -4662,9 +4654,9 @@ async fn compact_files_consolidates_files_within_a_column_group() {
     );
     let groups_after: Vec<Vec<i32>> = dataset
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .map(|reference| reference.field_ids.clone())
+        .map(|definition| definition.field_ids.clone())
         .collect();
     assert_eq!(
         groups_before, groups_after,
@@ -4731,9 +4723,9 @@ async fn regroup_splits_oversized_base_group() {
     let mut dataset = build_sized(uri, true, 16, 16, FRAGMENTS).await;
     let before = dataset
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .map(|reference| reference.field_ids.len())
+        .map(|definition| definition.field_ids.len())
         .collect::<Vec<_>>();
     let values = single_column_values(&dataset, "col_15").await;
 
@@ -4745,18 +4737,18 @@ async fn regroup_splits_oversized_base_group() {
         metrics.files_removed,
         dataset
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .map(|reference| reference.field_ids.len())
+            .map(|definition| definition.field_ids.len())
             .collect::<Vec<_>>()
     );
     assert!(before.iter().any(|size| *size > 8));
     assert!(
         dataset
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|reference| reference.field_ids.len() <= 8)
+            .all(|definition| definition.field_ids.len() <= 8)
     );
 
     let reopened = Dataset::open(uri).await.unwrap();
@@ -4901,10 +4893,10 @@ async fn batch_add_columns_writes_one_file_per_group() {
         .await
         .unwrap();
 
-    let refs = dataset.manifest().column_manifests.clone();
-    assert_eq!(refs.len(), 3, "base group plus two batch groups");
-    for reference in &refs {
-        assert_eq!(reference.field_ids.len(), 8);
+    let definitions = dataset.manifest().column_groups.clone();
+    assert_eq!(definitions.len(), 3, "base group plus two batch groups");
+    for definition in &definitions {
+        assert_eq!(definition.field_ids.len(), 8);
     }
 
     // The sixteen new columns span two groups. A single file would span both
@@ -4916,12 +4908,12 @@ async fn batch_add_columns_writes_one_file_per_group() {
         "one base file plus one file per batch group"
     );
     for file in &fragment.files {
-        let matching = refs
+        let matching = definitions
             .iter()
-            .filter(|reference| {
+            .filter(|definition| {
                 file.fields
                     .iter()
-                    .all(|field| reference.field_ids.contains(field))
+                    .all(|field| definition.field_ids.contains(field))
             })
             .count();
         assert_eq!(matching, 1, "each file must belong to exactly one group");
@@ -4979,9 +4971,9 @@ async fn create_dataset_derives_column_group_pack_size() {
     assert!(
         dataset
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|group| group.field_ids.len() <= 8)
+            .all(|definition| definition.field_ids.len() <= 8)
     );
 
     let fixed_dir = tempfile::tempdir().unwrap();
@@ -5271,9 +5263,9 @@ async fn create_with_nested_schema_groups_the_nested_columns() {
 
     // Every top-level field, nested ones included, belongs to exactly one group.
     let mut grouped: Vec<i32> = manifest
-        .column_manifests
+        .column_groups
         .iter()
-        .flat_map(|reference| reference.field_ids.iter().copied())
+        .flat_map(|definition| definition.field_ids.iter().copied())
         .collect();
     grouped.sort_unstable();
     let mut top_level: Vec<i32> = reopened
@@ -5286,9 +5278,9 @@ async fn create_with_nested_schema_groups_the_nested_columns() {
     assert_eq!(grouped, top_level);
     assert!(
         manifest
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|reference| reference.field_ids.len() <= 2),
+            .all(|definition| definition.field_ids.len() <= 2),
         "the fixed width should cap each group"
     );
 
@@ -5466,9 +5458,9 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
     let widest = |dataset: &Dataset| {
         dataset
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .map(|reference| reference.field_ids.len())
+            .map(|definition| definition.field_ids.len())
             .max()
             .unwrap_or(0)
     };
@@ -5550,9 +5542,9 @@ async fn all_null_columns_get_a_group_before_schema_sharding() {
     let null_field = reopened.schema().field("nn").expect("null column").id;
     let grouped: HashSet<i32> = reopened
         .manifest()
-        .column_manifests
+        .column_groups
         .iter()
-        .flat_map(|reference| reference.field_ids.iter().copied())
+        .flat_map(|definition| definition.field_ids.iter().copied())
         .collect();
     assert!(
         grouped.contains(&null_field),
@@ -5599,9 +5591,9 @@ async fn delete_and_drop_on_grouped_dataset_keep_refs() {
     assert!(
         reopened
             .manifest()
-            .column_manifests
+            .column_groups
             .iter()
-            .all(|reference| !reference.field_ids.contains(&label_field))
+            .all(|definition| !definition.field_ids.contains(&label_field))
     );
     assert_eq!(single_column_values(&reopened, "label_17").await, values);
 }
@@ -6571,10 +6563,10 @@ async fn manual_multifile_fragment_can_be_committed() {
     let batch = RecordBatch::try_new(full_schema.clone(), columns).unwrap();
 
     let mut files = Vec::new();
-    for (group_idx, reference) in dataset.manifest().column_manifests.iter().enumerate() {
-        let group_schema = dataset.schema().project_by_ids(&reference.field_ids, true);
+    for (group_idx, definition) in dataset.manifest().column_groups.iter().enumerate() {
+        let group_schema = dataset.schema().project_by_ids(&definition.field_ids, true);
         let arrow_schema = Arc::new(ArrowSchema::from(&group_schema));
-        let arrays = reference
+        let arrays = definition
             .field_ids
             .iter()
             .map(|field_id| {
@@ -6608,8 +6600,8 @@ async fn manual_multifile_fragment_can_be_committed() {
         let summary = writer.finish().await.unwrap();
 
         let mut data_file = DataFile::new_unstarted(relative, ConcreteFileVersion::V2_1);
-        data_file.fields = reference.field_ids.clone().into();
-        data_file.column_indices = (0..reference.field_ids.len() as i32)
+        data_file.fields = definition.field_ids.clone().into();
+        data_file.column_indices = (0..definition.field_ids.len() as i32)
             .collect::<Vec<_>>()
             .into();
         data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
@@ -6803,30 +6795,14 @@ async fn add_columns_creates_multiple_groups_atomically() {
         "the new groups carry no indices yet"
     );
 
-    let reference_for = |name: &str| {
-        dataset
-            .manifest()
-            .column_manifests
-            .iter()
-            .find(|reference| {
-                reference.field_ids.iter().any(|id| {
-                    dataset
-                        .schema()
-                        .field_by_id(*id)
-                        .is_some_and(|field| field.name == name)
-                })
-            })
-            .unwrap()
-            .clone()
-    };
     for (name, expected_base) in [("tl_red", 1), ("rain", 2)] {
-        let reference = reference_for(name);
-        assert_eq!(reference.base_id, Some(expected_base), "{name} base");
+        let (definition, reference) = group_for_field(&dataset, name);
+        assert_eq!(definition.base_id, Some(expected_base), "{name} base");
         let (store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
             &dataset.manifest,
-            &reference,
+            reference,
         )
         .await
         .unwrap();
@@ -7110,20 +7086,8 @@ async fn append_without_base_id_stays_on_the_group_base() {
         .await
         .unwrap();
 
-    let reference = dataset
-        .manifest()
-        .column_manifests
-        .iter()
-        .find(|reference| {
-            reference.field_ids.iter().any(|id| {
-                dataset
-                    .schema()
-                    .field_by_id(*id)
-                    .is_some_and(|field| field.name == "tl_yellow")
-            })
-        })
-        .unwrap();
-    assert_eq!(reference.base_id, Some(2));
+    let (definition, reference) = group_for_field(&dataset, "tl_yellow");
+    assert_eq!(definition.base_id, Some(2));
     let (store, path) = crate::dataset::group_manifest_location(
         dataset.table_state.object_store.as_ref(),
         &dataset.table_state.base,
@@ -7331,20 +7295,8 @@ async fn compact_preserves_groups_on_multiple_bases() {
     .unwrap();
 
     for (name, column, expected_base) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
-        let reference = dataset
-            .manifest()
-            .column_manifests
-            .iter()
-            .find(|reference| {
-                reference.field_ids.iter().any(|id| {
-                    dataset
-                        .schema()
-                        .field_by_id(*id)
-                        .is_some_and(|field| field.name == column)
-                })
-            })
-            .unwrap();
-        assert_eq!(reference.base_id, Some(expected_base), "{name} moved base");
+        let (definition, reference) = group_for_field(&dataset, column);
+        assert_eq!(definition.base_id, Some(expected_base), "{name} moved base");
         let (store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
@@ -7728,7 +7680,10 @@ async fn mb_e15_historical_etl_100_labels() {
             .iter()
             .find(|reference| reference.group_id == info.group_id)
             .unwrap();
-        assert_eq!(reference.base_id, expected_base);
+        assert_eq!(
+            reopened.manifest().group_base_id(info.group_id).unwrap(),
+            expected_base
+        );
         let (store, path) = crate::dataset::group_manifest_location(
             reopened.table_state.object_store.as_ref(),
             &reopened.table_state.base,
@@ -7968,20 +7923,8 @@ async fn create_index_builder_base_id_routes_to_group_base() {
         .unwrap();
 
     let reopened = Dataset::open(uri).await.unwrap();
-    let reference = reopened
-        .manifest()
-        .column_manifests
-        .iter()
-        .find(|reference| {
-            reference.field_ids.iter().any(|id| {
-                reopened
-                    .schema()
-                    .field_by_id(*id)
-                    .is_some_and(|field| field.name == "tl_red")
-            })
-        })
-        .unwrap();
-    assert_eq!(reference.base_id, Some(1));
+    let (definition, reference) = group_for_field(&reopened, "tl_red");
+    assert_eq!(definition.base_id, Some(1));
     assert_eq!(reference.has_indices, Some(true));
     let (store, path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
@@ -8545,12 +8488,18 @@ async fn compaction_remap_preserves_base_group_owned_index() {
         "the remapped segment must not be written under the dataset root"
     );
 
+    let definition = reopened
+        .manifest()
+        .column_groups
+        .iter()
+        .find(|definition| definition.base_id == Some(1))
+        .expect("the group stays on base 1");
     let reference = reopened
         .manifest()
         .column_manifests
         .iter()
-        .find(|reference| reference.base_id == Some(1))
-        .expect("the group stays on base 1");
+        .find(|reference| reference.group_id == definition.group_id)
+        .expect("every definition has a reference");
     let (store, path) = reopened
         .table_view()
         .group_manifest_location(reference)
@@ -8647,21 +8596,9 @@ async fn composite_drop_index_does_not_revive_group_owned_index() {
     assert_eq!(metadata.base_id, Some(2));
 
     let before = open_oss_authorized(uri).await.unwrap();
-    let group_ref = before
-        .manifest()
-        .column_manifests
-        .iter()
-        .find(|reference| {
-            reference.field_ids.iter().any(|id| {
-                before
-                    .schema()
-                    .field_by_id(*id)
-                    .is_some_and(|field| field.name == "tl_red")
-            })
-        })
-        .unwrap()
-        .clone();
-    assert_eq!(group_ref.base_id, Some(2));
+    let (group_def, group_ref) = group_for_field(&before, "tl_red");
+    assert_eq!(group_def.base_id, Some(2));
+    let group_ref = group_ref.clone();
     assert_eq!(
         group_ref.has_indices,
         Some(true),
@@ -8740,8 +8677,8 @@ async fn composite_drop_index_does_not_revive_group_owned_index() {
 }
 
 /// The persisted definitions are the authoritative group state: identity,
-/// members and data base come from `Manifest.column_groups`, not from the
-/// temporary `ColumnManifestRef` fields, and write-path changes (naming) update
+/// members and data base come from `Manifest.column_groups`, while the
+/// references are only storage pointers, and write-path changes (naming) update
 /// the definitions rather than only the legacy field metadata.
 #[tokio::test]
 async fn definitions_are_authoritative_for_group_state() {
@@ -8772,8 +8709,8 @@ async fn definitions_are_authoritative_for_group_state() {
                 .iter()
                 .find(|reference| reference.group_id == definition.group_id)
                 .unwrap();
-            assert_eq!(reference.field_ids, definition.field_ids);
-            assert_eq!(reference.base_id, definition.base_id);
+            assert_eq!(reference.group_id, definition.group_id);
+            assert!(!reference.manifest_path.is_empty());
         }
         manifest.column_groups.clone()
     };

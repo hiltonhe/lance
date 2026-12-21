@@ -162,7 +162,7 @@ fn planned_write_groups(
         } else {
             // Keep the persisted layout: appends and rewrites add files to the
             // groups the table already has. Membership comes from the
-            // authoritative definitions, not the temporary ref fields.
+            // authoritative definitions; the references carry no membership.
             let definitions = dataset.manifest.effective_column_groups()?;
             let groups = definitions
                 .iter()
@@ -1870,10 +1870,11 @@ mod tests {
                 let tops = lance_table::format::file_top_level_fields(file, &owners)
                     .expect("files only cover schema fields");
                 let matching_groups = manifest
-                    .column_manifests
+                    .column_groups
                     .iter()
-                    .filter(|reference| {
-                        tops.iter().all(|field| reference.field_ids.contains(field))
+                    .filter(|definition| {
+                        tops.iter()
+                            .all(|field| definition.field_ids.contains(field))
                     })
                     .count();
                 assert_eq!(matching_groups, 1, "file {} spans groups", file.path);

@@ -1620,9 +1620,9 @@ fn ensure_index_base_matches_group(
 ) -> Result<()> {
     dataset.ensure_writable_group_base(target_base)?;
     // Group membership and base come from the authoritative definitions; the
-    // temporary ref fields are not consulted. TODO(column-group B): WP6
-    // replaces this field-subset inference with the explicit
-    // `column_group_id` owner on the index metadata.
+    // references are pointers only. TODO(column-group B): WP6 replaces this
+    // field-subset inference with the explicit `column_group_id` owner on the
+    // index metadata.
     for definition in dataset.manifest.effective_column_groups()? {
         if field_ids
             .iter()

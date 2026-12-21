@@ -396,8 +396,7 @@ async fn resolve_group_manifest_location(
 ) -> Result<(Arc<ObjectStore>, Path)> {
     // The definition owns the group's data base; the reference only names the
     // object path/size relative to that base's root. A reference without a
-    // definition is refused rather than read from the root (refs-only legacy
-    // manifests synthesize definitions from the refs).
+    // definition is refused rather than read from the root.
     match manifest.group_base_id(reference.group_id)? {
         Some(base_id) => {
             let (store, base_dir) = resolver
@@ -1737,18 +1736,28 @@ mod test {
 
         let index_uuid = uuid::Uuid::new_v4();
         let mut groups = Vec::with_capacity(split.groups.len());
+        let group_bases: HashMap<u32, Option<u32>> = split
+            .root
+            .column_groups
+            .iter()
+            .map(|definition| (definition.group_id, definition.base_id))
+            .collect();
         for (reference, group) in split
             .root
             .column_manifests
             .iter_mut()
             .zip(split.groups.iter_mut())
         {
-            let base_dir = match reference.base_id {
+            let base_id = group_bases
+                .get(&reference.group_id)
+                .copied()
+                .expect("every group reference has a definition");
+            let base_dir = match base_id {
                 Some(7) => external_base.clone(),
                 None => dataset_base.clone(),
                 other => panic!("unexpected group base {other:?}"),
             };
-            if reference.base_id == Some(7) {
+            if base_id == Some(7) {
                 group.indices.push(IndexMetadata {
                     uuid: index_uuid,
                     name: "idx_b".to_string(),
@@ -1828,14 +1837,13 @@ mod test {
             .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
 
-        // A legacy refs-only root (no definitions) still resolves each group
-        // object on its registered base through the transitional fallback; the
-        // definition synthesized from the ref carries the base.
+        // A legacy refs-only root (no definitions) is rejected: the reference
+        // is only a storage pointer and carries no members or base.
         let mut legacy_root = split.root.clone();
         legacy_root.column_groups.clear();
         let legacy_path = Path::from("dataset/_versions/0.manifest");
         write_manifest_file(&store, &legacy_path, &mut legacy_root).await;
-        let legacy = read_manifest_with_groups_on_bases(
+        let error = read_manifest_with_groups_on_bases(
             &store,
             &legacy_path,
             &dataset_base,
@@ -1843,10 +1851,12 @@ mod test {
             &resolver,
         )
         .await
-        .unwrap();
-        assert!(legacy.manifest.column_groups.is_empty());
-        assert_eq!(legacy.groups.len(), 2);
-        assert_eq!(legacy.group_indices.len(), 1);
-        assert_eq!(legacy.group_indices[0].base_id, Some(7));
+        .err()
+        .expect("a refs-only root must be rejected");
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("without column-group definitions"),
+            "{error}"
+        );
     }
 }

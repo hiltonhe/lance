@@ -1162,9 +1162,9 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
         ));
     }
     // Definitions are authoritative for group identity, membership and data
-    // base: when present they must match the refs one-to-one and be covered by
-    // the high-water mark. Definitions without refs are invalid; refs without
-    // definitions stay readable for the legacy 7A migration window.
+    // base: when present they must point one-to-one at the refs and be covered
+    // by the high-water mark. Definitions without refs are invalid, and refs
+    // without definitions are invalid as well: a ref carries only a pointer.
     crate::format::column_group::validate_column_group_state(manifest)?;
     if has_refs {
         for reference in &manifest.column_manifests {
@@ -1173,25 +1173,6 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
                     "column group {} has no manifest path",
                     reference.group_id
                 )));
-            }
-        }
-        // A sharded root has no field definitions yet, and a projection-scoped
-        // manifest has only a subset of them; both skip this check and let
-        // `reassemble_column_groups` validate the refs against the full schema.
-        let sharded = layout_reader
-            && (manifest.schema.fields.is_empty() || !manifest.schema_directory.is_empty());
-        if !sharded {
-            if has_definitions {
-                crate::format::column_manifest::validate_ref_pointers(
-                    &manifest.column_manifests,
-                )?;
-            } else {
-                // TODO(column-group B): transitional refs-only validation;
-                // remove with the temporary ref fields in WP2b-3.
-                crate::format::column_manifest::validate_refs(
-                    &manifest.schema,
-                    &manifest.column_manifests,
-                )?;
             }
         }
     }
@@ -2424,10 +2405,13 @@ mod tests {
 
     #[test]
     fn test_column_group_layout_is_derived_paired_and_sticky() {
+        use crate::format::ColumnGroupDefinition;
+
         // A table with group refs derives the layout flag in both words.
         let mut manifest = empty_manifest();
-        manifest.column_manifests =
-            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        manifest.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
+        manifest.max_column_group_id = Some(0);
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(manifest.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
         assert_ne!(manifest.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
@@ -2436,8 +2420,9 @@ mod tests {
 
         // A sharded schema directory is column-group state as well.
         let mut sharded = empty_manifest();
-        sharded.column_manifests =
-            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        sharded.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        sharded.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
+        sharded.max_column_group_id = Some(0);
         sharded.schema_directory = vec![("i".to_string(), 0)];
         apply_feature_flags(&mut sharded, false, false).unwrap();
         assert_ne!(sharded.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
@@ -2449,10 +2434,12 @@ mod tests {
         // all-spanning fallback or a restore onto a pre-group snapshot) leaves
         // a legal empty B layout instead of downgrading the table to L0.
         manifest.column_manifests.clear();
+        manifest.column_groups.clear();
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(manifest.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
         assert_ne!(manifest.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
         assert!(manifest.column_manifests.is_empty());
+        assert!(manifest.column_groups.is_empty());
         ensure_can_read_manifest(&manifest).unwrap();
         ensure_can_write_manifest(&manifest).unwrap();
 
@@ -2467,9 +2454,12 @@ mod tests {
 
     #[test]
     fn test_column_group_layout_is_sticky_across_restore_and_derivation() {
+        use crate::format::ColumnGroupDefinition;
+
         let mut source = empty_manifest();
-        source.column_manifests =
-            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        source.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        source.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
+        source.max_column_group_id = Some(0);
         apply_feature_flags(&mut source, false, false).unwrap();
         assert_ne!(source.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
 
@@ -2518,6 +2508,8 @@ mod tests {
 
     #[test]
     fn test_column_group_layout_rejects_half_set_and_old_layouts() {
+        use crate::format::ColumnGroupDefinition;
+
         // Half-set layout: paired validation refuses it with a clear message.
         for (reader, writer) in [(FLAG_COLUMN_GROUP_LAYOUT, 0), (0, FLAG_COLUMN_GROUP_LAYOUT)] {
             let mut manifest = empty_manifest();
@@ -2539,8 +2531,11 @@ mod tests {
             for with_refs in [false, true] {
                 let mut manifest = empty_manifest();
                 if with_refs {
+                    manifest.column_groups =
+                        vec![ColumnGroupDefinition::anonymous(0, vec![0])];
                     manifest.column_manifests =
-                        vec![column_group_ref(0, &[0], "_column_manifests/00/a.manifest")];
+                        vec![column_group_ref(0, "_column_manifests/00/a.manifest")];
+                    manifest.max_column_group_id = Some(0);
                 }
                 manifest.reader_feature_flags = flags;
                 manifest.writer_feature_flags = flags;
@@ -2561,8 +2556,11 @@ mod tests {
             for with_refs in [false, true] {
                 let mut manifest = empty_manifest();
                 if with_refs {
+                    manifest.column_groups =
+                        vec![ColumnGroupDefinition::anonymous(0, vec![0])];
                     manifest.column_manifests =
-                        vec![column_group_ref(0, &[0], "_column_manifests/00/a.manifest")];
+                        vec![column_group_ref(0, "_column_manifests/00/a.manifest")];
+                    manifest.max_column_group_id = Some(0);
                 }
                 manifest.reader_feature_flags = flags;
                 manifest.writer_feature_flags = flags;
@@ -2616,6 +2614,8 @@ mod tests {
 
     #[test]
     fn column_group_layout_and_refs_must_agree() {
+        use crate::format::ColumnGroupDefinition;
+
         // Layout-only (sticky flag, no refs) is a legal empty B layout.
         let mut empty_layout = empty_manifest();
         empty_layout.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
@@ -2627,7 +2627,7 @@ mod tests {
         // Refs without the layout flag are invalid: a reader could otherwise
         // miss group-owned files. Half-set layout is refused as well.
         let mut manifest = empty_manifest();
-        manifest.column_manifests = vec![column_group_ref(0, &[0], "_column_manifests/x.manifest")];
+        manifest.column_manifests = vec![column_group_ref(0, "_column_manifests/x.manifest")];
         let error = validate_column_group_manifest(&manifest).unwrap_err();
         assert!(
             error.to_string().contains("FLAG_COLUMN_GROUP_LAYOUT"),
@@ -2638,6 +2638,8 @@ mod tests {
 
         manifest.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
         manifest.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        manifest.max_column_group_id = Some(0);
         validate_column_group_manifest(&manifest).unwrap();
         ensure_can_read_manifest(&manifest).unwrap();
         ensure_can_write_manifest(&manifest).unwrap();
@@ -2662,8 +2664,9 @@ mod tests {
         // validation against the root schema, which is empty on the wire.
         let mut sharded = empty_manifest();
         sharded.schema_directory = vec![("i".to_string(), 0)];
-        sharded.column_manifests =
-            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        sharded.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        sharded.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
+        sharded.max_column_group_id = Some(0);
         sharded.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
         sharded.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
         validate_column_group_manifest(&sharded).unwrap();
@@ -2712,8 +2715,7 @@ mod tests {
         // A complete definitions/refs/high-water state is accepted.
         let mut grouped = empty_lb.clone();
         grouped.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
-        grouped.column_manifests =
-            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        grouped.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
         ensure_can_read_manifest(&grouped).unwrap();
         ensure_can_write_manifest(&grouped).unwrap();
 
@@ -2735,21 +2737,40 @@ mod tests {
                 .contains("definitions without column-manifest references"),
             "{error}"
         );
-        let mut wrong_fields = grouped.clone();
-        wrong_fields.column_manifests[0].field_ids = vec![0, 1];
-        let error = ensure_can_read_manifest(&wrong_fields).unwrap_err();
-        assert!(error.to_string().contains("field ids"), "{error}");
-        let mut wrong_base = grouped.clone();
-        wrong_base.column_manifests[0].base_id = Some(2);
-        let error = ensure_can_read_manifest(&wrong_base).unwrap_err();
-        assert!(error.to_string().contains("uses base"), "{error}");
+        // A reference whose group_id does not match any definition is refused.
+        let mut wrong_ref = grouped.clone();
+        wrong_ref.column_manifests[0].group_id = 1;
+        let error = ensure_can_read_manifest(&wrong_ref).unwrap_err();
+        assert!(
+            error.to_string().contains("has no column-manifest reference"),
+            "{error}"
+        );
+        // Duplicate reference ids are refused by the pointer validation.
+        let mut duplicate_ref = grouped.clone();
+        duplicate_ref
+            .column_manifests
+            .push(column_group_ref(0, "_column_manifests/ab/y.manifest"));
+        let error = ensure_can_read_manifest(&duplicate_ref).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate column group id 0"),
+            "{error}"
+        );
+        // References without definitions are refused rather than synthesized
+        // from legacy ref fields that no longer exist.
+        let mut refs_only = grouped.clone();
+        refs_only.column_groups.clear();
+        let error = ensure_can_read_manifest(&refs_only).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("without column-group definitions"),
+            "{error}"
+        );
 
-        // The mark must cover the definition ids, not only the legacy refs.
+        // The mark must cover every definition id.
         let mut low_mark = empty_lb;
         low_mark.max_column_group_id = Some(4);
         low_mark.column_groups = vec![ColumnGroupDefinition::anonymous(5, vec![0])];
-        low_mark.column_manifests =
-            vec![column_group_ref(5, &[0], "_column_manifests/ab/y.manifest")];
+        low_mark.column_manifests = vec![column_group_ref(5, "_column_manifests/ab/y.manifest")];
         let error = ensure_can_read_manifest(&low_mark).unwrap_err();
         assert!(
             error.to_string().contains("below the highest group id 5"),
@@ -3249,12 +3270,10 @@ mod tests {
         )
     }
 
-    fn column_group_ref(group_id: u32, field_ids: &[i32], path: &str) -> ColumnManifestRef {
+    fn column_group_ref(group_id: u32, path: &str) -> ColumnManifestRef {
         ColumnManifestRef {
             group_id,
-            field_ids: field_ids.to_vec(),
             manifest_path: path.to_string(),
-            base_id: None,
             manifest_size: Some(1),
             has_indices: None,
         }

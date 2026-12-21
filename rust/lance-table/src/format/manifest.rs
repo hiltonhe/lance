@@ -1537,10 +1537,10 @@ impl TryFrom<pb::Manifest> for Manifest {
 
         let schema = Schema::try_from(fields_with_meta)?;
         // The definitions are the authoritative group state; each definition
-        // validates itself in its `TryFrom`. Cross-definition rules and the
-        // definitions' match with the refs and the high-water mark are checked
-        // here once the full message is available. A sharded root has no schema
-        // yet, so its member ids are checked after reassembly.
+        // validates itself in its `TryFrom`. Cross-definition rules, the
+        // pointer one-to-one match with the refs and the high-water mark are
+        // checked here once the full message is available. A sharded root has
+        // no schema yet, so its member ids are checked after reassembly.
         let column_groups = p
             .column_groups
             .into_iter()
@@ -1562,13 +1562,6 @@ impl TryFrom<pb::Manifest> for Manifest {
         // assembly.
         if !shard_schema {
             super::column_group::validate_definitions_against_schema(&schema, &column_groups)?;
-            if column_groups.is_empty() {
-                // TODO(column-group B): transitional refs-only validation;
-                // remove with the temporary ref fields in WP2b-3.
-                super::column_manifest::validate_refs(&schema, &column_manifests)?;
-            } else {
-                super::column_manifest::validate_ref_pointers(&column_manifests)?;
-            }
         }
 
         Ok(Self {
@@ -2919,14 +2912,14 @@ mod tests {
             DataStorageFormat::default(),
             HashMap::new(),
         );
+        manifest.column_groups = vec![crate::format::ColumnGroupDefinition::anonymous(0, vec![0])];
         manifest.column_manifests = vec![crate::format::ColumnManifestRef {
             group_id: 0,
-            field_ids: vec![0],
             manifest_path: "_column_manifests/00/a.manifest".to_string(),
-            base_id: None,
             manifest_size: None,
             has_indices: None,
         }];
+        manifest.max_column_group_id = Some(0);
         manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
         manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
 
@@ -2937,16 +2930,22 @@ mod tests {
         // refs, no directory) must not be downgraded to L0.
         let mut empty_layout = manifest.clone();
         empty_layout.column_manifests.clear();
+        empty_layout.column_groups.clear();
+        empty_layout.max_column_group_id = None;
         assert!(empty_layout.without_column_groups().is_err());
 
         // A half-set layout word is still group state and is refused too.
         let mut reader_only_layout = manifest.clone();
         reader_only_layout.column_manifests.clear();
+        reader_only_layout.column_groups.clear();
+        reader_only_layout.max_column_group_id = None;
         reader_only_layout.writer_feature_flags = 0;
         assert!(reader_only_layout.without_column_groups().is_err());
 
         let mut only_directory = manifest;
         only_directory.column_manifests.clear();
+        only_directory.column_groups.clear();
+        only_directory.max_column_group_id = None;
         only_directory.reader_feature_flags = 0;
         only_directory.writer_feature_flags = 0;
         only_directory.schema_directory = vec![("col_0".to_string(), 0)];
@@ -2977,14 +2976,14 @@ mod tests {
             crate::format::column_manifest::COLUMN_GROUPS_SHARD_SCHEMA_KEY.to_string(),
             "true".to_string(),
         );
+        manifest.column_groups = vec![crate::format::ColumnGroupDefinition::anonymous(0, vec![0])];
         manifest.column_manifests = vec![crate::format::ColumnManifestRef {
             group_id: 0,
-            field_ids: vec![0],
             manifest_path: "_column_manifests/00/a.manifest".to_string(),
-            base_id: None,
             manifest_size: Some(1),
             has_indices: Some(false),
         }];
+        manifest.max_column_group_id = Some(0);
         manifest.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
         manifest.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
 

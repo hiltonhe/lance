@@ -913,8 +913,7 @@ async fn publish_manifest(
             reference.manifest_path = path.to_string();
             // The object is unchanged only when the same group (identity,
             // members and data base) already had an object at this content
-            // address. Compare against the authoritative previous definition,
-            // not the temporary ref fields.
+            // address. Compare against the authoritative previous definition.
             let group_base = definition.base_id;
             let unchanged = manifest.group_by_id(group.group_id)?.is_some_and(
                 |previous_definition| {

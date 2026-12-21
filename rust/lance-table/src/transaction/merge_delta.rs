@@ -136,7 +136,7 @@ mod tests {
     use lance_file::version::ConcreteFileVersion;
 
     use super::*;
-    use crate::format::{ColumnManifestRef, DataFile, DataStorageFormat};
+    use crate::format::{ColumnGroupDefinition, ColumnManifestRef, DataFile, DataStorageFormat};
 
     fn schema(columns: usize) -> lance_core::datatypes::Schema {
         let fields = (0..columns)
@@ -170,14 +170,14 @@ mod tests {
             DataStorageFormat::default(),
             Default::default(),
         );
+        manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0, 1, 2, 3])];
         manifest.column_manifests = vec![ColumnManifestRef {
             group_id: 0,
-            field_ids: vec![0, 1, 2, 3],
             manifest_path: "_column_manifests/test.manifest".to_string(),
-            base_id: None,
             manifest_size: Some(1),
             has_indices: None,
         }];
+        manifest.max_column_group_id = Some(0);
         manifest
     }
 

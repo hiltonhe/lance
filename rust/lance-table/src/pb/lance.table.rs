@@ -1252,37 +1252,33 @@ impl ::prost::Name for ColumnGroupDefinition {
 }
 /// Reference from the root manifest to one column-group manifest.
 /// (Unstable; see the Column-Group Manifest specification.)
+///
+/// The reference is only a storage pointer. The `ColumnGroupDefinition` with
+/// the same `group_id` is the single authority for the group's members and
+/// data base; a reference carries neither.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ColumnManifestRef {
     /// Identifier of the group, matching the definition with this id.
-    #[prost(uint32, tag = "1")]
-    pub group_id: u32,
-    /// Deprecated (temporary): group membership lives on
-    /// `ColumnGroupDefinition.field_ids`, and the column-group layout does not
-    /// read or write this field. TODO: remove this field and reserve 2 once refs
-    /// are migrated to definitions.
-    #[deprecated]
-    #[prost(int32, repeated, tag = "2")]
-    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    ///
+    /// Optional on the wire because zero is a valid id: absence is corrupt and
+    /// means "not set", not zero. The earlier prototype used numbers 2
+    /// (`field_ids`) and 4 (`base_id`) for members and base; those are reserved
+    /// here and the layout neither writes nor reads them.
+    #[prost(uint32, optional, tag = "1")]
+    pub group_id: ::core::option::Option<u32>,
     /// Path of the group manifest relative to the base root of its group
     /// definition: the base named by `ColumnGroupDefinition.base_id`, or the
     /// dataset root when that is absent. For example
     /// "_column_manifests/ab/abcdef....manifest".
     #[prost(string, tag = "3")]
     pub manifest_path: ::prost::alloc::string::String,
-    /// Deprecated (temporary): the group's base lives on
-    /// `ColumnGroupDefinition.base_id`, and the column-group layout does not read
-    /// or write this field. TODO: remove this field and reserve 4 once refs are
-    /// migrated to definitions.
-    #[deprecated]
-    #[prost(uint32, optional, tag = "4")]
-    pub base_id: ::core::option::Option<u32>,
-    /// Size of the group manifest object in bytes, when known.
+    /// Size of the group manifest object in bytes, when known. Storing it here
+    /// avoids a HEAD request before every read.
     #[prost(uint64, optional, tag = "5")]
     pub manifest_size: ::core::option::Option<u64>,
     /// Whether this group manifest currently owns index metadata.
     ///
-    /// `None` means the writer predates this hint, so commit bookkeeping must
+    /// Absent means the writer predates this hint, so commit bookkeeping must
     /// inspect the group. `Some(false)` lets the next commit skip reading this
     /// group manifest when carrying group-owned indices forward.
     #[prost(bool, optional, tag = "6")]

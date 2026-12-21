@@ -230,8 +230,8 @@ async fn load_column_groups_for_fields(
     manifest: &Manifest,
     wanted: &HashSet<i32>,
 ) -> Result<Vec<ColumnManifest>> {
-    // Pick the groups to load from the authoritative definitions, never from
-    // the temporary ref member fields.
+    // Pick the groups to load from the authoritative definitions; the
+    // references carry no membership.
     let selected: HashSet<u32> = manifest
         .effective_column_groups()?
         .into_iter()

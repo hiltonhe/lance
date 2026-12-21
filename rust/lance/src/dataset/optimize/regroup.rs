@@ -139,9 +139,7 @@ async fn regroup_columns_with_mode(
 
     let owners = top_level_owner_map(&dataset.schema().fields);
     let previous_refs = dataset.manifest.column_manifests.clone();
-    // Group identity/base comes from the authoritative definitions; a legacy
-    // refs-only manifest is synthesized into definitions by
-    // `effective_column_groups`.
+    // Group identity, members and base come from the authoritative definitions.
     let previous_definitions = dataset.manifest.effective_column_groups()?;
     let carried_definitions = carried_definitions(&previous_definitions, &groups);
     // The output base of every planned group, collected while building the
@@ -332,14 +330,13 @@ async fn regroup_columns_with_mode(
     let planned_refs = groups
         .iter()
         .enumerate()
-        .map(|(group_idx, group)| {
+        .map(|(group_idx, _)| {
             let definition = &planned_definitions[group_idx];
             let carried_ref = carried_definitions[group_idx]
                 .as_ref()
                 .and_then(|carried| previous_refs_by_id.get(&carried.group_id).copied());
             ColumnManifestRef {
                 group_id: definition.group_id,
-                field_ids: group.clone(),
                 // A brand-new or split group has no committed object yet. Give
                 // it a unique placeholder path so the pre-commit manifest is a
                 // structurally valid grouped manifest; `has_indices=false` lets
@@ -349,7 +346,6 @@ async fn regroup_columns_with_mode(
                     || format!("_column_manifests/planned/{}.manifest", definition.group_id),
                     |reference| reference.manifest_path.clone(),
                 ),
-                base_id: definition.base_id,
                 manifest_size: carried_ref.and_then(|reference| reference.manifest_size),
                 has_indices: match carried_ref {
                     Some(reference) => reference.has_indices,

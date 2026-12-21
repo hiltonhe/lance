@@ -52,7 +52,7 @@ pub(super) async fn append_group_indices(
         return Ok(());
     }
     // Resolve each group's data base from its authoritative definition; the
-    // temporary ref field is not a base authority.
+    // references carry no base.
     let definitions = manifest.effective_column_groups()?;
     let base_by_group: HashMap<u32, Option<u32>> = definitions
         .iter()

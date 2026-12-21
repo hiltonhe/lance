@@ -269,37 +269,36 @@ pub fn validate_definitions_against_schema(
 
 /// Validate that definitions and references describe the same groups.
 ///
-/// With definitions present, every definition must have exactly one reference
-/// with the same `group_id`, `field_ids` and `base_id`, and every reference
-/// must belong to a definition. Definitions without references are invalid.
-///
-/// A reference set without definitions is accepted for the migration window:
-/// manifests written by the legacy 7A layout (and their fixtures) carry only
-/// `column_manifests`. TODO(column-group B): remove this compatibility branch
-/// once the old `field_ids`/`base_id` ref fields are reserved and all writers
-/// emit definitions; at that point definitions and references must both be
-/// absent (empty LB/L0) or both be present and match.
+/// Definitions are the single authority for group identity, membership and
+/// data base. Every definition must have exactly one reference with the same
+/// `group_id`, and every reference must belong to a definition. A reference set
+/// without definitions is invalid: the refs carry only pointers, so no reader
+/// may reconstruct members or a base from them. References must also satisfy
+/// [`super::column_manifest::validate_ref_pointers`] (unique ids, safe and
+/// distinct paths).
 pub fn validate_definitions_and_refs(
     definitions: &[ColumnGroupDefinition],
     refs: &[ColumnManifestRef],
 ) -> Result<()> {
     if definitions.is_empty() {
-        return Ok(());
+        if refs.is_empty() {
+            return Ok(());
+        }
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "manifest carries {} column-manifest references without column-group \
+                 definitions; a column-manifest ref is only a storage pointer",
+                refs.len()
+            ),
+        ));
     }
     validate_definitions(definitions)?;
+    crate::format::column_manifest::validate_ref_pointers(refs)?;
     if refs.is_empty() {
         return Err(Error::invalid_input(
             "manifest carries column-group definitions without column-manifest references",
         ));
-    }
-    let mut refs_by_id: HashMap<u32, &ColumnManifestRef> = HashMap::with_capacity(refs.len());
-    for reference in refs {
-        if refs_by_id.insert(reference.group_id, reference).is_some() {
-            return Err(Error::invalid_input(format!(
-                "duplicate column-group reference id {}",
-                reference.group_id
-            )));
-        }
     }
     if definitions.len() != refs.len() {
         return Err(Error::invalid_input(format!(
@@ -309,23 +308,12 @@ pub fn validate_definitions_and_refs(
             refs.len()
         )));
     }
+    let ref_ids: HashSet<u32> = refs.iter().map(|reference| reference.group_id).collect();
     for definition in definitions {
-        let Some(reference) = refs_by_id.get(&definition.group_id) else {
+        if !ref_ids.contains(&definition.group_id) {
             return Err(Error::invalid_input(format!(
                 "column-group definition {} has no column-manifest reference",
                 definition.group_id
-            )));
-        };
-        if reference.field_ids != definition.field_ids {
-            return Err(Error::invalid_input(format!(
-                "column-group definition {} lists field ids {:?} but its reference lists {:?}",
-                definition.group_id, definition.field_ids, reference.field_ids
-            )));
-        }
-        if reference.base_id != definition.base_id {
-            return Err(Error::invalid_input(format!(
-                "column-group definition {} uses base {:?} but its reference uses base {:?}",
-                definition.group_id, definition.base_id, reference.base_id
             )));
         }
     }
@@ -334,12 +322,10 @@ pub fn validate_definitions_and_refs(
 
 /// Validate the persisted high-water mark against the group ids in use.
 ///
-/// Every allocated id must be covered by the mark: when definitions are
-/// present the mark must exist and be at least the highest definition id.
-/// Legacy manifests with references but no definitions may omit the mark;
-/// when they carry one it must still cover every reference id. A manifest with
-/// no definitions and no references (an empty LB, or a plain L0 table) may
-/// carry an absent mark or a preserved one.
+/// Every allocated id must be covered by the mark: when any definition or
+/// reference is present the mark must exist and be at least the highest id. A
+/// manifest with no definitions and no references (an empty LB, or a plain L0
+/// table) may carry an absent mark or a preserved one.
 pub fn validate_column_group_high_water(
     max_column_group_id: Option<u32>,
     definitions: &[ColumnGroupDefinition],
@@ -358,12 +344,10 @@ pub fn validate_column_group_high_water(
             "column-group high-water mark {high_water} is below the highest group id {max_observed}"
         ))),
         Some(_) => Ok(()),
-        None if !definitions.is_empty() => Err(Error::invalid_input(format!(
-            "manifest carries column-group definitions up to group id {max_observed} without a \
+        None => Err(Error::invalid_input(format!(
+            "manifest carries column groups up to group id {max_observed} without a \
              column-group high-water mark"
         ))),
-        // Legacy 7A manifests predate the high-water mark and only have refs.
-        None => Ok(()),
     }
 }
 
@@ -441,40 +425,13 @@ impl Manifest {
     ///
     /// `column_groups` is the single source of truth for group identity,
     /// membership and data base. When it is non-empty it must agree one-to-one
-    /// with the persisted references; a disagreement is an error rather than a
-    /// silent preference for either side.
-    ///
-    /// Legacy refs-only manifests (written before definitions were persisted,
-    /// including test fixtures) are still readable during the migration window:
-    /// their definitions are synthesized from the temporary
-    /// `ColumnManifestRef::field_ids`/`base_id` fields, with the name/version
-    /// pair derived from the members' business metadata.
-    ///
-    /// TODO(column-group B): remove the refs-only fallback once WP2b-3 reserves
-    /// the temporary ref fields; from then on definitions and references must
-    /// either both be absent (empty LB/L0) or both be present and agree.
+    /// with the persisted references by `group_id`; a disagreement is an error
+    /// rather than a silent preference for either side. References without
+    /// definitions are rejected, since a reference carries only a storage
+    /// pointer.
     pub fn effective_column_groups(&self) -> Result<Vec<ColumnGroupDefinition>> {
-        if !self.column_groups.is_empty() {
-            validate_definitions_and_refs(&self.column_groups, &self.column_manifests)?;
-            return Ok(self.column_groups.clone());
-        }
-        if self.column_manifests.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut definitions = Vec::with_capacity(self.column_manifests.len());
-        for reference in &self.column_manifests {
-            let (name, version) =
-                definition_business_key(self, &reference.field_ids).unwrap_or_default();
-            definitions.push(ColumnGroupDefinition {
-                group_id: reference.group_id,
-                name,
-                version,
-                field_ids: reference.field_ids.clone(),
-                base_id: reference.base_id,
-            });
-        }
-        validate_definitions(&definitions)?;
-        Ok(definitions)
+        validate_definitions_and_refs(&self.column_groups, &self.column_manifests)?;
+        Ok(self.column_groups.clone())
     }
 
     /// Look up the effective definition of `group_id`, if the manifest has one.
@@ -490,8 +447,8 @@ impl Manifest {
 
     /// The member field ids of `group_id` from its effective definition.
     ///
-    /// A reference that has no definition (or whose definition disagrees with
-    /// it) is an error: callers must not fall back to the temporary ref fields.
+    /// A reference that has no definition (or a manifest whose definitions and
+    /// references disagree) is an error: a reference carries no membership.
     pub fn group_field_ids(&self, group_id: u32) -> Result<Vec<i32>> {
         self.group_by_id(group_id)?.map(|definition| definition.field_ids).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -512,27 +469,6 @@ impl Manifest {
             ))
         })
     }
-}
-
-/// The business key `(name, version)` declared by the members' metadata.
-///
-/// Only used by the refs-only transitional fallback: when definitions exist
-/// they are the name/version authority.
-fn definition_business_key(
-    manifest: &Manifest,
-    field_ids: &[i32],
-) -> Option<(String, String)> {
-    let mut key: Option<(String, String)> = None;
-    for field_id in field_ids {
-        let field = manifest.schema.field_by_id(*field_id)?;
-        let this = super::column_manifest::field_column_group(field)?;
-        match &key {
-            Some(existing) if existing != &this => return None,
-            None => key = Some(this),
-            _ => {}
-        }
-    }
-    key
 }
 
 #[cfg(test)]
@@ -714,14 +650,11 @@ mod tests {
     /// The column-group fields start at tag 29, avoiding tag 28 (#12768).
     /// `column_manifests` and `schema_directory` moved to 31 and 32.
     #[test]
-    #[allow(deprecated)] // the temporary ref fields are written by the old layout
     fn manifest_group_fields_use_provisional_tags_and_round_trip() {
         let definition = valid_proto();
         let reference = pb::ColumnManifestRef {
-            group_id: 0,
-            field_ids: vec![2, 5],
+            group_id: Some(0),
             manifest_path: "_column_manifests/00/x.manifest".into(),
-            base_id: Some(3),
             manifest_size: Some(128),
             has_indices: Some(false),
         };
@@ -763,30 +696,67 @@ mod tests {
         assert!(!wire_tags(&absent.encode_to_vec()).contains(&30));
     }
 
-    /// The temporary ref members must keep their original packed encoding:
-    /// adding an option such as `deprecated` must not change the wire format.
+    /// The retired prototype encoded members (`field_ids`, tag 2) and base
+    /// (`base_id`, tag 4) on the reference. Those tags are reserved now: a new
+    /// reference never emits them, and a reference without `group_id` is
+    /// corrupt even when the old fields are present.
+    ///
+    /// Prost drops unknown fields on decode, so a mixed reference (new pointer
+    /// plus old fields) decodes with the old fields ignored rather than
+    /// rejected. Old prototype manifests are refused by their retired feature
+    /// flags (and by the missing definitions), so the remaining risk of a
+    /// field-only legacy wire shape is tracked as a follow-up raw-wire check.
     #[test]
-    #[allow(deprecated)] // the temporary ref fields are written by the old layout
-    fn legacy_ref_field_ids_keep_packed_wire_encoding() {
-        let reference = pb::ColumnManifestRef {
+    fn reserved_ref_fields_are_never_written_and_group_id_is_required() {
+        let reference = ColumnManifestRef {
             group_id: 0,
-            field_ids: vec![2, 5],
-            manifest_path: String::new(),
-            base_id: None,
-            manifest_size: None,
-            has_indices: None,
+            manifest_path: "_column_manifests/00/x.manifest".into(),
+            manifest_size: Some(128),
+            has_indices: Some(false),
         };
-        let encoded = reference.encode_to_vec();
-        let fields = wire_fields(&encoded);
-        let field_ids = fields
-            .iter()
-            .find(|(tag, _)| *tag == 2)
-            .expect("field_ids field present");
+        let proto = pb::ColumnManifestRef::from(&reference);
+        assert_eq!(proto.group_id, Some(0), "group id 0 survives as presence");
+        let encoded = proto.encode_to_vec();
         assert_eq!(
-            field_ids.1,
-            [2, 5],
-            "field 2 must stay packed, not switch to unpacked single entries"
+            wire_tags(&encoded),
+            vec![1, 3, 5, 6],
+            "a reference writes only tags 1, 3, 5 and 6"
         );
+        let decoded = pb::ColumnManifestRef::decode(encoded.as_slice()).unwrap();
+        assert_eq!(ColumnManifestRef::try_from(decoded).unwrap(), reference);
+
+        // Old prototype wire: packed field_ids (tag 2) and base_id (tag 4),
+        // with no group_id. The reserved fields are dropped by prost, and the
+        // missing `group_id` is corrupt rather than zero.
+        let old_wire = [0x12, 0x02, 0x02, 0x05, 0x20, 0x07];
+        let old = pb::ColumnManifestRef::decode(old_wire.as_slice()).unwrap();
+        assert_eq!(old.group_id, None);
+        let error = ColumnManifestRef::try_from(old).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(error.to_string().contains("group_id"), "{error}");
+
+        // A reference carrying both the pointer and the old fields decodes as
+        // the pointer; the reserved fields are not an authority.
+        let mut mixed_wire = vec![0x08, 0x00];
+        mixed_wire.extend_from_slice(&old_wire);
+        let mixed = pb::ColumnManifestRef::decode(mixed_wire.as_slice()).unwrap();
+        let converted = ColumnManifestRef::try_from(mixed).unwrap();
+        assert_eq!(converted.group_id, 0);
+        assert!(converted.manifest_path.is_empty());
+
+        // Field 28 belongs to type promotion (#12768), not to this layout: a
+        // B manifest with an unknown field 28 still decodes as the B layout.
+        let mut manifest_wire = pb::Manifest {
+            column_groups: vec![valid_proto()],
+            max_column_group_id: Some(0),
+            column_manifests: vec![proto],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        manifest_wire.extend_from_slice(&[0xE2, 0x01, 0x02, 0x08, 0x01]);
+        let manifest = pb::Manifest::decode(manifest_wire.as_slice()).unwrap();
+        assert_eq!(manifest.column_manifests.len(), 1);
+        assert_eq!(manifest.column_groups.len(), 1);
     }
 
     /// `IndexMetadata.column_group_id` and `content_digest` use tags 17 and 18;
@@ -904,12 +874,10 @@ mod tests {
         Schema::try_from(&ArrowSchema::new(fields)).unwrap()
     }
 
-    fn reference(group_id: u32, field_ids: &[i32], base_id: Option<u32>) -> ColumnManifestRef {
+    fn reference(group_id: u32) -> ColumnManifestRef {
         ColumnManifestRef {
             group_id,
-            field_ids: field_ids.to_vec(),
             manifest_path: format!("_column_manifests/00/{group_id}.manifest"),
-            base_id,
             manifest_size: Some(64),
             has_indices: Some(false),
         }
@@ -961,7 +929,7 @@ mod tests {
 
         let mut manifest = manifest_with(schema(3));
         manifest.column_groups = definitions;
-        manifest.column_manifests = vec![reference(0, &[0, 1], None), reference(5, &[2], None)];
+        manifest.column_manifests = vec![reference(0), reference(5)];
         manifest.max_column_group_id = Some(5);
         assert_eq!(
             manifest.column_group_by_id(0).unwrap().field_ids,
@@ -975,7 +943,7 @@ mod tests {
     fn manifest_constructors_inherit_definitions_and_high_water() {
         let mut previous = manifest_with(schema(2));
         previous.column_groups = vec![ColumnGroupDefinition::named(4, "price", "v1", vec![0, 1])];
-        previous.column_manifests = vec![reference(4, &[0, 1], None)];
+        previous.column_manifests = vec![reference(4)];
         previous.max_column_group_id = Some(4);
 
         let next = Manifest::new_from_previous(
@@ -1020,7 +988,7 @@ mod tests {
     #[test]
     fn high_water_mark_must_cover_every_group_id() {
         let definitions = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
-        let refs = vec![reference(0, &[0], None)];
+        let refs = vec![reference(0)];
         validate_column_group_high_water(Some(0), &definitions, &refs).unwrap();
         validate_column_group_high_water(Some(1), &definitions, &refs).unwrap();
         let error = validate_column_group_high_water(None, &definitions, &refs).unwrap_err();
@@ -1032,7 +1000,7 @@ mod tests {
         );
 
         let higher = vec![ColumnGroupDefinition::anonymous(3, vec![0])];
-        let higher_refs = vec![reference(3, &[0], None)];
+        let higher_refs = vec![reference(3)];
         let error = validate_column_group_high_water(Some(2), &higher, &higher_refs).unwrap_err();
         assert!(
             error.to_string().contains("below the highest group id 3"),
@@ -1040,12 +1008,19 @@ mod tests {
         );
         validate_column_group_high_water(Some(3), &higher, &higher_refs).unwrap();
 
-        // Legacy refs-only manifests may omit the mark, but a present mark must
-        // still cover the refs they carry.
-        let legacy_refs = vec![reference(7, &[0], None)];
-        validate_column_group_high_water(None, &[], &legacy_refs).unwrap();
-        validate_column_group_high_water(Some(7), &[], &legacy_refs).unwrap();
-        let error = validate_column_group_high_water(Some(6), &[], &legacy_refs).unwrap_err();
+        // References are covered by the mark too; a reference set without
+        // definitions is rejected by `validate_definitions_and_refs`, but the
+        // high-water check still requires a mark for any observed id.
+        let orphan_refs = vec![reference(7)];
+        let error = validate_column_group_high_water(None, &[], &orphan_refs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("without a column-group high-water mark"),
+            "{error}"
+        );
+        validate_column_group_high_water(Some(7), &[], &orphan_refs).unwrap();
+        let error = validate_column_group_high_water(Some(6), &[], &orphan_refs).unwrap_err();
         assert!(
             error.to_string().contains("below the highest group id 7"),
             "{error}"
@@ -1129,7 +1104,7 @@ mod tests {
         let mut named = definitions[1].clone();
         named.base_id = Some(7);
         let definitions = vec![definitions[0].clone(), named];
-        let refs = vec![reference(0, &[0, 1], None), reference(3, &[2], Some(7))];
+        let refs = vec![reference(0), reference(3)];
         validate_definitions_and_refs(&definitions, &refs).unwrap();
 
         // Definitions without references are invalid.
@@ -1140,12 +1115,18 @@ mod tests {
                 .contains("without column-manifest references"),
             "{error}"
         );
-        // Legacy 7A refs without definitions stay readable.
-        validate_definitions_and_refs(&[], &refs).unwrap();
+        // References without definitions are invalid: a ref carries only a
+        // pointer and cannot reconstruct members or the data base.
+        let error = validate_definitions_and_refs(&[], &refs).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("without column-group definitions"),
+            "{error}"
+        );
         validate_definitions_and_refs(&[], &[]).unwrap();
 
         // Missing reference for one definition (counts still agree).
-        let wrong_id = vec![reference(0, &[0, 1], None), reference(4, &[2], Some(7))];
+        let wrong_id = vec![reference(0), reference(4)];
         let error = validate_definitions_and_refs(&definitions, &wrong_id).unwrap_err();
         assert!(
             error
@@ -1154,30 +1135,38 @@ mod tests {
             "{error}"
         );
         // Extra reference.
-        let extra = vec![
-            reference(0, &[0, 1], None),
-            reference(3, &[2], Some(7)),
-            reference(9, &[0], None),
-        ];
+        let extra = vec![reference(0), reference(3), reference(9)];
         let error = validate_definitions_and_refs(&definitions, &extra).unwrap_err();
         assert!(error.to_string().contains("one-to-one"), "{error}");
         // Duplicate reference id.
-        let duplicated = vec![reference(0, &[0, 1], None), reference(0, &[2], None)];
+        let duplicated = vec![reference(0), reference(0)];
         let error = validate_definitions_and_refs(&definitions, &duplicated).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("duplicate column-group reference id 0"),
+                .contains("duplicate column group id 0"),
             "{error}"
         );
-        // Field membership disagreement.
-        let wrong_fields = vec![reference(0, &[0, 2], None), reference(3, &[2], Some(7))];
-        let error = validate_definitions_and_refs(&definitions, &wrong_fields).unwrap_err();
-        assert!(error.to_string().contains("field ids"), "{error}");
-        // Data base disagreement.
-        let wrong_base = vec![reference(0, &[0, 1], None), reference(3, &[2], Some(8))];
-        let error = validate_definitions_and_refs(&definitions, &wrong_base).unwrap_err();
-        assert!(error.to_string().contains("uses base Some(7)"), "{error}");
+        // Unsafe and duplicate manifest paths are rejected as pointer errors.
+        let mut unsafe_path = refs.clone();
+        unsafe_path[0].manifest_path = "../escape.manifest".to_string();
+        let error = validate_definitions_and_refs(&definitions, &unsafe_path).unwrap_err();
+        assert!(error.to_string().contains("invalid column-group manifest path"), "{error}");
+        let mut duplicate_path = refs.clone();
+        duplicate_path[1].manifest_path = refs[0].manifest_path.clone();
+        let error = validate_definitions_and_refs(&definitions, &duplicate_path).unwrap_err();
+        assert!(error.to_string().contains("duplicate column-group manifest path"), "{error}");
+        // A mismatched reference id (one definition is unserved).
+        let swapped = vec![reference(0), reference(3)];
+        let definitions_wrong = vec![
+            ColumnGroupDefinition::anonymous(0, vec![0, 1]),
+            ColumnGroupDefinition::anonymous(7, vec![2]),
+        ];
+        let error = validate_definitions_and_refs(&definitions_wrong, &swapped).unwrap_err();
+        assert!(
+            error.to_string().contains("has no column-manifest reference"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1203,7 +1192,7 @@ mod tests {
 
         let mut manifest = manifest_with(schema);
         manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![5])];
-        manifest.column_manifests = vec![reference(0, &[5], None)];
+        manifest.column_manifests = vec![reference(0)];
         manifest.max_column_group_id = Some(0);
         let error = validate_column_group_state(&manifest).unwrap_err();
         assert!(
@@ -1244,7 +1233,7 @@ mod tests {
             ColumnGroupDefinition::anonymous(0, vec![0, 1]),
             ColumnGroupDefinition::named(2, "price", "v1", vec![2]),
         ];
-        grouped.column_manifests = vec![reference(0, &[0, 1], None), reference(2, &[2], None)];
+        grouped.column_manifests = vec![reference(0), reference(2)];
         grouped.max_column_group_id = Some(2);
         grouped.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         grouped.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
@@ -1272,27 +1261,17 @@ mod tests {
             "{error}"
         );
 
+        // A reference that does not match any definition is invalid: the
+        // definition would be unserved.
         let mut mismatched = grouped;
-        mismatched.column_manifests[0].field_ids = vec![0];
-        assert!(validate_column_group_state(&mismatched).is_err());
-    }
-
-    #[test]
-    fn base_rules_must_agree_between_definition_and_reference() {
-        let mut definition = ColumnGroupDefinition::named(1, "price", "v1", vec![0]);
-        definition.base_id = Some(2);
-        let mut matching_ref = reference(1, &[0], Some(2));
-        validate_definitions_and_refs(&[definition.clone()], &[matching_ref.clone()]).unwrap();
-
-        matching_ref.base_id = None;
-        let error =
-            validate_definitions_and_refs(&[definition.clone()], &[matching_ref]).unwrap_err();
-        assert!(error.to_string().contains("uses base Some(2)"), "{error}");
-
-        definition.base_id = None;
-        let error = validate_definitions_and_refs(&[definition], &[reference(1, &[0], Some(2))])
-            .unwrap_err();
-        assert!(error.to_string().contains("uses base None"), "{error}");
+        mismatched.column_manifests[0].group_id = 1;
+        let error = validate_column_group_state(&mismatched).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no column-manifest reference"),
+            "{error}"
+        );
     }
 
     fn keyed_schema(columns: usize) -> Schema {
@@ -1316,11 +1295,11 @@ mod tests {
         let mut definition = ColumnGroupDefinition::named(4, "price", "v1", vec![0, 1]);
         definition.base_id = Some(2);
         manifest.column_groups = vec![definition];
-        manifest.column_manifests = vec![reference(4, &[0, 1], Some(2))];
+        manifest.column_manifests = vec![reference(4)];
         manifest.max_column_group_id = Some(4);
 
-        // The definition, not the schema metadata ("legacy"/"v0") or the ref
-        // fields, is the authority for name/version, members and data base.
+        // The definition, not the schema metadata ("legacy"/"v0"), is the
+        // authority for name/version, members and data base.
         let effective = manifest.effective_column_groups().unwrap();
         assert_eq!(effective.len(), 1);
         assert_eq!(
@@ -1344,18 +1323,36 @@ mod tests {
             "{missing_members}"
         );
 
-        // A definition/ref member disagreement is refused instead of silently
-        // picking one side (and so is a base disagreement).
-        let mut wrong_fields = manifest.clone();
-        wrong_fields.column_manifests[0].field_ids = vec![0];
-        let error = wrong_fields.effective_column_groups().unwrap_err();
-        assert!(error.to_string().contains("field ids"), "{error}");
-        assert!(wrong_fields.group_base_id(4).is_err());
-        let mut wrong_base = manifest.clone();
-        wrong_base.column_manifests[0].base_id = Some(3);
-        let error = wrong_base.effective_column_groups().unwrap_err();
-        assert!(error.to_string().contains("uses base Some(2)"), "{error}");
-        assert!(wrong_base.group_base_id(4).is_err());
+        // A reference whose group_id does not match its definition is refused
+        // instead of silently picking one side.
+        let mut wrong_ref = manifest.clone();
+        wrong_ref.column_manifests[0].group_id = 9;
+        let error = wrong_ref.effective_column_groups().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no column-manifest reference"),
+            "{error}"
+        );
+        assert!(wrong_ref.group_base_id(4).is_err());
+        // Duplicate references are refused even though the counts agree.
+        let mut duplicate_ref = manifest.clone();
+        duplicate_ref.column_manifests.push(reference(4));
+        let error = duplicate_ref.effective_column_groups().unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate column group id 4"),
+            "{error}"
+        );
+        // A reference without a definition is refused, not synthesized from
+        // the schema metadata.
+        let mut refs_only = manifest.clone();
+        refs_only.column_groups.clear();
+        let error = refs_only.effective_column_groups().unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("without column-group definitions"),
+            "{error}"
+        );
         // Definitions without references are invalid, not an empty group set.
         let mut no_refs = manifest;
         no_refs.column_manifests.clear();
@@ -1363,23 +1360,21 @@ mod tests {
     }
 
     #[test]
-    fn refs_only_manifests_synthesize_definitions_for_the_transition() {
+    fn refs_without_definitions_are_rejected() {
         let mut manifest = manifest_with(keyed_schema(2));
-        manifest.column_manifests = vec![reference(3, &[0, 1], Some(2))];
+        manifest.column_manifests = vec![reference(3)];
+        manifest.max_column_group_id = Some(3);
 
-        // TODO(column-group B): this fallback reads the temporary ref fields
-        // and disappears with them in WP2b-3.
-        let effective = manifest.effective_column_groups().unwrap();
-        assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].group_id, 3);
-        assert_eq!(effective[0].field_ids, vec![0, 1]);
-        assert_eq!(effective[0].base_id, Some(2));
-        assert_eq!(
-            (effective[0].name.as_str(), effective[0].version.as_str()),
-            ("legacy", "v0")
+        // Even with a high-water mark and keyed schema fields, a ref set
+        // without definitions carries no membership or base and is refused.
+        let error = manifest.effective_column_groups().unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("without column-group definitions"),
+            "{error}"
         );
-        assert_eq!(manifest.group_field_ids(3).unwrap(), vec![0, 1]);
-        assert_eq!(manifest.group_base_id(3).unwrap(), Some(2));
+        assert!(manifest.group_field_ids(3).is_err());
+        assert!(manifest.group_base_id(3).is_err());
 
         // An empty LB/L0 (no definitions, no refs, possibly a high-water mark)
         // has no effective groups.
