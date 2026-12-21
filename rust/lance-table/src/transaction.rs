@@ -30,6 +30,7 @@
 
 pub mod action;
 mod builder;
+pub mod column_group_gate;
 mod conflicts;
 mod index_maintenance;
 mod manifest_build;

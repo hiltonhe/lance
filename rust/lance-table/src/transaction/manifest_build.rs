@@ -799,6 +799,14 @@ impl Transaction {
             &frag_reuse,
             config.migration_next_row_id(),
         )?;
+        // TODO(column-group B, WP4): activate the column-group write gate here
+        // once the public write entries move to V2 actions and the legacy
+        // entry tests are migrated:
+        //   crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
+        // It refuses Merge/MergeDelta/Project/Overwrite/Clone/Unknown on a
+        // B-layout table and admits Restore and legacy data/index operations.
+        // It is implemented and unit-tested in WP3b-3 but kept dormant so the
+        // existing 7A write-entry tests keep their current behavior.
         let mut prepared = current_indices.clone();
         if let Some(manifest) = current_manifest {
             let rewrites = Self::rewritten_physical_columns(
@@ -1047,6 +1055,10 @@ impl Transaction {
             prepared.frag_reuse_update(),
             config.migration_next_row_id(),
         )?;
+        // TODO(column-group B, WP4): activate the column-group write gate at
+        // this chokepoint as well:
+        //   crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
+        // Dormant in WP3b-3 for the same reason as in `prepare_indices`.
         let (original_indices, prepared_indices, frag_reuse) = prepared.into_parts();
         if let Operation::CompositeOperation(composite_operation) = &self.operation {
             let current_manifest = current_manifest.ok_or_else(|| {

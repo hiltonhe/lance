@@ -1796,6 +1796,31 @@ mod tests {
         assert_eq!(manifest.max_column_group_id, Some(0));
     }
 
+    /// An empty B layout does not read field metadata to open groups: with no
+    /// definitions, a root file whose field still carries legacy business
+    /// metadata stays ungrouped and no group is derived.
+    #[test]
+    fn empty_b_layout_ignores_field_metadata() {
+        let mut manifest = manifest(1, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest
+            .schema
+            .field_by_id_mut(0)
+            .unwrap()
+            .metadata
+            .insert(COLUMN_GROUP_NAME_KEY.to_string(), "price".to_string());
+        manifest
+            .schema
+            .field_by_id_mut(0)
+            .unwrap()
+            .metadata
+            .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v1".to_string());
+        manifest.max_column_group_id = Some(0);
+        manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        assert!(manifest.split_for_storage(8).unwrap().is_none());
+        assert!(manifest.column_groups.is_empty());
+    }
+
     #[test]
     fn nested_blob_files_stay_in_the_root() {
         use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};

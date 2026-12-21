@@ -722,12 +722,14 @@ impl Dataset {
     /// new dataset pointing at objects outside its own root. Refuse for now
     /// rather than create a dataset that fails on open.
     fn refuse_column_group_copy(&self, operation: &str) -> Result<()> {
-        if !self.manifest.column_manifests.is_empty() {
+        // Decide on the whole column-group state, not on the refs alone: an
+        // empty B layout (every group dropped, or a restore onto a pre-group
+        // snapshot) has no refs but still carries the high-water mark and the
+        // sticky layout flag, and copying it would reuse group ids.
+        if self.manifest.has_column_groups() {
             return Err(Error::not_supported_source(
-                format!(
-                    "{operation} of a dataset with column-group manifests is not supported yet"
-                )
-                .into(),
+                format!("{operation} of a dataset with column-group state is not supported yet")
+                    .into(),
             ));
         }
         Ok(())
@@ -3923,6 +3925,11 @@ impl Dataset {
     ) -> Result<Self> {
         use futures::StreamExt;
 
+        // Refuse before resolving or copying anything: a clone carries the
+        // group definitions and refs into a dataset that would not own the
+        // group objects. Checked here so both the plain and the resume path,
+        // and any version target, pass through it.
+        self.refuse_column_group_copy("deep clone")?;
         // Resolve source dataset and its manifest using checkout_version
         let src_ds = self.checkout_version(version).await?;
         // Before any file is copied into the target.

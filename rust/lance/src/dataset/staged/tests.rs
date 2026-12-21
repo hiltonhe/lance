@@ -80,5 +80,6 @@ fn merge_small_fragments() -> CompactionOptions {
 }
 
 mod append;
+mod column_groups;
 mod delete_update;
 mod isolation;
