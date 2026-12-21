@@ -1505,6 +1505,11 @@ impl TryFrom<pb::Manifest> for Manifest {
         let shard_schema =
             p.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
         let schema = Schema::try_from(fields_with_meta)?;
+        // TODO(column-group layout): store `p.column_groups` and
+        // `p.max_column_group_id` once `Manifest` carries the definitions and
+        // high-water mark. Until then this layer ignores both new fields and
+        // keeps the ref-based representation, so existing manifest literals do
+        // not change.
         let column_manifests = p
             .column_manifests
             .into_iter()
@@ -1639,6 +1644,10 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             }),
         fragments: vec![],
         fragment_tree: None,
+        // TODO(column-group layout): emit the definitions and high-water mark
+        // once `Manifest` carries them.
+        column_groups: vec![],
+        max_column_group_id: None,
         column_manifests: m.column_manifests.iter().map(Into::into).collect(),
         schema_directory,
         table_metadata: m.table_metadata.clone(),

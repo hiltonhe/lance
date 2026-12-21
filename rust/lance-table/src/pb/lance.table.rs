@@ -1047,29 +1047,55 @@ pub struct Manifest {
     /// This field must be present if and only if writer bit 26 is set.
     #[prost(message, optional, tag = "27")]
     pub table_uuid: ::core::option::Option<Uuid>,
-    /// References to per-group manifests (unstable column-group manifests).
+    /// Column-group layout (complete layout; all numbers below are provisional
+    /// pending maintainer allocation).
     ///
-    /// When non-empty, a data file whose fields are all inside one group may be
+    /// The layout is identified by the column-group layout feature flag
+    /// (provisionally bit 29, paired in both feature words and sticky). Field 28
+    /// is not part of this layout: it is claimed by type promotion (#12768). An
+    /// earlier prototype used fields 28 and 29 for different messages, so that
+    /// wire encoding is not compatible with this layout and must be rejected
+    /// rather than read as these fields.
+    #[prost(message, repeated, tag = "29")]
+    pub column_groups: ::prost::alloc::vec::Vec<ColumnGroupDefinition>,
+    /// Highest column-group ID ever allocated in this lineage. Present once a
+    /// group has been allocated and never decreases, including after a group is
+    /// dropped or the manifest is restored. Absent before the first allocation.
+    /// A manifest with column-group definitions must set it. `Some(0)` is a valid
+    /// allocated id and is distinct from absence.
+    ///
+    /// Requires the column-group layout feature flag while present. Field number
+    /// 30 is provisional.
+    #[prost(uint32, optional, tag = "30")]
+    pub max_column_group_id: ::core::option::Option<u32>,
+    /// References to per-group manifests in the column-group layout.
+    ///
+    /// Each entry is a storage pointer for the `ColumnGroupDefinition` with the
+    /// same `group_id`; membership and data base live on the definition. When
+    /// non-empty, a data file whose fields are all inside one group may be
     /// omitted from `DataFragment.files` and described by the referenced group
     /// manifest instead. Files that span groups stay in the root manifest. A
     /// reader must load every referenced group and merge its files back into the
-    /// fragments before using the manifest; a reader that does not understand
-    /// this field would silently miss data, so it must refuse the dataset
-    /// (feature flag 1 << 27; provisional bit, pending maintainer confirmation).
-    #[prost(message, repeated, tag = "28")]
+    /// fragments before using the manifest; a reader that does not understand the
+    /// layout flag would silently miss data, so it must refuse the dataset.
+    ///
+    /// Field number 31 is provisional; the earlier prototype used 28. Field 28 is
+    /// reserved for type promotion (#12768).
+    #[prost(message, repeated, tag = "31")]
     pub column_manifests: ::prost::alloc::vec::Vec<ColumnManifestRef>,
     /// Ordered top-level field directory used when the root manifest omits
-    /// `fields` (schema sharding; see feature flag 1 << 28; provisional bit,
-    /// pending maintainer confirmation).
+    /// `fields` (schema sharding in the column-group layout).
     ///
     /// Each entry names one top-level field and its id. The field definition
     /// (type, nullability, children, metadata) lives in the column-group manifest
-    /// whose `field_ids` contains that id. A reader that understands this field
-    /// loads the referenced group manifests, assembles the full schema, and only
-    /// then uses the dataset. A reader that does not understand the flag must
-    /// refuse the dataset: an empty `fields` list would otherwise look like a
-    /// table with no columns.
-    #[prost(message, repeated, tag = "29")]
+    /// of the group whose definition lists that id in `field_ids`. A reader that
+    /// understands the layout loads the referenced group manifests, assembles the
+    /// full schema, and only then uses the dataset. A reader that does not
+    /// understand the layout flag must refuse the dataset: an empty `fields` list
+    /// would otherwise look like a table with no columns.
+    ///
+    /// Field number 32 is provisional; the earlier prototype used 29.
+    #[prost(message, repeated, tag = "32")]
     pub schema_directory: ::prost::alloc::vec::Vec<SchemaFieldDirectory>,
 }
 /// Nested message and enum types in `Manifest`.
@@ -1180,22 +1206,75 @@ impl ::prost::Name for SchemaFieldDirectory {
         "/lance.table.SchemaFieldDirectory".into()
     }
 }
+/// Authoritative definition of one column group in the column-group layout.
+/// (Unstable; field numbers provisional.)
+///
+/// The definition is the single authority for a group's identity, members and
+/// data base. `ColumnManifestRef` only points at the group's immutable
+/// manifest; it carries neither members nor base.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ColumnGroupDefinition {
+    /// Allocator-assigned group id, unique within the dataset. Zero is a valid
+    /// id, ids are never reused, and a group id is not required to equal its
+    /// smallest member field id.
+    #[prost(uint32, optional, tag = "1")]
+    pub group_id: ::core::option::Option<u32>,
+    /// Group name. Empty together with `version` for an anonymous group; a named
+    /// group sets both, and `(name, version)` is unique within the dataset.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// Group version. Empty together with `name` for an anonymous group; see
+    /// `name`.
+    #[prost(string, tag = "3")]
+    pub version: ::prost::alloc::string::String,
+    /// Top-level field ids owned by this group. Non-empty, distinct, and disjoint
+    /// from every other group's members. Ungrouped top-level fields are allowed
+    /// on the root only; a sharded schema requires every top-level field to
+    /// belong to some group.
+    #[prost(int32, repeated, tag = "4")]
+    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// Base path holding this group's data files and its group manifest. Absent
+    /// means the dataset root; when present it must name a registered base with
+    /// `is_dataset_root=false`. This is independent of `IndexMetadata.base_id`,
+    /// which names where the group's index files live.
+    #[prost(uint32, optional, tag = "5")]
+    pub base_id: ::core::option::Option<u32>,
+}
+impl ::prost::Name for ColumnGroupDefinition {
+    const NAME: &'static str = "ColumnGroupDefinition";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnGroupDefinition".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnGroupDefinition".into()
+    }
+}
 /// Reference from the root manifest to one column-group manifest.
 /// (Unstable; see the Column-Group Manifest specification.)
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ColumnManifestRef {
-    /// Identifier of the group, unique within the dataset. The smallest
-    /// top-level field id in the group.
+    /// Identifier of the group, matching the definition with this id.
     #[prost(uint32, tag = "1")]
     pub group_id: u32,
-    /// Top-level field ids owned by this group.
+    /// Deprecated (temporary): group membership lives on
+    /// `ColumnGroupDefinition.field_ids`, and the column-group layout does not
+    /// read or write this field. TODO: remove this field and reserve 2 once refs
+    /// are migrated to definitions.
+    #[deprecated]
     #[prost(int32, repeated, tag = "2")]
     pub field_ids: ::prost::alloc::vec::Vec<i32>,
-    /// Path of the group manifest relative to the dataset root, for example
+    /// Path of the group manifest relative to the base root of its group
+    /// definition: the base named by `ColumnGroupDefinition.base_id`, or the
+    /// dataset root when that is absent. For example
     /// "_column_manifests/ab/abcdef....manifest".
     #[prost(string, tag = "3")]
     pub manifest_path: ::prost::alloc::string::String,
-    /// If set, the group's manifest lives on this base path (see base_paths).
+    /// Deprecated (temporary): the group's base lives on
+    /// `ColumnGroupDefinition.base_id`, and the column-group layout does not read
+    /// or write this field. TODO: remove this field and reserve 4 once refs are
+    /// migrated to definitions.
+    #[deprecated]
     #[prost(uint32, optional, tag = "4")]
     pub base_id: ::core::option::Option<u32>,
     /// Size of the group manifest object in bytes, when known.
@@ -1231,8 +1310,8 @@ pub struct ColumnManifest {
     #[prost(message, repeated, tag = "3")]
     pub fragments: ::prost::alloc::vec::Vec<ColumnFragmentData>,
     /// Definitions of this group's top-level fields and their descendants, when
-    /// the root omits `fields` (schema sharding, feature flag 1 << 28; provisional
-    /// bit). Empty for the legacy layout, where the root carries the full schema.
+    /// the root omits `fields` (schema sharding in the column-group layout).
+    /// Empty for the legacy layout, where the root carries the full schema.
     #[prost(message, repeated, tag = "4")]
     pub fields: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
     /// Index segments owned by this group. Index files live on the group's base
@@ -1468,6 +1547,29 @@ pub struct IndexMetadata {
     /// the index format specification.
     #[prost(uint32, optional, tag = "16")]
     pub minor_version: ::core::option::Option<u32>,
+    /// Column group that owns this index segment. Absent means a root/global
+    /// segment, which may cover any fields; `Some(group_id)` means a group-owned
+    /// segment whose keyed and covered fields all belong to that group. The owner
+    /// is explicit and independent of `base_id`, which selects where the index
+    /// files live. `Some(0)` is a valid group id and is distinct from absence, so
+    /// presence is required on the wire.
+    ///
+    /// Requires the column-group layout feature flag while present. Field number
+    /// 17 is provisional.
+    #[prost(uint32, optional, tag = "17")]
+    pub column_group_id: ::core::option::Option<u32>,
+    /// Digest of this segment's files: a 32-byte BLAKE3-256 over the canonical,
+    /// domain-separated encoding of `(path, size_bytes, file_metadata_size_bytes,
+    /// digest)` sorted by path (see the Column-Group Manifest specification).
+    /// Every segment newly written or rebuilt by the column-group layout,
+    /// root/global and group-owned alike, must carry it. A digest-less segment is
+    /// legacy or imported and is read-only: it must not be relocated or
+    /// overwritten.
+    ///
+    /// Requires the column-group layout feature flag while present. Field number
+    /// 18 is provisional.
+    #[prost(bytes = "vec", optional, tag = "18")]
+    pub content_digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 impl ::prost::Name for IndexMetadata {
     const NAME: &'static str = "IndexMetadata";
@@ -1502,6 +1604,11 @@ pub struct IndexFile {
     /// any metadata the footer references outside the hinted range.
     #[prost(uint64, tag = "3")]
     pub file_metadata_size_bytes: u64,
+    /// Digest of this file's raw bytes: 32-byte BLAKE3-256. Every file of a
+    /// segment newly written or rebuilt by the column-group layout must carry it;
+    /// absent on legacy or imported files. Field number 4 is provisional.
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub digest: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 impl ::prost::Name for IndexFile {
     const NAME: &'static str = "IndexFile";

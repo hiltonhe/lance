@@ -278,6 +278,10 @@ impl ::prost::Name for UserStep {
 /// original variants: older readers recognize those variants and silently skip
 /// the fields. The distinct variants instead make older readers reject the
 /// action, including metadata-only additions without AddClustering.
+///
+/// The column-group actions AddColumnGroup, UpdateColumnGroup and
+/// DropColumnGroup are provisionally assigned tags 30, 31 and 32; they are not
+/// defined in this schema revision.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Action {
     #[prost(
@@ -1010,6 +1014,20 @@ pub struct AddIndexSegment {
     #[prost(map = "string, string", tag = "15")]
     pub metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    ///
+    /// The column group that owns this segment. Absent means root/global; present
+    /// means group-owned, and every keyed and carried field must belong to that
+    /// group. A group minted in this operation is named by `Ref::Local`; an
+    /// existing group by `Ref::Committed(group_id)`. The owner is independent of
+    /// `base`, which names where the index files live; for a non-root group,
+    /// `base` is explicit and shared with the group's other segments (unless the
+    /// segment is a relocation).
+    ///
+    /// Requires the column-group layout feature flag. Field number 16 is
+    /// provisional. A manifest carrying this ownership must set that flag, so
+    /// readers that do not understand the layout refuse the dataset.
+    #[prost(message, optional, tag = "16")]
+    pub column_group: ::core::option::Option<Ref>,
 }
 impl ::prost::Name for AddIndexSegment {
     const NAME: &'static str = "AddIndexSegment";

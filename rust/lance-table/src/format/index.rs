@@ -966,10 +966,17 @@ impl IndexMetadata {
                         path: f.path,
                         size_bytes: f.size_bytes,
                         file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
+                        // TODO(column-group layout): keep `f.digest` once
+                        // `IndexFile` carries a content digest.
                     })
                     .collect(),
             )
         };
+
+        // TODO(column-group layout): validate and store `proto.column_group_id`
+        // and `proto.content_digest` once ownership and digests are modeled.
+        // Until then both new fields are ignored so legacy segments are
+        // unchanged.
 
         let out_of_range = |ts: u64| {
             Error::corrupt_file_named(
@@ -1126,6 +1133,9 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
                         file_metadata_size_bytes: f
                             .file_metadata_size_bytes
                             .map_or(0, NonZero::get),
+                        // TODO(column-group layout): emit the file digest once
+                        // `IndexFile` carries it.
+                        digest: None,
                     })
                     .collect()
             })
@@ -1153,6 +1163,11 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             // `from_manifest_proto` refuses one that does.
             index_feature_flags: 0,
             minor_version: (idx.minor_version != 0).then_some(idx.minor_version),
+            // TODO(column-group layout): emit `column_group_id` and
+            // `content_digest` once `IndexMetadata` carries ownership and
+            // digests.
+            column_group_id: None,
+            content_digest: None,
         }
     }
 }

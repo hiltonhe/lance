@@ -495,6 +495,8 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
                             path: f.path.clone(),
                             size_bytes: f.size_bytes,
                             file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
+                            // TODO(column-group layout): keep `f.digest` once
+                            // `IndexFile` carries a content digest.
                         })
                         .collect(),
                 )
@@ -831,6 +833,9 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                             file_metadata_size_bytes: f
                                 .file_metadata_size_bytes
                                 .map_or(0, NonZero::get),
+                            // TODO(column-group layout): emit the file digest
+                            // once `IndexFile` carries it.
+                            digest: None,
                         })
                         .collect()
                 })

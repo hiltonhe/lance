@@ -470,6 +470,9 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                     path: file.path.clone(),
                     size_bytes: file.size_bytes,
                     file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
+                    // TODO(column-group layout): emit the file digest once
+                    // `IndexFile` carries it.
+                    digest: None,
                 })
                 .collect(),
             data_unchanged: !value.parts.data_change,
@@ -482,6 +485,9 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
             clustering_id: value.parts.clustering_id.map(Into::into),
             metadata: value.parts.metadata.as_ref().clone(),
+            // TODO(column-group layout): emit the group owner once
+            // `AddIndexSegment` carries `column_group`.
+            column_group: None,
         }
     }
 }
@@ -490,6 +496,10 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
+        // TODO(column-group layout): resolve and store `message.column_group`
+        // once `AddIndexSegment` carries group ownership. Until then the field
+        // is ignored, so legacy actions are unchanged; a writer must not send
+        // it before this layer is extended.
         let created_at = message
             .created_at
             .map(|millis| {
@@ -536,6 +546,8 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
                 .map(|file| IndexFile {
                     path: file.path,
                     size_bytes: file.size_bytes,
+                    // TODO(column-group layout): keep `file.digest` once
+                    // `IndexFile` carries a content digest.
                     file_metadata_size_bytes: NonZero::new(file.file_metadata_size_bytes),
                 })
                 .collect(),

@@ -150,13 +150,26 @@ pub struct ColumnManifestRef {
     /// Identifier of the group, unique within the dataset. We use the smallest
     /// top-level field id in the group so that adding a new group never
     /// renumbers existing groups.
+    ///
+    /// TODO(column-group layout): this becomes an allocator-assigned id
+    /// matching [`super::ColumnGroupDefinition::group_id`], independent of the
+    /// member field ids; zero is a valid id.
     pub group_id: u32,
     /// Top-level field ids owned by this group.
+    ///
+    /// TODO(column-group layout): membership moves to
+    /// [`super::ColumnGroupDefinition::field_ids`] and this temporary field is
+    /// removed (proto field 2 is reserved) once refs are migrated.
     pub field_ids: Vec<i32>,
-    /// Path of the group manifest relative to the dataset root, for example
-    /// `_column_manifests/ab/abcdef....manifest`.
+    /// Path of the group manifest relative to the base root of its group
+    /// definition (the dataset root when that definition's `base_id` is
+    /// `None`), for example `_column_manifests/ab/abcdef....manifest`.
     pub manifest_path: String,
     /// Base path of the group, if its files live outside the dataset root.
+    ///
+    /// TODO(column-group layout): the group's base moves to
+    /// [`super::ColumnGroupDefinition::base_id`] and this temporary field is
+    /// removed (proto field 4 is reserved) once refs are migrated.
     pub base_id: Option<u32>,
     /// Size of the group manifest object, when known. Storing it here avoids a
     /// HEAD request before every read.
@@ -168,6 +181,7 @@ pub struct ColumnManifestRef {
     pub has_indices: Option<bool>,
 }
 
+#[allow(deprecated)] // the temporary ref fields are read while refs migrate
 impl From<&ColumnManifestRef> for pb::ColumnManifestRef {
     fn from(r: &ColumnManifestRef) -> Self {
         Self {
@@ -181,6 +195,7 @@ impl From<&ColumnManifestRef> for pb::ColumnManifestRef {
     }
 }
 
+#[allow(deprecated)] // the temporary ref fields are read while refs migrate
 impl TryFrom<pb::ColumnManifestRef> for ColumnManifestRef {
     type Error = Error;
 
