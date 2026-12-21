@@ -54,6 +54,29 @@ impl Footprint {
             }
         }
         let mut footprint = Self::default();
+        // A legacy data or index operation on a B-layout table can rewrite a
+        // group object (its content-addressed pointer changes, as can its
+        // definitions or high-water mark) or change a group's schema, so it
+        // depends on the whole group state. The touch is unconditional: between
+        // two plain manifests the group state is empty on both sides, so no L0
+        // verdict changes, and it also covers a window whose endpoints are on
+        // different layouts.
+        if matches!(
+            operation,
+            Operation::Append { .. }
+                | Operation::Delete { .. }
+                | Operation::Update { .. }
+                | Operation::DataReplacement { .. }
+                | Operation::DataOverlay { .. }
+                | Operation::CreateIndex { .. }
+                | Operation::Rewrite { .. }
+                | Operation::Overwrite { .. }
+                | Operation::Restore { .. }
+                | Operation::Merge { .. }
+                | Operation::Project { .. }
+        ) {
+            footprint.touch_column_group_set();
+        }
         match operation {
             Operation::CompositeOperation(_) => {
                 unreachable!("Footprint::of states an action set from its actions")
@@ -202,8 +225,14 @@ impl Footprint {
             // claims a reserved id claims it as a part of its own.
             Operation::ReserveFragments { .. } => {}
             // A clone commits into a dataset of its own, and legacy finds it
-            // compatible with every operation.
-            Operation::Clone { .. } => {}
+            // compatible with every operation. Branch/clone of a B-layout
+            // table is refused at the write entry; if one reaches the check
+            // anyway, it cannot be stated and conflicts with everything.
+            Operation::Clone { .. } => {
+                if read.has_column_groups() {
+                    footprint.mark_opaque();
+                }
+            }
             // A merge installs the schema and the fragment list it carries,
             // built from what it read: every fragment it read is restated,
             // and one added since is dropped, as is every field added since.

@@ -521,6 +521,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: None,

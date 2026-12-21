@@ -10,7 +10,9 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
-use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
+use lance_table::format::{
+    DataFile, IndexMetadata, Manifest, content_digest_of, is_detached_version,
+};
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
@@ -647,6 +649,7 @@ pub(super) async fn validate_new_segments(
     candidate: &Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
+    validate_added_index_segments(operation, indices)?;
     if let Operation::CreateIndex { new_indices, .. } = operation
         && is_detached_version(candidate.version)
         && !is_detached_version(table.version_id())
@@ -696,6 +699,72 @@ pub(super) async fn validate_new_segments(
             return Err(Error::not_supported(format!(
                 "Cannot validate the files of multiple segments of index '{name}' without a commit index hook"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Commit-side defense for V2 `AddIndexSegment` actions.
+///
+/// Apply already enforces owner, base, dependency and digest rules; this
+/// repeats the content-identity checks on the final segment list so a path
+/// that constructs or mutates the list later cannot publish a group-owned
+/// segment without a digest, or a recorded `content_digest` that disagrees
+/// with its files.
+fn validate_added_index_segments(operation: &Operation, indices: &[IndexMetadata]) -> Result<()> {
+    let Operation::CompositeOperation(composite) = operation else {
+        return Ok(());
+    };
+    for action in composite.iter_actions() {
+        let Action::AddIndexSegment(segment) = action else {
+            continue;
+        };
+        let parts = segment.parts();
+        // A later action in the same set (RemoveIndexSegment/DropIndex) may
+        // have removed the segment again; only the segments that remain are
+        // published and validated here.
+        let Some(metadata) = indices.iter().find(|index| index.uuid == parts.uuid) else {
+            continue;
+        };
+        metadata.validate_content_digests()?;
+        if metadata.column_group_id.is_some() {
+            let files = metadata
+                .files
+                .as_deref()
+                .filter(|files| !files.is_empty())
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "AddIndexSegment for column-group owned index '{}' (segment {}) records \
+                         no files; a group-owned segment must carry files with digests",
+                        metadata.name, metadata.uuid
+                    ))
+                })?;
+            if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for column-group owned index '{}' (segment {}) leaves file \
+                     '{}' without a digest",
+                    metadata.name, metadata.uuid, file.path
+                )));
+            }
+            if metadata.content_digest.is_none() {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for column-group owned index '{}' (segment {}) records no \
+                     content_digest",
+                    metadata.name, metadata.uuid
+                )));
+            }
+        }
+        if let (Some(files), Some(recorded)) = (metadata.files.as_deref(), &metadata.content_digest)
+            && !files.is_empty()
+        {
+            let computed = content_digest_of(files)?;
+            if computed != *recorded {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for index '{}' (segment {}) records a content_digest that \
+                     does not match its files",
+                    metadata.name, metadata.uuid
+                )));
+            }
         }
     }
     Ok(())
@@ -780,10 +849,17 @@ async fn validate_unhooked_index_coverage(
     }
     let registered = table.load_index_metadata().await?;
     for index in older {
-        if registered
-            .iter()
-            .any(|previous| index.is_relocated_from(previous))
-        {
+        if registered.iter().any(|previous| {
+            // A digest-bearing (new column-group layout) replacement is held to
+            // the strict relocation rule: same digest and owner, only base/files
+            // moved. Digest-less legacy entries keep the L0 move behavior until
+            // the global digest requirement lands.
+            if index.content_digest.is_some() || index.column_group_id.is_some() {
+                index.is_relocation_from(previous)
+            } else {
+                index.is_relocated_from(previous)
+            }
+        }) {
             // Relocating an existing segment to another base does not publish
             // new coverage; its files are copies of the already-registered
             // segment and its metadata is otherwise unchanged.

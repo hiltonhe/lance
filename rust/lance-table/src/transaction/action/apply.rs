@@ -54,6 +54,7 @@ use crate::transaction::manifest_build::{apply_range_segments, check_blob_nestin
 use crate::transaction::row_version::advance_row_id_counter;
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
+use column_group::describe_base;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -461,6 +462,11 @@ pub struct WorkingManifest {
     added_index_segments: Arc<HashSet<Uuid>>,
     /// New coverage asserted on an existing segment without rewriting its files.
     adjusted_index_coverage: Arc<HashMap<Uuid, RoaringBitmap>>,
+    /// Segments this operation removed (or cleared) from the working list,
+    /// kept so re-adding the same UUID later in the operation is still checked
+    /// against the committed segment it replaces: only a relocation (same
+    /// content digest and owner, base/files moved) may reuse a committed UUID.
+    removed_index_segments: Arc<HashMap<Uuid, IndexMetadata>>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -647,6 +653,7 @@ impl WorkingManifest {
             touched_index_names: Default::default(),
             added_index_segments: Default::default(),
             adjusted_index_coverage: Default::default(),
+            removed_index_segments: Default::default(),
             tombstoned_fields: Default::default(),
             updates_field_metadata: false,
             value_changed_fragments: Default::default(),
@@ -1161,20 +1168,49 @@ impl WorkingManifest {
         self.current_manifest.version + 1
     }
 
-    /// Add an index segment. A segment's uuid identifies it, so re-adding one
-    /// that is already there is a mistake rather than a replacement -- swapping
-    /// a segment out is a [`RemoveIndexSegment`](super::RemoveIndexSegment)
-    /// followed by an add.
+    /// Add an index segment, or relocate one that is already there.
+    ///
+    /// A segment's uuid identifies it, so re-adding one with different content
+    /// is a mistake rather than a replacement. The one reuse a committed UUID
+    /// allows is a relocation: same content digest and owner, only the base and
+    /// file materialization move. A segment removed earlier in the operation is
+    /// checked against the metadata it was removed with, so
+    /// `RemoveIndexSegment` + `AddIndexSegment` cannot smuggle in new content
+    /// under an old UUID either.
     pub(super) fn add_index_segment(&mut self, segment: IndexMetadata) -> ApplyResult<()> {
-        if self.indices.iter().any(|index| index.uuid == segment.uuid) {
-            return Err(ApplyError::rejected(format!(
-                "index segment {} is already part of the dataset; a segment is added once",
-                segment.uuid
-            )));
+        let name = segment.name.clone();
+        let uuid = segment.uuid;
+        let existing = match self
+            .indices
+            .iter()
+            .position(|index| index.uuid == segment.uuid)
+        {
+            Some(position) => Some((Some(position), self.indices[position].clone())),
+            None => self
+                .removed_index_segments
+                .get(&segment.uuid)
+                .cloned()
+                .map(|removed| (None, removed)),
+        };
+        if let Some((position, previous)) = existing {
+            if let Some(reason) = segment.relocation_mismatch(&previous) {
+                return Err(ApplyError::rejected(format!(
+                    "index segment {} is already part of the dataset and cannot be replaced: \
+                     {reason}. A committed segment UUID may only be reused for a relocation \
+                     (same content_digest and owner, changing only base_id/files); rebuild with \
+                     a new UUID instead",
+                    segment.uuid
+                )));
+            }
+            match position {
+                Some(position) => Arc::make_mut(&mut self.indices)[position] = segment,
+                None => Arc::make_mut(&mut self.indices).push(segment),
+            }
+        } else {
+            Arc::make_mut(&mut self.indices).push(segment);
         }
-        Arc::make_mut(&mut self.touched_index_names).insert(segment.name.clone());
-        Arc::make_mut(&mut self.added_index_segments).insert(segment.uuid);
-        Arc::make_mut(&mut self.indices).push(segment);
+        Arc::make_mut(&mut self.touched_index_names).insert(name);
+        Arc::make_mut(&mut self.added_index_segments).insert(uuid);
         Ok(())
     }
 
@@ -1188,6 +1224,7 @@ impl WorkingManifest {
             )));
         };
         let removed = Arc::make_mut(&mut self.indices).remove(position);
+        Arc::make_mut(&mut self.removed_index_segments).insert(removed.uuid, removed.clone());
         if name == MEM_WAL_INDEX_NAME
             && !self.added_index_segments.contains(&uuid)
             && self.removed_mem_wal.is_none()
@@ -1200,11 +1237,22 @@ impl WorkingManifest {
     /// Remove every segment of the index `name`.
     pub(super) fn drop_index(&mut self, name: &str) -> ApplyResult<()> {
         let before = self.indices.len();
-        Arc::make_mut(&mut self.indices).retain(|index| index.name != name);
+        let mut removed = Vec::new();
+        Arc::make_mut(&mut self.indices).retain(|index| {
+            if index.name == name {
+                removed.push(index.clone());
+                false
+            } else {
+                true
+            }
+        });
         if self.indices.len() == before {
             return Err(ApplyError::rejected(format!(
                 "DropIndex names index '{name}', which has no segment in the dataset"
             )));
+        }
+        for index in removed {
+            Arc::make_mut(&mut self.removed_index_segments).insert(index.uuid, index);
         }
         Ok(())
     }
@@ -1546,6 +1594,11 @@ impl WorkingManifest {
         Arc::make_mut(&mut self.promoted_blob_fields).clear();
         self.fragments.clear();
         self.added_fragment_order = Arc::new(burned);
+        // Reset drops every index; remember what it dropped so re-adding one of
+        // those UUIDs in this operation is still held to the relocation rule.
+        for index in self.indices.iter() {
+            Arc::make_mut(&mut self.removed_index_segments).insert(index.uuid, index.clone());
+        }
         Arc::make_mut(&mut self.indices).clear();
         Arc::make_mut(&mut self.added_index_segments).clear();
         Arc::make_mut(&mut self.adjusted_index_coverage).clear();
@@ -2449,6 +2502,27 @@ fn validate_index_segment_sets(
         };
         let mut covered = first.fragment_bitmap.clone().unwrap_or_default();
         for segment in segments {
+            if segment.column_group_id != first.column_group_id {
+                return Err(ApplyError::rejected(format!(
+                    "index '{name}' has segment {} owned by column group {:?} beside segment {} \
+                     owned by column group {:?}; the segments of one index must have the same \
+                     owner",
+                    segment.uuid, segment.column_group_id, first.uuid, first.column_group_id,
+                )));
+            }
+            // Group-owned segments all live on the owner's base. Root/global
+            // segments (`column_group_id == None`) may sit on different bases,
+            // matching upstream imported and global index placement.
+            if first.column_group_id.is_some() && segment.base_id != first.base_id {
+                return Err(ApplyError::rejected(format!(
+                    "index '{name}' has group-owned segment {} on {} beside segment {} on {}; \
+                     group-owned segments of one index must share one base",
+                    segment.uuid,
+                    describe_base(segment.base_id),
+                    first.uuid,
+                    describe_base(first.base_id),
+                )));
+            }
             if segment.fields != first.fields || segment.covering_fields != first.covering_fields {
                 return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} over fields {:?} (carried {:?}) beside segment {} \
@@ -2732,6 +2806,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: Some(Ref::Committed(u64::from(clustering_id))),
@@ -2972,6 +3047,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: None,
@@ -4112,6 +4188,7 @@ mod tests {
             covered_fragments: Some(Vec::new()),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             clustering_id: None,
@@ -4467,6 +4544,7 @@ mod tests {
                         covered_fragments: None,
                         files: Vec::new(),
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: None,
@@ -4523,6 +4601,7 @@ mod tests {
                             covered_fragments: None,
                             files: Vec::new(),
                             base: None,
+                            column_group: None,
                             created_at: None,
                             dataset_version: None,
                             clustering_id: None,
@@ -5047,6 +5126,7 @@ mod tests {
                             covered_fragments: Some(vec![Ref::Committed(0)]),
                             files: Vec::new(),
                             base: None,
+                            column_group: None,
                             created_at: None,
                             dataset_version: None,
                             clustering_id: None,
@@ -5295,6 +5375,7 @@ mod tests {
                 covered_fragments: None,
                 files: Vec::new(),
                 base: None,
+                column_group: None,
                 created_at: None,
                 dataset_version: None,
                 clustering_id: None,
@@ -5984,6 +6065,7 @@ mod tests {
                         covered_fragments: Some(vec![Ref::Local(0)]),
                         files: Vec::new(),
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: None,
@@ -6282,6 +6364,7 @@ mod tests {
                 covered_fragments: Some(fragments.into_iter().map(Ref::Committed).collect()),
                 files: Vec::new(),
                 base: None,
+                column_group: None,
                 created_at: None,
                 dataset_version: None,
                 clustering_id: None,

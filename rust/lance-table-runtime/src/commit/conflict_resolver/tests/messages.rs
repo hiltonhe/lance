@@ -266,3 +266,43 @@ fn test_a_replay_conflict_without_a_step_names_the_operation() {
          primary key no longer holds. Retry the operation."
     );
 }
+
+/// A column-group conflict says which part of the group state changed, without
+/// naming actions or footprint parts to the user.
+#[rstest::rstest]
+#[case::group_set(Part::ColumnGroupSet, "the column groups changed")]
+#[case::group_name(Part::ColumnGroupName, "a column-group name or version changed")]
+#[case::group_definition(Part::ColumnGroupDefinition(0), "column group 0 changed")]
+#[case::group_data(
+    Part::ColumnGroupData(0),
+    "the data or index state of column group 0 changed"
+)]
+#[case::group_field_data(
+    Part::ColumnGroupFieldData(1),
+    "the data of field 'b' that is joining a column group changed"
+)]
+fn test_a_window_conflict_names_the_column_group_state_that_changed(
+    #[case] part: Part,
+    #[case] reason: &str,
+) {
+    let conflict = Conflict {
+        steps: vec![0],
+        other_steps: 0,
+        cause: ConflictCause::Changed(part),
+        committed: Some(0),
+    };
+    let theirs = action_set("define column group");
+    let message = window_conflict_message(
+        &conflict,
+        &Operation::CompositeOperation(steps(&["add column group"])),
+        &read_schema(),
+        &[(7, &theirs)],
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Commit conflict with a concurrent step \"define column group\" (version 7) in step \
+             \"add column group\": {reason}. Retry the operation."
+        )
+    );
+}

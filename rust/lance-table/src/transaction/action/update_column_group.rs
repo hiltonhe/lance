@@ -211,12 +211,46 @@ impl UpdateColumnGroup {
         false
     }
 
-    /// TODO(column-group B, WP3b): emit the `ColumnGroupSet` /
-    /// `ColumnGroupDefinition(g)` / `ColumnGroupName` / data/base parts from
-    /// design v3.7 §5.5. Until the footprint parts exist, mark the action
-    /// opaque so it conflicts with every concurrent commit (fail-closed).
+    /// Record what updating a group depends on.
+    ///
+    /// Always the whole group state and, for a committed group, its definition:
+    /// a concurrent group-state or same-group change conflicts. A rename also
+    /// claims the named-key set (it installs or clears a key). A membership or
+    /// base change claims the group's data state (definition, object pointer
+    /// and root member files) and the root data and existence of every
+    /// committed field added or removed; a same-operation `AddBase` covers a
+    /// local base, and committed bases are immutable.
+    ///
+    /// A group minted earlier in the same operation has no committed definition
+    /// or data; the `AddColumnGroup` already claimed the group state, key and
+    /// member parts.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.mark_opaque();
+        footprint.touch_column_group_set();
+        let committed_group = self
+            .group
+            .committed()
+            .and_then(|group_id| u32::try_from(group_id).ok());
+        if let Some(group_id) = committed_group {
+            footprint.touch_column_group_definition(group_id);
+        }
+        if self.name.is_some() || self.version.is_some() {
+            footprint.touch_column_group_name();
+        }
+        let changes_members_or_base = !self.add_field_ids.is_empty()
+            || !self.remove_field_ids.is_empty()
+            || self.base.is_some()
+            || self.clear_base;
+        if changes_members_or_base
+            && let Some(group_id) = committed_group
+        {
+            footprint.touch_column_group_data(group_id);
+        }
+        for field in self.add_field_ids.iter().chain(&self.remove_field_ids) {
+            if let FieldRef::Committed(id) = field {
+                footprint.require_field(*field);
+                footprint.touch_column_group_field_data(*id);
+            }
+        }
     }
 }
 

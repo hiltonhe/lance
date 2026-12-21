@@ -143,12 +143,27 @@ impl AddColumnGroup {
         false
     }
 
-    /// TODO(column-group B, WP3b): emit the `ColumnGroupSet` /
-    /// `ColumnGroupName` / field / base parts from design v3.7 §5.5. Until the
-    /// footprint parts exist, mark the action opaque so it conflicts with
-    /// every concurrent commit (fail-closed rather than silently compatible).
+    /// Record what minting a group depends on: the whole group state (a new
+    /// definition and high-water mark are written), the set of named keys when
+    /// the group installs one, and the root data and existence of every
+    /// committed member field, so a concurrent root append or drop of a field
+    /// the group is about to own conflicts. A new group has no committed
+    /// definition or data yet, so there is nothing else to claim.
+    ///
+    /// A base given as `Ref::Local` is registered by an `AddBase` in the same
+    /// operation, which claims its name and location; a committed base is
+    /// immutable (bases are only ever added), so no base part is needed here.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.mark_opaque();
+        footprint.touch_column_group_set();
+        if !self.name.is_empty() {
+            footprint.touch_column_group_name();
+        }
+        for field in &self.field_ids {
+            if let FieldRef::Committed(id) = field {
+                footprint.require_field(*field);
+                footprint.touch_column_group_field_data(*id);
+            }
+        }
     }
 }
 

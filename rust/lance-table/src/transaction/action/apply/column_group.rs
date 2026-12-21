@@ -51,7 +51,7 @@ pub(in crate::transaction::action) fn validate_group_name_version(
     Ok(())
 }
 
-fn describe_base(base_id: Option<u32>) -> String {
+pub(in crate::transaction::action) fn describe_base(base_id: Option<u32>) -> String {
     match base_id {
         Some(id) => format!("base {id}"),
         None => "the dataset root".to_string(),
@@ -59,6 +59,20 @@ fn describe_base(base_id: Option<u32>) -> String {
 }
 
 impl WorkingManifest {
+    /// Whether the working table is in the column-group layout.
+    ///
+    /// True when the landing manifest already carries group state (definitions,
+    /// refs, the high-water mark or the paired layout flag) or when a group
+    /// action in this operation put it there. An empty LB still counts: dropping
+    /// every group leaves the high-water mark and sticky layout flag behind.
+    pub(in crate::transaction::action) fn is_column_group_layout(&self) -> bool {
+        self.current_manifest.has_column_groups()
+            || !self.column_groups.is_empty()
+            || self.group_high_water.is_some()
+            || !self.new_group_ids.is_empty()
+            || !self.removed_group_ids.is_empty()
+    }
+
     /// Look up a live working definition by its group id.
     pub(in crate::transaction::action) fn group_by_id(
         &self,

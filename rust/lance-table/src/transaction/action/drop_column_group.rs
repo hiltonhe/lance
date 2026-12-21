@@ -110,12 +110,27 @@ impl DropColumnGroup {
         false
     }
 
-    /// TODO(column-group B, WP3b): emit the `ColumnGroupSet` /
-    /// `ColumnGroupDefinition(g)` / data / index parts from design v3.7 §5.5.
-    /// Until the footprint parts exist, mark the action opaque so it conflicts
-    /// with every concurrent commit (fail-closed).
+    /// Record what dropping a group depends on: the whole group state, the
+    /// group's definition and data state for a committed group, and the set of
+    /// named keys.
+    ///
+    /// The footprint cannot read the manifest to learn whether the dropped
+    /// group is named, and the key set is one part, so the part is claimed
+    /// unconditionally; a drop already claims the whole group state, so this
+    /// only spells the dependency out. A group minted earlier in the same
+    /// operation has no committed definition or data; its `AddColumnGroup`
+    /// claimed those parts.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.mark_opaque();
+        footprint.touch_column_group_set();
+        if let Some(group_id) = self
+            .group
+            .committed()
+            .and_then(|group_id| u32::try_from(group_id).ok())
+        {
+            footprint.touch_column_group_definition(group_id);
+            footprint.touch_column_group_data(group_id);
+        }
+        footprint.touch_column_group_name();
     }
 }
 

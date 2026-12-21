@@ -372,6 +372,7 @@ mod tests {
                         digest: None,
                     }],
                     base: Some(Ref::Local(1)),
+                    column_group: None,
                     created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
                     dataset_version: Some(3),
                     clustering_id,

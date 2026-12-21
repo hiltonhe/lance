@@ -30,6 +30,7 @@
 //! Each action states its parts in its own module. The named operations, which
 //! have no actions to ask, are in `legacy`; the comparison is in `window`.
 
+mod column_group;
 mod legacy;
 mod window;
 
@@ -108,6 +109,26 @@ pub enum Part {
     BaseName(String),
     /// Whether a base at this location exists.
     BaseLocation(String),
+    /// The whole column-group state: definitions, pointers to group objects,
+    /// the group-id high-water mark and the sharded schema directory.
+    ///
+    /// The storage object of a group is content addressed, so its pointer
+    /// changes whenever the group's data, indices or coverage do. A pending
+    /// transaction that changes or depends on group state touches this part;
+    /// a V2 group-index action touches only its group's definition instead, so
+    /// a committed group-state change elsewhere does not block it.
+    ColumnGroupSet,
+    /// The set of non-empty `(name, version)` keys of the column groups.
+    ColumnGroupName,
+    /// One group's definition: whether it exists and its name, version,
+    /// members and data base.
+    ColumnGroupDefinition(u32),
+    /// One group's data and index state: its definition, the pointer to its
+    /// storage object, and the root files carrying its member fields.
+    ColumnGroupData(u32),
+    /// The root data files carrying one field, which a group change that adds
+    /// or removes the field must not race with.
+    ColumnGroupFieldData(i32),
 }
 
 /// One of the string maps a manifest carries.
@@ -876,6 +897,45 @@ impl Footprint {
             self.touch(Part::BaseName(name.clone()));
         }
         self.touch(Part::BaseLocation(base.path.clone()));
+    }
+
+    /// Record that this transaction depends on the whole column-group state
+    /// unchanged: the definitions, the pointers to group objects, the
+    /// high-water mark and the schema directory.
+    ///
+    /// Every pending operation that changes group state touches this part, and
+    /// so does every legacy data or index operation on a B-layout table: on a
+    /// plain table the window's group state is empty on both sides, so the part
+    /// changes no existing verdict.
+    pub(super) fn touch_column_group_set(&mut self) {
+        self.touch(Part::ColumnGroupSet);
+    }
+
+    /// Record that this transaction depends on group `group_id`'s definition
+    /// unchanged: its existence, name, version, members and data base.
+    pub(super) fn touch_column_group_definition(&mut self, group_id: u32) {
+        self.touch(Part::ColumnGroupDefinition(group_id));
+    }
+
+    /// Record that this transaction depends on the set of named group keys
+    /// unchanged. Only a create or rename that installs a key, or a drop of a
+    /// named group, needs it; anonymous groups cannot collide on a key.
+    pub(super) fn touch_column_group_name(&mut self) {
+        self.touch(Part::ColumnGroupName);
+    }
+
+    /// Record that this transaction depends on group `group_id`'s data and
+    /// index state unchanged: its definition, its object pointer and the root
+    /// files of its members.
+    pub(super) fn touch_column_group_data(&mut self, group_id: u32) {
+        self.touch(Part::ColumnGroupData(group_id));
+    }
+
+    /// Record that this transaction depends on `field`'s root data files
+    /// unchanged, for a group change that adds or removes the field: a
+    /// concurrent root or ungrouped append to the field changes them.
+    pub(super) fn touch_column_group_field_data(&mut self, field: i32) {
+        self.touch(Part::ColumnGroupFieldData(field));
     }
 
     /// Mark this transaction as one whose footprint cannot be stated.

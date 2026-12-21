@@ -206,6 +206,7 @@ impl IndexSegment {
             ),
             files: self.files.unwrap_or_default(),
             base: None,
+            column_group: None,
             created_at: self.created_at,
             dataset_version: Some(self.dataset_version),
             clustering_id: self.clustering_id.map(|id| Ref::Committed(u64::from(id))),

@@ -34,6 +34,13 @@ const FTS_V4_INDEXED_FRAGMENTS: &str = "lance.fts.v4_indexed_fragments";
 /// imported data whose content identity was not recorded.
 pub const CONTENT_DIGEST_LEN: usize = 32;
 
+/// Domain separator for [`content_digest_of`].
+///
+/// The length is fixed so a reader can verify the encoding without consulting
+/// this implementation: the digest covers this byte string, then a little-endian
+/// `u32` file count, then one entry per file in path-byte order.
+pub const CONTENT_DIGEST_DOMAIN: &[u8] = b"lance.index.content_digest.v1";
+
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFile {
@@ -85,6 +92,102 @@ fn content_digest_length_error(index_name: &str, subject: &str, len: usize) -> S
         "index '{index_name}' {subject} is {len} bytes; a content digest must be \
          {CONTENT_DIGEST_LEN} bytes (BLAKE3-256)"
     )
+}
+
+/// The canonical content digest of an index segment's file list.
+///
+/// The encoding is frozen so independent implementations agree byte for byte:
+///
+/// ```text
+/// encode = b"lance.index.content_digest.v1"
+///        || u32_le(files.len())
+///        || for each file sorted by path bytes ascending:
+///             u32_le(path.len()) || path_utf8
+///             || u64_le(size_bytes)
+///             || u64_le(file_metadata_size_bytes)   // absent => 0
+///             || digest (32 bytes)
+/// content_digest = BLAKE3-256(encode)
+/// ```
+///
+/// `base_id` is deliberately absent: a relocation keeps the digest. Every file
+/// must record a 32-byte digest and paths must be unique. An empty list is
+/// legal at this layer and hashes the domain plus a zero count; writers that
+/// require at least one file reject that before calling here.
+pub fn content_digest_of(files: &[IndexFile]) -> Result<Vec<u8>> {
+    let mut sorted: Vec<&IndexFile> = files.iter().collect();
+    sorted.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    for pair in sorted.windows(2) {
+        if pair[0].path == pair[1].path {
+            return Err(Error::invalid_input(format!(
+                "index segment file list repeats path '{}'; a content digest requires unique \
+                 file paths",
+                pair[0].path
+            )));
+        }
+    }
+
+    let count = u32::try_from(sorted.len()).map_err(|_| {
+        Error::invalid_input(format!(
+            "index segment has {} files, which does not fit a content-digest file count",
+            sorted.len()
+        ))
+    })?;
+    let mut encoded = Vec::with_capacity(
+        CONTENT_DIGEST_DOMAIN.len() + 4 + sorted.len() * (4 + 8 + 8 + CONTENT_DIGEST_LEN + 32),
+    );
+    encoded.extend_from_slice(CONTENT_DIGEST_DOMAIN);
+    encoded.extend_from_slice(&count.to_le_bytes());
+    for file in sorted {
+        let path_len = u32::try_from(file.path.len()).map_err(|_| {
+            Error::invalid_input(format!(
+                "index segment file path of {} bytes is too long to encode in a content digest",
+                file.path.len()
+            ))
+        })?;
+        let digest = file.digest.as_deref().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "index segment file '{}' has no digest; a content digest requires every file to \
+                 record its 32-byte BLAKE3-256 digest",
+                file.path
+            ))
+        })?;
+        if digest.len() != CONTENT_DIGEST_LEN {
+            return Err(Error::invalid_input(format!(
+                "index segment file '{}' digest is {} bytes; a content digest requires a \
+                 {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest",
+                file.path,
+                digest.len()
+            )));
+        }
+        encoded.extend_from_slice(&path_len.to_le_bytes());
+        encoded.extend_from_slice(file.path.as_bytes());
+        encoded.extend_from_slice(&file.size_bytes.to_le_bytes());
+        encoded.extend_from_slice(
+            &file
+                .file_metadata_size_bytes
+                .map_or(0, NonZero::get)
+                .to_le_bytes(),
+        );
+        encoded.extend_from_slice(digest);
+    }
+    Ok(blake3::hash(&encoded).as_bytes().to_vec())
+}
+
+/// Whether two file lists record the same `(path, size, metadata size, digest)`
+/// entries, regardless of order.
+fn same_file_set(left: &[IndexFile], right: &[IndexFile]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    fn key(file: &IndexFile) -> (&str, u64, u64, Option<&[u8]>) {
+        (
+            file.path.as_str(),
+            file.size_bytes,
+            file.file_metadata_size_bytes.map_or(0, NonZero::get),
+            file.digest.as_deref(),
+        )
+    }
+    left.iter().map(key).collect::<BTreeSet<_>>() == right.iter().map(key).collect::<BTreeSet<_>>()
 }
 
 /// Index metadata
@@ -454,6 +557,11 @@ impl IndexMetadata {
     /// a relocation keeps `column_group_id` and `content_digest`. A digest-less
     /// entry only relocates to another digest-less entry; requiring a digest
     /// for new column-group writes is enforced by the write paths.
+    ///
+    /// This legacy predicate keeps L0 behavior for digest-less entries. The
+    /// column-group layout's UUID-immutability rule uses
+    /// [`Self::relocation_mismatch`], which requires a recorded `content_digest` on
+    /// both sides and compares the file lists as sets.
     pub fn is_relocated_from(&self, previous: &Self) -> bool {
         if self.uuid != previous.uuid || self.base_id == previous.base_id {
             return false;
@@ -509,6 +617,112 @@ impl IndexMetadata {
             file.validate_digest(&self.name)?;
         }
         Ok(())
+    }
+
+    /// Why `candidate` is not a relocation of `previous`, or `None` when it is.
+    ///
+    /// A relocation reuses a committed segment UUID only for its existing
+    /// content at a new location: the logical identity, coverage, build
+    /// provenance, owner and `content_digest` are unchanged; only `base_id`
+    /// and the materialization of `files` may differ. Both entries must record
+    /// a `content_digest` and the previous `files`, when recorded, must match
+    /// the candidate's entries as a set. Digest-less legacy/imported segments
+    /// cannot relocate: without a digest nothing proves the bytes are the same.
+    ///
+    /// The candidate's own `files` must also agree with its `content_digest`
+    /// when it records them, so a caller cannot claim an unchanged digest while
+    /// pointing at other files.
+    pub fn relocation_mismatch(&self, previous: &Self) -> Option<String> {
+        if self.uuid != previous.uuid {
+            return Some(format!(
+                "segment {} is not the existing segment {}",
+                self.uuid, previous.uuid
+            ));
+        }
+        if self.column_group_id != previous.column_group_id {
+            return Some(format!(
+                "column-group owner changed from {:?} to {:?}; a segment cannot change owner",
+                previous.column_group_id, self.column_group_id
+            ));
+        }
+        let (Some(previous_digest), Some(candidate_digest)) =
+            (&previous.content_digest, &self.content_digest)
+        else {
+            return Some(
+                "both the previous segment and the replacement must record a content_digest; \
+                 digest-less legacy/imported segments cannot relocate"
+                    .to_string(),
+            );
+        };
+        if previous_digest != candidate_digest {
+            return Some(
+                "content_digest changed; a relocation must keep the same content".to_string(),
+            );
+        }
+        match (&previous.files, &self.files) {
+            (Some(previous_files), Some(candidate_files)) => {
+                if !same_file_set(previous_files, candidate_files) {
+                    return Some(
+                        "files differ from the previous segment; a relocation must keep the same \
+                         (path, size, metadata size, digest) entries"
+                            .to_string(),
+                    );
+                }
+            }
+            (Some(_), None) => {
+                return Some(
+                    "the replacement drops the file list; a relocation must keep the previous \
+                     files"
+                        .to_string(),
+                );
+            }
+            // The previous entry predates persisted file lists. Materializing
+            // them is allowed; the equal content_digest above is what pins the
+            // bytes.
+            (None, _) => {}
+        }
+        // Whenever the replacement records files, they must hash to the digest
+        // both sides claim is unchanged.
+        if let Some(candidate_files) = self.files.as_deref() {
+            match content_digest_of(candidate_files) {
+                Ok(computed) if computed == *candidate_digest => {}
+                Ok(_) => {
+                    return Some(
+                        "content_digest does not match the replacement's files".to_string(),
+                    );
+                }
+                Err(error) => {
+                    return Some(format!(
+                        "cannot verify the replacement's files against its content_digest: {error}"
+                    ));
+                }
+            }
+        }
+        let mut expected = previous.clone();
+        expected.base_id = self.base_id;
+        expected.files = self.files.clone();
+        if expected != *self {
+            return Some(
+                "fields other than base_id and files changed; a relocation may only move the \
+                 segment or materialize its files"
+                    .to_string(),
+            );
+        }
+        let base_changed = self.base_id != previous.base_id;
+        let materialized = previous.files.is_none() && self.files.is_some();
+        if !base_changed && !materialized {
+            return Some(
+                "neither base_id nor files changed; use a new UUID to rebuild a segment"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    /// Whether this entry is a valid relocation of `previous` under the
+    /// column-group UUID-immutability rule; see [`Self::relocation_mismatch`].
+    pub fn is_relocation_from(&self, previous: &Self) -> bool {
+        self.relocation_mismatch(previous).is_none()
     }
 
     /// Returns the run-optimized serialized size of this fragment bitmap.
@@ -2545,5 +2759,218 @@ mod tests {
         let mut replaced_file_digest = moved_file_digest.clone();
         replaced_file_digest.files = Some(vec![file_digest(0x44)]);
         assert!(!replaced_file_digest.is_relocated_from(&with_file_digest));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Golden vectors for the frozen content-digest encoding. The expected
+    /// digests were computed independently from the specification
+    /// (`domain || u32_le(count) || entries`) with a standalone BLAKE3-256
+    /// implementation, so a change to the encoding is caught here.
+    #[test]
+    fn test_content_digest_golden_vectors() {
+        // Empty file list: domain || count = 0.
+        assert_eq!(
+            hex(&content_digest_of(&[]).unwrap()),
+            "84ca891fdcd8a10b273c7afe3c957b70cfc12010174c0acc5a28f6fd73145ff3"
+        );
+
+        // One file: path "index.idx", size 1024, metadata size 64, digest
+        // 0x00..=0x1f. Its encoding is
+        //   6c616e63652e696e6465782e636f6e74656e745f6469676573742e7631
+        //   01000000 09000000 696e6465782e696478 0004000000000000
+        //   4000000000000000 000102...1f
+        let single = IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 1024,
+            file_metadata_size_bytes: NonZero::new(64),
+            digest: Some((0u8..32).collect()),
+        };
+        assert_eq!(
+            hex(&content_digest_of(std::slice::from_ref(&single)).unwrap()),
+            "b8c8b474c39eec5ee2ef87f51d4700a24278b922821d5b3375a5365ed7c5b750"
+        );
+
+        // Multiple files hash in path-byte order; input order does not matter.
+        // The third path is non-ASCII UTF-8, which sorts after ASCII paths.
+        let files = vec![
+            IndexFile {
+                path: "z.idx".into(),
+                size_bytes: 4096,
+                file_metadata_size_bytes: None,
+                digest: Some(vec![0xAA; CONTENT_DIGEST_LEN]),
+            },
+            IndexFile {
+                path: "a.idx".into(),
+                size_bytes: 17,
+                file_metadata_size_bytes: NonZero::new(9),
+                digest: Some(vec![0xBB; CONTENT_DIGEST_LEN]),
+            },
+            IndexFile {
+                path: "索引.idx".into(),
+                size_bytes: 1,
+                file_metadata_size_bytes: NonZero::new(2),
+                digest: Some(vec![0xCC; CONTENT_DIGEST_LEN]),
+            },
+        ];
+        let expected = "7e4d61cf650546ead4a8b0296f1ef359975aeaf80a2bf4b961bff7bd69f4ea71";
+        assert_eq!(hex(&content_digest_of(&files).unwrap()), expected);
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(hex(&content_digest_of(&reversed).unwrap()), expected);
+
+        // Every encoded component participates in the digest.
+        let mut changed = files.clone();
+        changed[0].size_bytes += 1;
+        assert_ne!(hex(&content_digest_of(&changed).unwrap()), expected);
+        let mut changed = files.clone();
+        changed[0].file_metadata_size_bytes = NonZero::new(1);
+        assert_ne!(hex(&content_digest_of(&changed).unwrap()), expected);
+        let mut changed = files.clone();
+        changed[0].digest = Some(vec![0xAB; CONTENT_DIGEST_LEN]);
+        assert_ne!(hex(&content_digest_of(&changed).unwrap()), expected);
+    }
+
+    #[test]
+    fn test_content_digest_rejects_incomplete_and_duplicate_files() {
+        let file = |path: &str, digest: Option<Vec<u8>>| IndexFile {
+            path: path.into(),
+            size_bytes: 8,
+            file_metadata_size_bytes: None,
+            digest,
+        };
+
+        // A file without a digest cannot be content-addressed.
+        let err = content_digest_of(&[file("index.idx", None)]).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("index.idx"), "{err}");
+        assert!(err.to_string().contains("no digest"), "{err}");
+
+        // A digest of any length but 32 bytes is rejected.
+        for len in [0usize, 31, 33] {
+            let err = content_digest_of(&[file("index.idx", Some(vec![0xAB; len]))]).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains("index.idx"), "{err}");
+            assert!(err.to_string().contains(&format!("{len} bytes")), "{err}");
+        }
+
+        // Duplicate paths are ambiguous: one path would name two entries.
+        let good = Some(vec![0x11; CONTENT_DIGEST_LEN]);
+        let err =
+            content_digest_of(&[file("a.idx", good.clone()), file("a.idx", good)]).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("repeats path 'a.idx'"), "{err}");
+    }
+
+    /// `relocation_mismatch` is the column-group UUID-immutability rule: a
+    /// committed UUID may be reused only for the same content at another
+    /// location, with a recorded digest on both sides.
+    #[test]
+    fn test_relocation_mismatch_requires_digest_owner_and_file_set() {
+        let files = vec![
+            IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 128,
+                file_metadata_size_bytes: NonZero::new(16),
+                digest: Some(vec![0x33; CONTENT_DIGEST_LEN]),
+            },
+            IndexFile {
+                path: "auxiliary.idx".into(),
+                size_bytes: 64,
+                file_metadata_size_bytes: None,
+                digest: Some(vec![0x44; CONTENT_DIGEST_LEN]),
+            },
+        ];
+        let content_digest = content_digest_of(&files).unwrap();
+        let mut previous = index_metadata_with(vec![0], vec![]);
+        previous.base_id = Some(1);
+        previous.column_group_id = Some(3);
+        previous.files = Some(files.clone());
+        previous.content_digest = Some(content_digest.clone());
+
+        // Same content, owner and metadata, moved to another base: valid.
+        let mut moved = previous.clone();
+        moved.base_id = Some(2);
+        assert_eq!(moved.relocation_mismatch(&previous), None);
+        assert!(moved.is_relocation_from(&previous));
+
+        // Reordered file list is the same set.
+        let mut reordered_files = files.clone();
+        reordered_files.reverse();
+        let mut reordered = moved.clone();
+        reordered.files = Some(reordered_files);
+        assert!(reordered.is_relocation_from(&previous));
+
+        // Different content digest cannot relocate.
+        let mut changed_content = moved.clone();
+        changed_content.content_digest = Some(vec![0x55; CONTENT_DIGEST_LEN]);
+        let reason = changed_content.relocation_mismatch(&previous).unwrap();
+        assert!(reason.contains("content_digest changed"), "{reason}");
+
+        // Different owner cannot relocate.
+        let mut changed_owner = moved.clone();
+        changed_owner.column_group_id = Some(4);
+        let reason = changed_owner.relocation_mismatch(&previous).unwrap();
+        assert!(reason.contains("owner changed"), "{reason}");
+
+        // Different file set cannot relocate even with the old digest.
+        let mut changed_files = moved.clone();
+        changed_files.files = Some(vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 129,
+            file_metadata_size_bytes: NonZero::new(16),
+            digest: Some(vec![0x33; CONTENT_DIGEST_LEN]),
+        }]);
+        let reason = changed_files.relocation_mismatch(&previous).unwrap();
+        assert!(reason.contains("files differ"), "{reason}");
+
+        // A non-placement field cannot change.
+        let mut changed_name = moved.clone();
+        changed_name.name = "other".into();
+        let reason = changed_name.relocation_mismatch(&previous).unwrap();
+        assert!(
+            reason.contains("fields other than base_id and files changed"),
+            "{reason}"
+        );
+
+        // Re-adding the same location and files is not a relocation.
+        let reason = previous.relocation_mismatch(&previous).unwrap();
+        assert!(
+            reason.contains("neither base_id nor files changed"),
+            "{reason}"
+        );
+
+        // Digest-less entries cannot relocate, in either direction.
+        let mut digestless = moved.clone();
+        digestless.content_digest = None;
+        let reason = digestless.relocation_mismatch(&previous).unwrap();
+        assert!(reason.contains("content_digest"), "{reason}");
+        let mut legacy = previous.clone();
+        legacy.files = Some(vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 128,
+            file_metadata_size_bytes: NonZero::new(16),
+            digest: None,
+        }]);
+        legacy.content_digest = None;
+        let mut legacy_moved = legacy.clone();
+        legacy_moved.base_id = Some(2);
+        let reason = legacy_moved.relocation_mismatch(&legacy).unwrap();
+        assert!(reason.contains("content_digest"), "{reason}");
+
+        // Materializing a previously unrecorded file list is allowed when the
+        // digests agree.
+        let mut no_files = previous.clone();
+        no_files.files = None;
+        let mut materialized = no_files.clone();
+        materialized.base_id = Some(2);
+        materialized.files = Some(files.clone());
+        assert_eq!(materialized.relocation_mismatch(&no_files), None);
+        // Even at the same base, materialization is a placement change.
+        let mut materialized_same_base = no_files.clone();
+        materialized_same_base.files = Some(files);
+        assert_eq!(materialized_same_base.relocation_mismatch(&no_files), None);
     }
 }

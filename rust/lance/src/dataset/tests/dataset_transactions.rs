@@ -5436,6 +5436,7 @@ mod composite {
             covered_fragments: Some(covered),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             clustering_id: None,
@@ -5883,6 +5884,9 @@ mod composite {
                     .map(|ids| ids.iter().map(|id| Ref::Committed(id as u64)).collect()),
                 files: metadata.files.unwrap_or_default(),
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
+                column_group: metadata
+                    .column_group_id
+                    .map(|id| Ref::Committed(u64::from(id))),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
                 clustering_id: metadata

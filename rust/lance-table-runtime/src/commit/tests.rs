@@ -2547,6 +2547,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
                 digest: None,
             }],
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             data_change: false,

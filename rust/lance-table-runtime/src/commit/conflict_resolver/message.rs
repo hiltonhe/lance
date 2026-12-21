@@ -220,6 +220,20 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Part::Map(map) => format!("the {} changed", map_name(schema, map)),
             Part::BaseName(name) => format!("a base named '{name}' was added"),
             Part::BaseLocation(path) => format!("a base at '{path}' was added"),
+            Part::ColumnGroupSet => "the column groups changed".to_string(),
+            Part::ColumnGroupName => "a column-group name or version changed".to_string(),
+            Part::ColumnGroupDefinition(group_id) => {
+                format!("column group {group_id} changed")
+            }
+            Part::ColumnGroupData(group_id) => {
+                format!("the data or index state of column group {group_id} changed")
+            }
+            Part::ColumnGroupFieldData(field_id) => {
+                format!(
+                    "the data of {} that is joining a column group changed",
+                    field(schema, *field_id)
+                )
+            }
         },
         ConflictCause::Collision(collision) => match collision {
             Collision::SchemaChanged => {

@@ -1051,6 +1051,19 @@ impl Transaction {
                     rewritten_index.new_id
                 )));
             }
+            // Group-owned segments of one logical index share an owner and a
+            // base; a merge or rewrite cannot cross either boundary.
+            if source_indices.iter().any(|(_, source)| {
+                source.column_group_id != first_source.column_group_id
+                    || (first_source.column_group_id.is_some()
+                        && source.base_id != first_source.base_id)
+            }) {
+                return Err(Error::invalid_input(format!(
+                    "Cannot rewrite or merge index segments with different column-group owners \
+                     or bases into {}",
+                    rewritten_index.new_id
+                )));
+            }
 
             let mut old_fragment_bitmap = RoaringBitmap::new();
             for (_, source) in &source_indices {
@@ -1104,6 +1117,25 @@ impl Transaction {
             // (e.g., from older writers), clear the old file sizes to avoid
             // using stale sizes from the pre-remap index.
             replacement.files = rewritten_index.new_index_files.clone();
+            // A rewritten segment's content digest describes its new files; the
+            // source digest would be stale. Recompute it when every new file
+            // records a digest. A group-owned segment must stay digest-bearing;
+            // a legacy root/global segment without digests drops the digest.
+            replacement.content_digest = match replacement.files.as_deref() {
+                Some(files)
+                    if !files.is_empty() && files.iter().all(|file| file.digest.is_some()) =>
+                {
+                    Some(crate::format::content_digest_of(files)?)
+                }
+                _ if replacement.column_group_id.is_some() => {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot rewrite column-group owned index segment {} without per-file \
+                         digests to compute its content digest",
+                        replacement.uuid
+                    )));
+                }
+                _ => None,
+            };
 
             source_indices.sort_by_key(|(position, _)| *position);
             let insert_at = source_indices[0].0;
