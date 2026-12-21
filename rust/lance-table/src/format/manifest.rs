@@ -20,7 +20,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
-use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
+use super::{
+    ClusteringDefinition, ColumnGroupDefinition, ColumnManifestRef, Fragment, InlineRowIds,
+    RowIdMeta,
+};
 use crate::feature_flags::{
     COVERING_FLAGS, FLAG_COLUMN_GROUP_LAYOUT, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
     STICKY_READER_FLAGS, STICKY_WRITER_FLAGS, has_deprecated_v2_feature_flag,
@@ -127,6 +130,19 @@ pub struct Manifest {
     /// first. Allocation takes `max_clustering_id + 1` and the value never
     /// decreases, including after definition removal or restore.
     pub max_clustering_id: u32,
+
+    /// Authoritative column-group definitions. Each definition carries the
+    /// group's stable id, optional name/version, member field ids and data
+    /// base; `column_manifests` only points at the group's storage object.
+    /// Empty for datasets that do not use column groups (and for an empty B
+    /// layout, where the layout flag is still paired and sticky).
+    pub column_groups: Vec<ColumnGroupDefinition>,
+
+    /// Highest column-group id ever allocated in this lineage. `None` means no
+    /// group id has been allocated yet; `Some(0)` is a valid allocated mark.
+    /// The mark never decreases and is retained even when the definitions are
+    /// empty (all-spanning fallback, restore onto a pre-group snapshot).
+    pub max_column_group_id: Option<u32>,
 
     /// References to immutable column-group manifests. The root manifest keeps
     /// the row dimension; data files whose fields all belong to one group are
@@ -274,6 +290,8 @@ impl Manifest {
             base_paths,
             clustering: Vec::new(),
             max_clustering_id: 0,
+            column_groups: Vec::new(),
+            max_column_group_id: None,
             column_manifests: Vec::new(),
             schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
@@ -312,6 +330,11 @@ impl Manifest {
             base_paths: previous.base_paths.clone(),
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
+            // Definitions and the group-id high-water mark are inherited like
+            // the clustering definitions above: a derived manifest must not
+            // lose group identity or hand out an id that was already used.
+            column_groups: previous.column_groups.clone(),
+            max_column_group_id: previous.max_column_group_id,
             column_manifests: previous.column_manifests.clone(),
             schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
@@ -399,6 +422,10 @@ impl Manifest {
             // the definitions they reference and the allocation high-water mark.
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
+            // The clone keeps the source group objects and their identity; the
+            // group-id high-water mark goes with them.
+            column_groups: self.column_groups.clone(),
+            max_column_group_id: self.max_column_group_id,
             // A clone keeps the source group objects; preserving the refs lets
             // the clone's writer reuse unchanged groups. Paths are resolved
             // against the clone's own base, so clone/branch of a grouped
@@ -741,10 +768,13 @@ impl Manifest {
         self.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0
     }
 
-    /// Whether this manifest carries any column-group state: group references,
-    /// the (paired, sticky) B layout flag, or a sharded schema directory.
+    /// Whether this manifest carries any column-group state: definitions, the
+    /// group-id high-water mark, group references, the (paired, sticky) B
+    /// layout flag, or a sharded schema directory.
     pub fn has_column_groups(&self) -> bool {
-        !self.column_manifests.is_empty()
+        !self.column_groups.is_empty()
+            || self.max_column_group_id.is_some()
+            || !self.column_manifests.is_empty()
             || !self.schema_directory.is_empty()
             || (self.reader_feature_flags | self.writer_feature_flags) & FLAG_COLUMN_GROUP_LAYOUT
                 != 0
@@ -1506,19 +1536,32 @@ impl TryFrom<pb::Manifest> for Manifest {
         };
 
         let schema = Schema::try_from(fields_with_meta)?;
-        // TODO(column-group layout): store `p.column_groups` and
-        // `p.max_column_group_id` once `Manifest` carries the definitions and
-        // high-water mark. Until then this layer ignores both new fields and
-        // keeps the ref-based representation, so existing manifest literals do
-        // not change.
+        // The definitions are the authoritative group state; each definition
+        // validates itself in its `TryFrom`. Cross-definition rules and the
+        // definitions' match with the refs and the high-water mark are checked
+        // here once the full message is available. A sharded root has no schema
+        // yet, so its member ids are checked after reassembly.
+        let column_groups = p
+            .column_groups
+            .into_iter()
+            .map(ColumnGroupDefinition::try_from)
+            .collect::<Result<Vec<_>>>()?;
         let column_manifests = p
             .column_manifests
             .into_iter()
             .map(ColumnManifestRef::try_from)
             .collect::<Result<Vec<_>>>()?;
+        super::column_group::validate_definitions_and_refs(&column_groups, &column_manifests)?;
+        super::column_group::validate_column_group_high_water(
+            p.max_column_group_id,
+            &column_groups,
+            &column_manifests,
+        )?;
         // A sharded root carries no field definitions; the group manifests
-        // supply them. Refs are validated again after assembly.
+        // supply them. Refs and definition members are validated again after
+        // assembly.
         if !shard_schema {
+            super::column_group::validate_definitions_against_schema(&schema, &column_groups)?;
             super::column_manifest::validate_refs(&schema, &column_manifests)?;
         }
 
@@ -1544,6 +1587,8 @@ impl TryFrom<pb::Manifest> for Manifest {
             max_fragment_id: p.max_fragment_id,
             max_allocated_field_id: p.max_allocated_field_id,
             fragments,
+            column_groups,
+            max_column_group_id: p.max_column_group_id,
             column_manifests,
             schema_directory: p
                 .schema_directory
@@ -1659,10 +1704,10 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             }),
         fragments: vec![],
         fragment_tree: None,
-        // TODO(column-group layout): emit the definitions and high-water mark
-        // once `Manifest` carries them.
-        column_groups: vec![],
-        max_column_group_id: None,
+        // Empty definitions and an absent high-water mark emit no protobuf
+        // fields, so L0 manifests are byte-for-byte unchanged.
+        column_groups: m.column_groups.iter().map(Into::into).collect(),
+        max_column_group_id: m.max_column_group_id,
         column_manifests: m.column_manifests.iter().map(Into::into).collect(),
         schema_directory,
         table_metadata: m.table_metadata.clone(),

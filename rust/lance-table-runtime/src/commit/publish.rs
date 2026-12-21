@@ -624,6 +624,15 @@ async fn publish_manifest(
     // data files, not through a bare `from_uri` store.
     let storage = storage();
     manifest.update_max_field_id();
+    if let Some(previous) = prev_manifest {
+        // The group-id high-water mark never decreases: a restore onto an
+        // older grouped version (or a pre-group snapshot) keeps the mark, and
+        // no rewrite may drop an id that this lineage already handed out.
+        lance_table::format::column_group::validate_column_group_high_water_not_decreased(
+            previous.max_column_group_id,
+            manifest.max_column_group_id,
+        )?;
+    }
     validate_paired_feature_flags(manifest)?;
     if let Some(indices) = &indices {
         lance_table::system_index::frag_reuse::metadata::validate_flags(manifest, indices)?;
@@ -1007,6 +1016,8 @@ async fn publish_manifest(
         // schema directory while keeping the sticky layout flag; syncing only
         // `column_manifests` would leave a stale directory or layout bit on the
         // in-memory manifest, which is then cached as the committed version.
+        manifest.column_groups = root.column_groups;
+        manifest.max_column_group_id = root.max_column_group_id;
         manifest.column_manifests = root.column_manifests;
         manifest.schema_directory = root.schema_directory;
         manifest.reader_feature_flags = (manifest.reader_feature_flags & !FLAG_COLUMN_GROUP_LAYOUT)

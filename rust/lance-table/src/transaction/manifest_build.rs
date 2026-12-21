@@ -450,6 +450,15 @@ impl Transaction {
         manifest.max_clustering_id = manifest
             .max_clustering_id
             .max(current_manifest.max_clustering_id);
+        // Group ids are a high-water mark like clustering ids: restoring an
+        // older grouped version (or a pre-group snapshot) brings back that
+        // version's definitions, but the mark must still cover every id this
+        // lineage has handed out so a later group cannot reuse one. A restore
+        // onto a pre-group target keeps the mark with the sticky layout flags
+        // and therefore publishes an empty B layout.
+        manifest.max_column_group_id = manifest
+            .column_group_high_water()
+            .max(current_manifest.column_group_high_water());
         // A restore republishes objects that already existed, so their labels
         // are not new writes: an old label may outlive its definition and must
         // not make the restore fail.

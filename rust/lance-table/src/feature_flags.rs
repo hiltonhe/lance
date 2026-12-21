@@ -760,12 +760,19 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_UNSTABLE_DATA_OVERLAY_FILES;
     }
 
-    // A root manifest with group refs or a sharded schema directory carries
-    // B column-group state, so both feature words must declare the layout.
-    // The flag is also sticky: `validated_sticky_paired_flags` carries it
-    // across this reset, so a manifest whose groups are all removed stays an
-    // empty B layout instead of silently downgrading to the legacy layout.
-    if !manifest.column_manifests.is_empty() || !manifest.schema_directory.is_empty() {
+    // A root manifest with definitions, a group-id high-water mark, group refs
+    // or a sharded schema directory carries B column-group state, so both
+    // feature words must declare the layout. The high-water mark counts even
+    // with no definitions: an empty B layout keeps it after a fallback or a
+    // restore onto a pre-group snapshot. The flag is also sticky:
+    // `validated_sticky_paired_flags` carries it across this reset, so a
+    // manifest whose groups are all removed stays an empty B layout instead of
+    // silently downgrading to the legacy layout.
+    if !manifest.column_groups.is_empty()
+        || manifest.max_column_group_id.is_some()
+        || !manifest.column_manifests.is_empty()
+        || !manifest.schema_directory.is_empty()
+    {
         manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
         manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
     }
@@ -1129,14 +1136,18 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
-/// Refuse a manifest whose B column-group state and layout flag disagree, or
-/// whose refs do not name a committed group object.
+/// Refuse a manifest whose B column-group state and layout flag disagree, whose
+/// definitions, references and high-water mark are inconsistent, or whose refs
+/// do not name a committed group object.
 fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
     let layout_reader = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0;
     let layout_writer = manifest.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0;
+    let has_definitions = !manifest.column_groups.is_empty();
+    let has_high_water = manifest.max_column_group_id.is_some();
     let has_refs = !manifest.column_manifests.is_empty();
     let has_directory = !manifest.schema_directory.is_empty();
-    if (has_refs || has_directory) && (!layout_reader || !layout_writer) {
+    let has_group_state = has_definitions || has_high_water || has_refs || has_directory;
+    if has_group_state && (!layout_reader || !layout_writer) {
         return Err(Error::invalid_input(
             "manifest carries column-group state without setting FLAG_COLUMN_GROUP_LAYOUT in both \
              feature words",
@@ -1150,6 +1161,11 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
             "manifest carries a column-group schema directory without column manifests",
         ));
     }
+    // Definitions are authoritative for group identity, membership and data
+    // base: when present they must match the refs one-to-one and be covered by
+    // the high-water mark. Definitions without refs are invalid; refs without
+    // definitions stay readable for the legacy 7A migration window.
+    crate::format::column_group::validate_column_group_state(manifest)?;
     if has_refs {
         for reference in &manifest.column_manifests {
             if reference.manifest_path.is_empty() {
@@ -2645,6 +2661,92 @@ mod tests {
         validate_column_group_manifest(&sharded).unwrap();
         ensure_can_read_manifest(&sharded).unwrap();
         ensure_can_write_manifest(&sharded).unwrap();
+    }
+
+    #[test]
+    fn column_group_definitions_and_high_water_are_layout_state() {
+        use crate::format::ColumnGroupDefinition;
+
+        // The layout flag is derived from definitions alone and from a preserved
+        // high-water mark alone.
+        let mut by_definitions = empty_manifest();
+        by_definitions.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        apply_feature_flags(&mut by_definitions, false, false).unwrap();
+        assert_ne!(
+            by_definitions.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
+        assert_ne!(
+            by_definitions.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
+        // Definitions without refs are invalid even though the flag derived.
+        assert!(ensure_can_read_manifest(&by_definitions).is_err());
+
+        let mut empty_lb = empty_manifest();
+        empty_lb.max_column_group_id = Some(5);
+        apply_feature_flags(&mut empty_lb, false, false).unwrap();
+        assert_ne!(empty_lb.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
+        assert_ne!(empty_lb.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
+        ensure_can_read_manifest(&empty_lb).unwrap();
+        ensure_can_write_manifest(&empty_lb).unwrap();
+
+        // State without the paired layout flags is refused even when it would
+        // otherwise be valid.
+        let mut no_flags = empty_manifest();
+        no_flags.max_column_group_id = Some(0);
+        let error = ensure_can_read_manifest(&no_flags).unwrap_err();
+        assert!(
+            error.to_string().contains("FLAG_COLUMN_GROUP_LAYOUT"),
+            "{error}"
+        );
+
+        // A complete definitions/refs/high-water state is accepted.
+        let mut grouped = empty_lb.clone();
+        grouped.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        grouped.column_manifests =
+            vec![column_group_ref(0, &[0], "_column_manifests/ab/x.manifest")];
+        ensure_can_read_manifest(&grouped).unwrap();
+        ensure_can_write_manifest(&grouped).unwrap();
+
+        let mut no_mark = grouped.clone();
+        no_mark.max_column_group_id = None;
+        let error = ensure_can_read_manifest(&no_mark).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("without a column-group high-water mark"),
+            "{error}"
+        );
+        let mut no_refs = grouped.clone();
+        no_refs.column_manifests.clear();
+        let error = ensure_can_write_manifest(&no_refs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("definitions without column-manifest references"),
+            "{error}"
+        );
+        let mut wrong_fields = grouped.clone();
+        wrong_fields.column_manifests[0].field_ids = vec![0, 1];
+        let error = ensure_can_read_manifest(&wrong_fields).unwrap_err();
+        assert!(error.to_string().contains("field ids"), "{error}");
+        let mut wrong_base = grouped.clone();
+        wrong_base.column_manifests[0].base_id = Some(2);
+        let error = ensure_can_read_manifest(&wrong_base).unwrap_err();
+        assert!(error.to_string().contains("uses base"), "{error}");
+
+        // The mark must cover the definition ids, not only the legacy refs.
+        let mut low_mark = empty_lb;
+        low_mark.max_column_group_id = Some(4);
+        low_mark.column_groups = vec![ColumnGroupDefinition::anonymous(5, vec![0])];
+        low_mark.column_manifests =
+            vec![column_group_ref(5, &[0], "_column_manifests/ab/y.manifest")];
+        let error = ensure_can_read_manifest(&low_mark).unwrap_err();
+        assert!(
+            error.to_string().contains("below the highest group id 5"),
+            "{error}"
+        );
     }
 
     #[test]

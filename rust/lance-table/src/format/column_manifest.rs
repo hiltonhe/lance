@@ -19,8 +19,9 @@ use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
+use super::column_group::{column_group_high_water, validate_column_group_state};
 use super::pb;
-use super::{DataFile, Fragment, IndexMetadata, Manifest};
+use super::{ColumnGroupDefinition, DataFile, Fragment, IndexMetadata, Manifest};
 
 /// Directory under the dataset root that holds column-group manifests.
 pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
@@ -686,12 +687,22 @@ impl Manifest {
             // no longer describe the live files, so the refs and the sharded
             // directory are dropped. The B layout flag is sticky and stays:
             // this yields an empty B layout, never a silent downgrade to L0.
+            // The definitions go with the refs, but the high-water mark is
+            // retained: a later allocation must not reuse an id the dropped
+            // groups already owned.
             // TODO(column-group B): the B design forbids silently dropping
             // group state; the write path must reject or explicitly regroup
             // before this fallback can be removed.
+            let high_water = column_group_high_water(
+                self.max_column_group_id,
+                &self.column_groups,
+                &self.column_manifests,
+            );
             let mut root = self.clone();
             root.column_manifests.clear();
             root.schema_directory.clear();
+            root.column_groups.clear();
+            root.max_column_group_id = high_water;
             return Ok(Some(ColumnGroupSplit {
                 root,
                 groups: Vec::new(),
@@ -732,7 +743,17 @@ impl Manifest {
                     has_indices: None,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Definitions are the authoritative group state. Until WP2b/WP3 move
+        // allocation to the V2 actions, the id stays the legacy min-field-id
+        // value and the name/version pair is derived from the members'
+        // business metadata. The data base is the one the ref resolved to, so
+        // the two views agree by construction.
+        root.column_groups = definitions_for_refs(&self.schema, &root.column_manifests)?;
+        // Carry the inherited mark forward: the new mark is the maximum of the
+        // previous mark and every group id in this split, so it never decreases.
+        root.max_column_group_id = root.column_group_high_water();
+        validate_column_group_state(&root)?;
         Ok(Some(ColumnGroupSplit {
             root,
             groups: models,
@@ -847,12 +868,40 @@ impl Manifest {
             root.schema = root.assemble_schema_from_groups(groups)?;
         }
         root.validate_column_group_refs()?;
+        // Definitions, when present, are authoritative for group identity,
+        // membership and data base: they must match the refs one-to-one and be
+        // covered by the high-water mark. A manifest carrying definitions but
+        // no refs is invalid. Legacy 7A manifests carry refs without definitions
+        // and stay readable for the migration window (see
+        // `validate_definitions_and_refs`).
+        validate_column_group_state(&root)?;
+        if !root.column_groups.is_empty() {
+            // The reassembled root has the complete schema even when the wire
+            // root was sharded, so member ids can be checked against it here.
+            super::column_group::validate_definitions_against_schema(
+                &root.schema,
+                &root.column_groups,
+            )?;
+        }
         if groups.len() != root.column_manifests.len() {
             return Err(Error::invalid_input(format!(
                 "expected {} column-group manifests, got {}",
                 root.column_manifests.len(),
                 groups.len()
             )));
+        }
+
+        // Match objects to refs by group id and require a one-to-one cover: a
+        // duplicate group id in `groups` would otherwise leave one reference
+        // unserved even though the counts agree.
+        let mut loaded: HashMap<u32, &ColumnManifest> = HashMap::with_capacity(groups.len());
+        for group in groups {
+            if loaded.insert(group.group_id, group).is_some() {
+                return Err(Error::invalid_input(format!(
+                    "duplicate column-group manifest for group {}",
+                    group.group_id
+                )));
+            }
         }
 
         let mut fragments: Vec<Fragment> = root.fragments.as_ref().clone();
@@ -867,15 +916,11 @@ impl Manifest {
             .map(|file| file.path.clone())
             .collect();
 
-        for group in groups {
-            let Some(reference) = root
-                .column_manifests
-                .iter()
-                .find(|r| r.group_id == group.group_id)
-            else {
+        for reference in &root.column_manifests {
+            let Some(group) = loaded.remove(&reference.group_id) else {
                 return Err(Error::invalid_input(format!(
-                    "column-group manifest {} has no reference in the root manifest",
-                    group.group_id
+                    "column group {} has no column-group manifest object",
+                    reference.group_id
                 )));
             };
             if reference.field_ids != group.field_ids {
@@ -901,6 +946,11 @@ impl Manifest {
                     fragments[idx].files.push(file.clone());
                 }
             }
+        }
+        if let Some(group_id) = loaded.keys().next() {
+            return Err(Error::invalid_input(format!(
+                "column-group manifest {group_id} has no reference in the root manifest"
+            )));
         }
 
         let mut full = root;
@@ -940,6 +990,35 @@ impl Manifest {
         schema.validate()?;
         Ok(schema)
     }
+}
+
+/// Build the authoritative definitions matching `refs` for a publish split.
+///
+/// The id, members and data base come from the reference (which resolved them
+/// from the group's files); the name/version pair is derived from the members'
+/// business metadata, so an anonymous group gets an empty pair.
+///
+/// TODO(column-group B): group ids are still the legacy min-field-id value and
+/// names still come from field metadata. WP2b/WP3 move ids to the allocator and
+/// make `ColumnGroupDefinition` itself the name/version authority (design §9.5).
+fn definitions_for_refs(
+    schema: &Schema,
+    refs: &[ColumnManifestRef],
+) -> Result<Vec<ColumnGroupDefinition>> {
+    let mut definitions = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let (name, version) = group_business_key(schema, &reference.field_ids).unwrap_or_default();
+        let definition = ColumnGroupDefinition {
+            group_id: reference.group_id,
+            name,
+            version,
+            field_ids: reference.field_ids.clone(),
+            base_id: reference.base_id,
+        };
+        definition.validate()?;
+        definitions.push(definition);
+    }
+    Ok(definitions)
 }
 
 /// Validate a set of refs against the schema. Paths may be empty here: this is
@@ -1964,5 +2043,253 @@ mod tests {
                 .collect();
         }
         assert_eq!(default_column_group_pack_size(&nested), 64);
+    }
+
+    #[test]
+    fn split_emits_definitions_and_high_water_matching_refs() {
+        let mut manifest = manifest(
+            3,
+            vec![fragment(
+                0,
+                vec![
+                    file("a.lance", &[0]),
+                    file("b.lance", &[1]),
+                    file("c.lance", &[2]),
+                ],
+            )],
+        );
+        // Fields 0 and 1 form one named business group; field 2 is anonymous.
+        for field in manifest.schema.fields.iter_mut().take(2) {
+            field
+                .metadata
+                .insert(COLUMN_GROUP_NAME_KEY.to_string(), "price".to_string());
+            field
+                .metadata
+                .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v1".to_string());
+        }
+
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split.root.column_manifests.len(), 2);
+        assert_eq!(split.root.column_groups.len(), 2);
+        for (definition, reference) in split
+            .root
+            .column_groups
+            .iter()
+            .zip(&split.root.column_manifests)
+        {
+            assert_eq!(definition.group_id, reference.group_id);
+            assert_eq!(definition.field_ids, reference.field_ids);
+            assert_eq!(definition.base_id, reference.base_id);
+        }
+        let named = &split.root.column_groups[0];
+        assert_eq!(named.group_id, 0);
+        assert_eq!(named.field_ids, vec![0, 1]);
+        assert_eq!(
+            (named.name.as_str(), named.version.as_str()),
+            ("price", "v1")
+        );
+        let anonymous = &split.root.column_groups[1];
+        assert_eq!(anonymous.group_id, 2);
+        assert_eq!(anonymous.field_ids, vec![2]);
+        assert!(anonymous.is_anonymous());
+        assert_eq!(split.root.max_column_group_id, Some(2));
+        validate_column_group_state(&split.root).unwrap();
+
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.column_groups, split.root.column_groups);
+        assert_eq!(full.max_column_group_id, Some(2));
+    }
+
+    #[test]
+    fn split_keeps_high_water_across_previous_mark_and_fallback() {
+        // The new mark is the maximum of the inherited mark and this split's ids.
+        let mut base_manifest = manifest(
+            2,
+            vec![fragment(
+                0,
+                vec![file("a.lance", &[0]), file("b.lance", &[1])],
+            )],
+        );
+        base_manifest.max_column_group_id = Some(10);
+        let split = base_manifest.split_for_storage(1).unwrap().unwrap();
+        assert_eq!(split.root.max_column_group_id, Some(10));
+        assert_eq!(split.root.column_groups.len(), 2);
+        validate_column_group_state(&split.root).unwrap();
+
+        // The all-spanning fallback clears the refs and definitions but keeps
+        // both the sticky layout flag and the high-water mark.
+        let mut spanning = manifest(2, vec![fragment(0, vec![file("all.lance", &[0, 1])])]);
+        spanning.column_manifests = vec![reference(0, &[0]), reference(1, &[1])];
+        spanning.max_column_group_id = Some(4);
+        spanning.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        spanning.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        let split = spanning.split_for_storage(8).unwrap().unwrap();
+        assert!(split.groups.is_empty());
+        assert!(split.root.column_manifests.is_empty());
+        assert!(split.root.column_groups.is_empty());
+        assert_eq!(split.root.max_column_group_id, Some(4));
+        assert_eq!(
+            split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
+            crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
+        );
+        validate_column_group_state(&split.root).unwrap();
+
+        // A legacy refs-only manifest has no mark to preserve; the ids it
+        // already used still bound the mark so they cannot be handed out again.
+        let mut legacy = manifest(2, vec![fragment(0, vec![file("all.lance", &[0, 1])])]);
+        legacy.column_manifests = vec![reference(0, &[0]), reference(2, &[1])];
+        legacy.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        legacy.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        let split = legacy.split_for_storage(8).unwrap().unwrap();
+        assert!(split.root.column_manifests.is_empty());
+        assert_eq!(split.root.max_column_group_id, Some(2));
+    }
+
+    #[test]
+    fn reassemble_validates_definitions_refs_and_high_water() {
+        let base_manifest = manifest(
+            3,
+            vec![fragment(
+                0,
+                vec![file("ab.lance", &[0, 1]), file("c.lance", &[2])],
+            )],
+        );
+        let split = base_manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split.root.column_groups.len(), 2);
+        assert_eq!(split.root.max_column_group_id, Some(2));
+
+        // Definitions whose members disagree with the reference are refused.
+        let mut wrong_fields = split.root.clone();
+        wrong_fields.column_groups[0].field_ids = vec![0];
+        let error = wrong_fields
+            .reassemble_column_groups(&split.groups)
+            .unwrap_err();
+        assert!(error.to_string().contains("field ids"), "{error}");
+
+        // Definitions whose data base disagrees with the reference are refused.
+        let mut wrong_base = split.root.clone();
+        wrong_base.column_groups[1].base_id = Some(7);
+        let error = wrong_base
+            .reassemble_column_groups(&split.groups)
+            .unwrap_err();
+        assert!(error.to_string().contains("uses base"), "{error}");
+
+        // Definitions require a high-water mark that covers every group id.
+        let mut missing_mark = split.root.clone();
+        missing_mark.max_column_group_id = None;
+        let error = missing_mark
+            .reassemble_column_groups(&split.groups)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("without a column-group high-water mark"),
+            "{error}"
+        );
+        let mut low_mark = split.root.clone();
+        low_mark.max_column_group_id = Some(1);
+        let error = low_mark
+            .reassemble_column_groups(&split.groups)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("below the highest group id 2"),
+            "{error}"
+        );
+
+        // Definitions without references are invalid.
+        let mut no_refs = split.root.clone();
+        no_refs.column_manifests.clear();
+        let error = no_refs.reassemble_column_groups(&split.groups).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("definitions without column-manifest references"),
+            "{error}"
+        );
+
+        // A reference without a loaded object is refused even when the counts
+        // agree (here the second reference was renumbered).
+        let mut unserved = split.root.clone();
+        unserved.column_manifests[1].group_id = 5;
+        let error = unserved
+            .reassemble_column_groups(&split.groups)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no column-manifest reference"),
+            "{error}"
+        );
+
+        // A loaded object whose members disagree with its reference is refused.
+        let wrong_group = split.root.clone();
+        let mut groups = split.groups.clone();
+        groups[1].field_ids = vec![2, 0];
+        let error = wrong_group.reassemble_column_groups(&groups).unwrap_err();
+        assert!(
+            error.to_string().contains("field ids do not match"),
+            "{error}"
+        );
+
+        // Two loaded objects for one reference are refused rather than one
+        // silently shadowing the other.
+        let duplicate_ids = split.root.clone();
+        let mut groups = split.groups.clone();
+        groups[1].group_id = groups[0].group_id;
+        let error = duplicate_ids.reassemble_column_groups(&groups).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate column-group manifest for group 0"),
+            "{error}"
+        );
+
+        // Definitions omitted is the legacy 7A shape and still reassembles.
+        let mut legacy = split.root.clone();
+        legacy.column_groups.clear();
+        let full = legacy.reassemble_column_groups(&split.groups).unwrap();
+        assert!(full.column_groups.is_empty());
+        assert_eq!(full.fragments[0].files.len(), 2);
+
+        // An empty LB (no definitions, no refs) is legal and keeps its mark.
+        let mut empty_lb = manifest(2, vec![fragment(0, vec![file("a.lance", &[0, 1])])]);
+        empty_lb.max_column_group_id = Some(3);
+        empty_lb.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        empty_lb.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        let full = empty_lb.reassemble_column_groups(&[]).unwrap();
+        assert!(full.column_groups.is_empty());
+        assert!(full.column_manifests.is_empty());
+        assert_eq!(full.max_column_group_id, Some(3));
+    }
+
+    #[test]
+    fn group_manifest_wire_roundtrip_carries_definitions() {
+        let mut base_manifest = manifest(
+            2,
+            vec![fragment(
+                0,
+                vec![file("a.lance", &[0]), file("b.lance", &[1])],
+            )],
+        );
+        for field in base_manifest.schema.fields.iter_mut() {
+            field
+                .metadata
+                .insert(COLUMN_GROUP_NAME_KEY.to_string(), "wide".to_string());
+            field
+                .metadata
+                .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v2".to_string());
+        }
+        let split = base_manifest.split_for_storage(2).unwrap().unwrap();
+        let root = split.root;
+        let proto: pb::Manifest = (&root).into();
+        assert_eq!(proto.column_groups.len(), root.column_groups.len());
+        assert_eq!(proto.max_column_group_id, root.max_column_group_id);
+        let decoded = Manifest::try_from(proto).unwrap();
+        assert_eq!(decoded.column_groups, root.column_groups);
+        assert_eq!(decoded.max_column_group_id, root.max_column_group_id);
+        assert_eq!(decoded.column_manifests, root.column_manifests);
+        assert_eq!(decoded.column_groups[0].name, "wide");
+        assert_eq!(decoded.column_groups[0].version, "v2");
+        assert_eq!(decoded.max_column_group_id, Some(0));
     }
 }
