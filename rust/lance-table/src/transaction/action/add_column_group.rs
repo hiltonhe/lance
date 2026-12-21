@@ -164,6 +164,12 @@ impl AddColumnGroup {
                 footprint.touch_column_group_field_data(*id);
             }
         }
+        // The committed members are being re-homed into a group: a concurrent
+        // index write over any of them cannot land, and committed, this counts
+        // as a group change over those fields.
+        footprint.record_column_group_change(
+            self.field_ids.iter().filter_map(|field| field.committed()),
+        );
     }
 }
 

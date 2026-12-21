@@ -17,6 +17,7 @@ use crate::caches::DeletionFileKey;
 use crate::commit::CommitBuilder;
 use crate::test_util::test_commit_table as test_dataset;
 
+mod column_groups;
 mod config_replacement;
 mod conflicts;
 mod index_and_config;

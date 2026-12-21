@@ -165,7 +165,8 @@ pub use drop_column_group::DropColumnGroup;
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, IndexOwners, Part, Rebase, Verdict,
+    Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;

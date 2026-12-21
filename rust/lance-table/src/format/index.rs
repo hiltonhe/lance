@@ -599,6 +599,20 @@ impl IndexMetadata {
             && (self.column_group_id.is_none() || self.base_id == other.base_id)
     }
 
+    /// The base that participates in the logical index's identity: a
+    /// group-owned logical index keeps all of its segments on one base, while
+    /// root/global segments (`column_group_id == None`) may sit on different
+    /// bases, so their base is compared per segment instead.
+    pub fn identity_base_id(&self) -> Option<u32> {
+        self.column_group_id.and(self.base_id)
+    }
+
+    /// The owner and identity base of the logical index this segment belongs
+    /// to, as [`Self::same_owner_and_base`] compares them.
+    pub fn logical_owner_and_base(&self) -> (Option<u32>, Option<u32>) {
+        (self.column_group_id, self.identity_base_id())
+    }
+
     /// Check the optional content digests this segment records.
     ///
     /// A present `content_digest` or `files[*].digest` must be 32 bytes

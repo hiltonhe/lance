@@ -5,7 +5,7 @@ mod create_index;
 mod rewrite;
 
 use super::*;
-use lance_table::transaction::action::{Footprint, Verdict, Window};
+use lance_table::transaction::action::{Footprint, IndexOwners, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
@@ -121,17 +121,38 @@ impl<'a> TransactionRebase<'a> {
     /// pair, as [`Self::check_txn`] does, except that a stated one meets the
     /// action sets together, over the whole window, holding it to their facts.
     /// What the other commits changed then conflicts too, which fails safe.
+    ///
+    /// No read-version index ownership is supplied here: an index action that
+    /// names no owner on the wire claims every read group conservatively. The
+    /// commit path calls [`Self::check_txns_with_owners`] with the read
+    /// version's listing instead.
     pub fn check_txns(
         &mut self,
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
+        let owners = IndexOwners::from_read(since, &[]);
+        self.check_txns_with_owners(since, latest, committed, &owners)
+    }
+
+    /// [`Self::check_txns`] with the read version's index ownership snapshot,
+    /// built from `since`'s complete index listing. The snapshot resolves the
+    /// owner of `RemoveIndexSegment`, `AdjustIndexCoverage` and `DropIndex`,
+    /// which name no owner on the wire; the wire and the format are unchanged.
+    pub fn check_txns_with_owners(
+        &mut self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+        owners: &IndexOwners,
+    ) -> Result<()> {
+        let owners = Arc::new(owners.clone());
         // On a retry `since` is newer than what this transaction read, but it
         // was already checked against what came before.
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            let pending = Footprint::of(&self.transaction, since);
-            return self.check_window(&pending, since, latest, committed, |_| true);
+            let pending = Footprint::of_with_owners_arc(&self.transaction, since, owners.clone());
+            return self.check_window(&pending, since, latest, committed, &owners, |_| true);
         }
         let is_action_set = |index: usize| {
             matches!(
@@ -143,10 +164,10 @@ impl<'a> TransactionRebase<'a> {
         // most named commits skip building it.
         let mut windowed = false;
         if (0..committed.len()).any(is_action_set) {
-            let pending = Footprint::of(&self.transaction, since);
+            let pending = Footprint::of_with_owners_arc(&self.transaction, since, owners.clone());
             windowed = !pending.is_opaque();
             if windowed {
-                self.check_window(&pending, since, latest, committed, is_action_set)?;
+                self.check_window(&pending, since, latest, committed, &owners, is_action_set)?;
             }
         }
         for (index, &(version, transaction)) in committed.iter().enumerate() {
@@ -170,6 +191,7 @@ impl<'a> TransactionRebase<'a> {
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
+        owners: &Arc<IndexOwners>,
         stated: impl Fn(usize) -> bool,
     ) -> Result<()> {
         let Some(&(latest_version, _)) = committed.last() else {
@@ -183,7 +205,7 @@ impl<'a> TransactionRebase<'a> {
             .enumerate()
             .map(|(index, (_, transaction))| {
                 if stated(index) {
-                    Footprint::of(transaction, since)
+                    Footprint::of_with_owners_arc(transaction, since, owners.clone())
                 } else {
                     Footprint::default()
                 }

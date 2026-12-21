@@ -251,6 +251,21 @@ impl UpdateColumnGroup {
                 footprint.touch_column_group_field_data(*id);
             }
         }
+        // A membership or base change re-homes every member: the fields the
+        // group had at the read version plus the ones added or removed. A
+        // concurrent index write over any of them cannot land.
+        if changes_members_or_base {
+            let mut affected: Vec<i32> = committed_group
+                .map(|group_id| footprint.group_members(group_id).to_vec())
+                .unwrap_or_default();
+            affected.extend(
+                self.add_field_ids
+                    .iter()
+                    .chain(&self.remove_field_ids)
+                    .filter_map(|field| field.committed()),
+            );
+            footprint.record_column_group_change(affected);
+        }
     }
 }
 

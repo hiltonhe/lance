@@ -533,22 +533,53 @@ impl AddIndexSegment {
     /// can act on, so they may still run alongside a build.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         // A segment owned by an existing group depends on that group's
-        // definition staying as the writer saw it: a concurrent Update/Drop
-        // of the owner must conflict. A group minted in this operation is
+        // definition and data/index state staying as the writer saw them: a
+        // concurrent Update/Drop of the owner, or another write into the same
+        // group object, must conflict. A group minted in this operation is
         // covered by the group action's own conservative footprint; a new
         // definition has no committed part to depend on. A V2 group-owned
-        // index action does not touch the whole group set.
-        if let Some(Ref::Committed(group_id)) = self.parts.column_group
-            && let Ok(group_id) = u32::try_from(group_id)
-        {
+        // index action does not touch the whole group set: a committed group
+        // change elsewhere must not block it.
+        let (column_group_id, minted_group) = match self.parts.column_group {
+            None => (None, false),
+            Some(Ref::Committed(id)) => match u32::try_from(id) {
+                Ok(group_id) => (Some(group_id), false),
+                // An out-of-range committed group id cannot name a live group;
+                // treating it as an unresolvable owner keeps it distinct from
+                // root/global rather than merging the two identities.
+                Err(_) => (None, true),
+            },
+            Some(Ref::Local(_)) => (None, true),
+        };
+        if let Some(group_id) = column_group_id {
             footprint.touch_column_group_definition(group_id);
+            footprint.touch_column_group_data(group_id);
         }
+        // A group-owned logical index keeps one base; root/global segments may
+        // sit on different bases, so their base is left out of the identity and
+        // compared per segment.
+        let (base_id, base_minted) = if column_group_id.is_some() || minted_group {
+            match self.parts.base {
+                None => (None, false),
+                Some(Ref::Committed(id)) => match u32::try_from(id) {
+                    Ok(base_id) => (Some(base_id), false),
+                    Err(_) => (None, true),
+                },
+                Some(Ref::Local(_)) => (None, true),
+            }
+        } else {
+            (None, false)
+        };
         footprint.claim_index_segment(
             self.parts.name.clone(),
             IndexIdentity {
                 fields: self.parts.fields.clone(),
                 covering_fields: self.parts.covering_fields.clone(),
                 index_details: self.parts.index_details.clone(),
+                column_group_id,
+                minted_group,
+                base_id,
+                base_minted,
             },
             self.parts.covered_fragments.clone(),
         );

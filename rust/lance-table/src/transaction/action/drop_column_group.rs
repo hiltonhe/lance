@@ -122,6 +122,7 @@ impl DropColumnGroup {
     /// claimed those parts.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.touch_column_group_set();
+        let mut members = Vec::new();
         if let Some(group_id) = self
             .group
             .committed()
@@ -129,8 +130,12 @@ impl DropColumnGroup {
         {
             footprint.touch_column_group_definition(group_id);
             footprint.touch_column_group_data(group_id);
+            members = footprint.group_members(group_id).to_vec();
         }
         footprint.touch_column_group_name();
+        // Dropping the group re-homes every member: a concurrent index write
+        // over any of them cannot land.
+        footprint.record_column_group_change(members);
     }
 }
 

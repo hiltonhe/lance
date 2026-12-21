@@ -380,6 +380,8 @@ impl Footprint {
                     .as_ref()
                     .map(|bitmap| bitmap.iter().map(u64::from).collect()),
                 replaces: true,
+                fields: dependency_fields(index),
+                column_group_id: index.column_group_id,
             });
             let fields: Vec<FieldRef> = field_refs(&index.fields)
                 .chain(field_refs(&index.covering_fields))
@@ -393,7 +395,11 @@ impl Footprint {
         }
         for index in removed_indices {
             self.write_segment(index.uuid);
-            self.rewrite_index(index.name.clone());
+            self.rewrite_index_with(
+                index.name.clone(),
+                index.column_group_id,
+                dependency_fields(index),
+            );
         }
     }
 
@@ -418,6 +424,14 @@ impl Footprint {
             self.rewrite_index(FRAG_REUSE_INDEX_NAME.to_string());
         }
     }
+}
+
+/// The committed fields an index entry depends on, sorted and deduped.
+fn dependency_fields(index: &IndexMetadata) -> Vec<i32> {
+    let mut fields: Vec<i32> = index.dependency_fields().into_owned();
+    fields.sort_unstable();
+    fields.dedup();
+    fields
 }
 
 /// A merge's list split as the apply reads it: the first occurrence of a read

@@ -20,7 +20,7 @@ use lance_table::io::commit::{
     uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use lance_table::transaction::action::{Action, ApplyError, Footprint};
+use lance_table::transaction::action::{Action, ApplyError, Footprint, IndexOwners};
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     seal_manifest_after_migration, validate_operation,
@@ -35,7 +35,8 @@ use crate::manifest::etags_match;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
-    finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
+    finalize_index_coverage, index_usability, load_all_indices, load_attempt_indices,
+    validate_new_segments,
 };
 use super::lineage::load_attempt_lineage;
 use super::migration::migrate_manifest;
@@ -930,9 +931,15 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
+    // Index actions that name no owner on the wire (`RemoveIndexSegment`,
+    // `AdjustIndexCoverage`, `DropIndex`) resolve it from the read version's
+    // complete listing. The listing is cached per version, so the common case
+    // is a hit; the wire is unchanged.
+    let read_indices = load_all_indices(read_version_dataset, None).await?;
+    let index_owners = IndexOwners::from_read(&read_version_dataset.manifest, &read_indices);
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
-    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    rebase.check_txns_with_owners(&checked_since, &dataset.manifest, &committed, &index_owners)?;
     Ok(CommitWindow {
         dataset,
         rebase,

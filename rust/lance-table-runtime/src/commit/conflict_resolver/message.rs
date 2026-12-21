@@ -258,6 +258,12 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             }
             Collision::RowIdsReused => "rows were added with some of the same row ids".to_string(),
             Collision::IndexWritten(name) => format!("index '{name}' was changed"),
+            Collision::IndexOverGroupFields => {
+                "an index was written over fields a column group is re-homing".to_string()
+            }
+            Collision::GroupFieldsChanged => {
+                "a column group added, removed, or re-homed fields the index covers".to_string()
+            }
             Collision::IndexSegmentEdited(_) => "the same index segment was changed".to_string(),
             Collision::OverlaySuperseded {
                 fragment,

@@ -21,8 +21,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use uuid::Uuid;
+
 use crate::format::column_manifest::{file_top_level_fields, top_level_owner_map};
-use crate::format::{ColumnGroupDefinition, ColumnManifestRef, Manifest};
+use crate::format::{ColumnGroupDefinition, ColumnManifestRef, IndexMetadata, Manifest};
 
 /// The column-group state of one manifest, as [`Part::ColumnGroupSet`] compares
 /// it.
@@ -267,6 +269,179 @@ impl ReferenceSummary {
             manifest_path: reference.manifest_path.clone(),
             manifest_size: reference.manifest_size,
             has_indices: reference.has_indices,
+        }
+    }
+}
+
+/// What the read version's index listing says about ownership, for conflict
+/// detection of index actions that name no owner on the wire.
+///
+/// `RemoveIndexSegment`, `AdjustIndexCoverage` and `DropIndex` identify a
+/// segment or a logical index without naming its column group. The commit path
+/// builds this snapshot from the read version's listing (never from the
+/// transaction) and hands it to the footprint. It also carries the read
+/// version's group members, so a group change can state the fields it
+/// re-homes.
+///
+/// The snapshot is conflict input only: nothing here is serialized, and a
+/// pending action's owner never changes because of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexOwners {
+    by_uuid: HashMap<Uuid, IndexOwner>,
+    by_name: HashMap<String, Vec<IndexOwner>>,
+    group_members: HashMap<u32, Vec<i32>>,
+}
+
+/// The ownership facts one read-version index segment contributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexOwner {
+    column_group_id: Option<u32>,
+    /// The base that belongs to the logical index's identity (group-owned
+    /// segments keep one base; root/global segments compare per segment).
+    base_id: Option<u32>,
+    /// Keyed and carried fields, committed ids.
+    dependency_fields: Vec<i32>,
+}
+
+/// What a pending index action claims, resolved from the read-version
+/// snapshot: the groups it depends on and the ownership fields it states.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResolvedIndexOwner {
+    /// Group ids whose definition and data state the action must claim.
+    pub(crate) groups: Vec<u32>,
+    /// The common owner when the action names one group-owned index; `None`
+    /// for root/global, a mixed set, or an unresolved index.
+    pub(crate) column_group_id: Option<u32>,
+    /// The base of that owner's logical index.
+    pub(crate) base_id: Option<u32>,
+    /// Committed dependency fields the snapshot states for the index.
+    pub(crate) dependency_fields: Vec<i32>,
+    /// Whether the snapshot knew the index; `false` means `groups` is the
+    /// conservative fallback over every read group.
+    pub(crate) known: bool,
+}
+
+impl IndexOwners {
+    /// Build the snapshot from the read version's manifest and its complete
+    /// index listing. `indices` may be empty when only group members are
+    /// needed.
+    pub fn from_read(read: &Manifest, indices: &[IndexMetadata]) -> Self {
+        let group_members = read
+            .column_groups
+            .iter()
+            .map(|definition| (definition.group_id, definition.field_ids.clone()))
+            .collect();
+        let mut by_uuid = HashMap::with_capacity(indices.len());
+        let mut by_name: HashMap<String, Vec<IndexOwner>> = HashMap::new();
+        for index in indices {
+            let owner = IndexOwner::of(index);
+            by_uuid.insert(index.uuid, owner.clone());
+            let owners = by_name.entry(index.name.clone()).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        Self {
+            by_uuid,
+            by_name,
+            group_members,
+        }
+    }
+
+    /// The member fields of `group_id` at the read version.
+    pub(super) fn group_members(&self, group_id: u32) -> &[i32] {
+        self.group_members
+            .get(&group_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Resolve an index action that names a segment `uuid` and its logical
+    /// index `name`.
+    ///
+    /// An unknown segment claims every read group: the action cannot state
+    /// which group's definition or data it depends on, and claiming none would
+    /// let a concurrent group change land unnoticed. Apply rejects a segment
+    /// the read version does not hold anyway.
+    pub(super) fn resolve_segment(&self, uuid: Uuid) -> ResolvedIndexOwner {
+        match self.by_uuid.get(&uuid) {
+            Some(owner) => ResolvedIndexOwner::from_owner(owner),
+            None => self.conservative_fallback(),
+        }
+    }
+
+    /// Resolve an index action that names a logical index `name`.
+    ///
+    /// A name the snapshot does not hold claims every read group, for the
+    /// same reason as [`Self::resolve_segment`]. A root/global logical index
+    /// claims no group; a group-owned one claims its owner.
+    pub(super) fn resolve_name(&self, name: &str) -> ResolvedIndexOwner {
+        let owners = self.by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if owners.is_empty() {
+            return self.conservative_fallback();
+        }
+        let groups: BTreeSet<u32> = owners
+            .iter()
+            .filter_map(|owner| owner.column_group_id)
+            .collect();
+        let all_group_owned = owners.iter().all(|owner| owner.column_group_id.is_some());
+        let column_group_id = (all_group_owned && groups.len() == 1)
+            .then(|| groups.iter().next().copied())
+            .flatten();
+        let base_id = column_group_id.and_then(|_| {
+            let mut bases = owners.iter().map(|owner| owner.base_id);
+            let first = bases.next()?;
+            bases.all(|base| base == first).then_some(first).flatten()
+        });
+        let mut dependency_fields: Vec<i32> = owners
+            .iter()
+            .flat_map(|owner| owner.dependency_fields.iter().copied())
+            .collect();
+        dependency_fields.sort_unstable();
+        dependency_fields.dedup();
+        ResolvedIndexOwner {
+            groups: groups.into_iter().collect(),
+            column_group_id,
+            base_id,
+            dependency_fields,
+            known: true,
+        }
+    }
+
+    /// Claim every read group, the conservative answer for an action the
+    /// snapshot cannot resolve.
+    fn conservative_fallback(&self) -> ResolvedIndexOwner {
+        let mut groups: Vec<u32> = self.group_members.keys().copied().collect();
+        groups.sort_unstable();
+        ResolvedIndexOwner {
+            groups,
+            column_group_id: None,
+            base_id: None,
+            dependency_fields: Vec::new(),
+            known: false,
+        }
+    }
+}
+
+impl IndexOwner {
+    fn of(index: &IndexMetadata) -> Self {
+        let (column_group_id, base_id) = index.logical_owner_and_base();
+        Self {
+            column_group_id,
+            base_id,
+            dependency_fields: index.dependency_fields().into_owned(),
+        }
+    }
+}
+
+impl ResolvedIndexOwner {
+    fn from_owner(owner: &IndexOwner) -> Self {
+        Self {
+            groups: owner.column_group_id.into_iter().collect(),
+            column_group_id: owner.column_group_id,
+            base_id: owner.base_id,
+            dependency_fields: owner.dependency_fields.clone(),
+            known: true,
         }
     }
 }
