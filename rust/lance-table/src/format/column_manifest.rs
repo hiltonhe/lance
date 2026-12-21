@@ -19,7 +19,7 @@ use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
-use super::column_group::{column_group_high_water, validate_column_group_state};
+use super::column_group::validate_column_group_state;
 use super::pb;
 use super::{ColumnGroupDefinition, DataFile, Fragment, IndexMetadata, Manifest};
 
@@ -541,18 +541,36 @@ impl Manifest {
                 "column group pack size must be at least 1",
             ));
         }
-        let mut planned = if self.column_manifests.is_empty() && self.column_groups.is_empty() {
+        // A table is already in the B layout once it carries group state: the
+        // layout flag is sticky, so an empty layout (every group dropped, high
+        // water kept) must not be treated as a plain table and re-grouped from
+        // its files. Only a plain table (no group state and no layout flag)
+        // derives its first groups from the data files.
+        let has_group_state = self.has_column_groups()
+            || (self.reader_feature_flags | self.writer_feature_flags)
+                & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
+                != 0;
+        let mut planned = if has_group_state {
+            if self.column_groups.is_empty() {
+                // Empty B layout (every group dropped or a restore onto a
+                // pre-group snapshot): uncovered fields stay ungrouped at the
+                // root, so there is nothing to persist as groups.
+                Vec::new()
+            } else {
+                groups_from_definitions(self, pack_size)?
+            }
+        } else {
             initial_groups(self, pack_size)?
                 .into_iter()
                 .map(PlannedGroup::new)
                 .collect()
-        } else {
-            groups_from_definitions(self, pack_size)?
         };
         // A top-level field with no data file (an all-null column added as
         // metadata) has no anchor and no single file to pack, but a sharded
         // root still lists it in `schema_directory` and needs a group that
-        // carries its definition. Give every uncovered field a slot.
+        // carries its definition. Give every uncovered field a slot on a plain
+        // table's first split. In the B layout the definitions are authoritative:
+        // an uncovered field stays ungrouped at the root, where its files live.
         let covered: HashSet<i32> = planned
             .iter()
             .flat_map(|group| group.fields.iter().copied())
@@ -565,9 +583,19 @@ impl Manifest {
             .filter(|field| !covered.contains(field))
             .collect();
         if !missing.is_empty() {
-            missing.sort_unstable();
-            pack_fields_into_planned_groups(&mut planned, &missing, pack_size);
-            planned.sort_by_key(|group| min_field_id(&group.fields).unwrap_or(u32::MAX));
+            if has_group_state {
+                // Sharding requires every top-level field to belong to a group.
+                if self.column_groups_shard_schema() {
+                    return Err(Error::invalid_input(
+                        "column-group layout has schema sharding enabled, so every top-level \
+                         field must belong to a group; uncovered fields: {missing:?}",
+                    ));
+                }
+            } else {
+                missing.sort_unstable();
+                pack_fields_into_planned_groups(&mut planned, &missing, pack_size);
+                planned.sort_by_key(|group| min_field_id(&group.fields).unwrap_or(u32::MAX));
+            }
         }
         if planned.is_empty() {
             return Ok(None);
@@ -691,34 +719,24 @@ impl Manifest {
         }
 
         if moved_files == 0 {
-            if self.column_manifests.is_empty() {
-                return Ok(None);
+            if self.column_groups.is_empty() {
+                if self.column_manifests.is_empty() {
+                    // No group state and nothing to group: leave the manifest
+                    // in the plain layout.
+                    return Ok(None);
+                }
+                return Err(Error::invalid_input(
+                    "manifest carries column-manifest references without column-group \
+                     definitions; cannot split files into groups",
+                ));
             }
-            // Every file now spans groups (for example after a compaction
-            // rewrote the table into all-column files). The old group objects
-            // no longer describe the live files, so the refs and the sharded
-            // directory are dropped. The B layout flag is sticky and stays:
-            // this yields an empty B layout, never a silent downgrade to L0.
-            // The definitions go with the refs, but the high-water mark is
-            // retained: a later allocation must not reuse an id the dropped
-            // groups already owned.
-            // TODO(column-group B): the B design forbids silently dropping
-            // group state; the write path must reject or explicitly regroup
-            // before this fallback can be removed.
-            let high_water = column_group_high_water(
-                self.max_column_group_id,
-                &self.column_groups,
-                &self.column_manifests,
-            );
-            let mut root = self.clone();
-            root.column_manifests.clear();
-            root.schema_directory.clear();
-            root.column_groups.clear();
-            root.max_column_group_id = high_water;
-            return Ok(Some(ColumnGroupSplit {
-                root,
-                groups: Vec::new(),
-            }));
+            // Explicit definitions survive even when no file can be moved: every
+            // group is persisted as an empty (S2) object and all files stay at
+            // the root. This preserves action-assigned group ids, names,
+            // versions, bases and the high-water mark, and keeps spanning or
+            // root-only files read-compatible instead of silently dropping the
+            // groups (design §7.1/§7.4). The B write paths that would produce
+            // cross-group files are rejected in WP4.
         }
 
         for model in &mut models {
@@ -1655,8 +1673,13 @@ mod tests {
         assert_eq!(full.fragments[0].files.len(), 2);
     }
 
+    /// A cross-group (spanning) file stays at the root, and the explicit group
+    /// definitions survive as empty (S2) groups instead of being silently
+    /// dropped. This rewrites the legacy `all_spanning_files_drop_old_groups`
+    /// test per design §7.1/§7.4: the old fallback that cleared refs/definitions
+    /// is forbidden in the B write path.
     #[test]
-    fn all_spanning_files_drop_old_groups() {
+    fn all_spanning_files_keep_definitions_with_empty_groups() {
         let mut manifest = manifest(2, vec![fragment(0, vec![file("all.lance", &[0, 1])])]);
         manifest.column_groups = vec![
             ColumnGroupDefinition::anonymous(0, vec![0]),
@@ -1680,15 +1703,20 @@ mod tests {
         manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         let split = manifest.split_for_storage(8).unwrap().unwrap();
-        assert!(split.groups.is_empty());
-        assert!(split.root.column_manifests.is_empty());
-        assert!(split.root.column_groups.is_empty());
-        assert!(split.root.schema_directory.is_empty());
-        // The all-spanning fallback keeps the high-water mark so dropped ids
-        // are never handed out again.
+        // Both groups survive as empty objects; the spanning file stays root.
+        assert_eq!(split.groups.len(), 2);
+        assert!(split.groups.iter().all(|group| group.fragments.is_empty()));
+        assert_eq!(split.root.column_groups, manifest.column_groups);
+        assert_eq!(
+            split
+                .root
+                .column_manifests
+                .iter()
+                .map(|reference| reference.group_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
         assert_eq!(split.root.max_column_group_id, Some(1));
-        // The layout flag is sticky: dropping the refs leaves an empty B
-        // layout rather than downgrading the table to L0.
         assert_eq!(
             split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
             crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
@@ -1698,6 +1726,74 @@ mod tests {
             crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
         );
         assert_eq!(split.root.fragments[0].files.len(), 1);
+        // The split reassembles back to the same live files and definitions.
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.fragments[0].files.len(), 1);
+        assert_eq!(full.column_groups, manifest.column_groups);
+    }
+
+    /// A plain table (no group state, layout flag unset) with no files has
+    /// nothing to group and stays in the plain layout.
+    #[test]
+    fn plain_empty_table_without_groups_stays_plain() {
+        let mut manifest = manifest(2, Vec::new());
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "1".to_string());
+        assert!(manifest.split_for_storage(1).unwrap().is_none());
+        assert!(manifest.column_groups.is_empty());
+        assert!(manifest.max_column_group_id.is_none());
+    }
+
+    /// An empty table with action-assigned definitions splits into empty group
+    /// objects and keeps ids, names, and the high-water mark.
+    #[test]
+    fn empty_table_split_keeps_explicit_definitions() {
+        let mut manifest = manifest(2, Vec::new());
+        manifest.column_groups = vec![
+            ColumnGroupDefinition::named(0, "price", "v1", vec![0]),
+            ColumnGroupDefinition::anonymous(1, vec![1]),
+        ];
+        // Placeholder refs as apply leaves them before publish.
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+        ];
+        manifest.max_column_group_id = Some(1);
+        manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        assert_eq!(split.groups.len(), 2);
+        assert!(split.groups.iter().all(|group| group.fragments.is_empty()));
+        assert_eq!(split.root.column_groups, manifest.column_groups);
+        assert_eq!(split.root.max_column_group_id, Some(1));
+    }
+
+    /// After every group was dropped, the B layout stays empty: the high-water
+    /// mark and sticky layout flag remain, and the files are not re-grouped as
+    /// if this were a plain table's first split.
+    #[test]
+    fn empty_b_layout_after_dropping_all_groups_is_not_regrouped() {
+        let mut manifest = manifest(1, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "1".to_string());
+        manifest.max_column_group_id = Some(0);
+        manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        assert!(manifest.split_for_storage(1).unwrap().is_none());
+        assert!(manifest.column_groups.is_empty());
+        assert_eq!(manifest.max_column_group_id, Some(0));
     }
 
     #[test]
@@ -2192,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn split_keeps_high_water_across_previous_mark_and_fallback() {
+    fn split_keeps_high_water_across_previous_mark_and_unmoved_files() {
         // The new mark is the maximum of the inherited mark and this split's ids.
         let mut base_manifest = manifest(
             2,
@@ -2201,14 +2297,22 @@ mod tests {
                 vec![file("a.lance", &[0]), file("b.lance", &[1])],
             )],
         );
+        base_manifest.column_groups = vec![
+            ColumnGroupDefinition::anonymous(0, vec![0]),
+            ColumnGroupDefinition::anonymous(1, vec![1]),
+        ];
+        base_manifest.column_manifests = vec![reference(0), reference(1)];
         base_manifest.max_column_group_id = Some(10);
+        base_manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        base_manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         let split = base_manifest.split_for_storage(1).unwrap().unwrap();
         assert_eq!(split.root.max_column_group_id, Some(10));
         assert_eq!(split.root.column_groups.len(), 2);
         validate_column_group_state(&split.root).unwrap();
 
-        // The all-spanning fallback clears the refs and definitions but keeps
-        // both the sticky layout flag and the high-water mark.
+        // A spanning file stays at the root, and the explicit definitions
+        // survive as empty (S2) groups: the sticky layout flag and the
+        // high-water mark are both kept.
         let mut spanning = manifest(2, vec![fragment(0, vec![file("all.lance", &[0, 1])])]);
         spanning.column_groups = vec![
             ColumnGroupDefinition::anonymous(0, vec![0]),
@@ -2219,14 +2323,16 @@ mod tests {
         spanning.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         spanning.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         let split = spanning.split_for_storage(8).unwrap().unwrap();
-        assert!(split.groups.is_empty());
-        assert!(split.root.column_manifests.is_empty());
-        assert!(split.root.column_groups.is_empty());
+        assert_eq!(split.groups.len(), 2);
+        assert!(split.groups.iter().all(|group| group.fragments.is_empty()));
+        assert_eq!(split.root.column_manifests.len(), 2);
+        assert_eq!(split.root.column_groups, spanning.column_groups);
         assert_eq!(split.root.max_column_group_id, Some(4));
         assert_eq!(
             split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
             crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
         );
+        assert_eq!(split.root.fragments[0].files.len(), 1);
         validate_column_group_state(&split.root).unwrap();
 
         // A manifest with definitions but no persisted mark still bounds the
@@ -2240,9 +2346,10 @@ mod tests {
         unmarked.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         unmarked.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         let split = unmarked.split_for_storage(8).unwrap().unwrap();
-        assert!(split.root.column_manifests.is_empty());
-        assert!(split.root.column_groups.is_empty());
+        assert_eq!(split.root.column_manifests.len(), 2);
+        assert_eq!(split.root.column_groups, unmarked.column_groups);
         assert_eq!(split.root.max_column_group_id, Some(2));
+        assert_eq!(split.root.fragments[0].files.len(), 1);
     }
 
     #[test]

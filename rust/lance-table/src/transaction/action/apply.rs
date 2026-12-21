@@ -37,8 +37,8 @@ use crate::format::clustering::{
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
-    BasePath, ClusteringDefinition, DataFile, Fragment, IndexMetadata, Manifest,
-    ManifestBuildConfig, RowIdMeta,
+    BasePath, ClusteringDefinition, ColumnGroupDefinition, DataFile, Fragment, IndexMetadata,
+    Manifest, ManifestBuildConfig, RowIdMeta,
 };
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
@@ -63,6 +63,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use working_fragments::{WorkingFragments, fresh_row_id_count};
 
+pub(super) mod column_group;
 mod error;
 mod frag_reuse_history;
 mod working_fragments;
@@ -178,6 +179,16 @@ struct ReadMarks {
     field: i32,
     base: u32,
     clustering: u32,
+    /// The read version's column-group high-water mark. `None` means no group
+    /// id had been handed out at the read version, so a `Committed` group ref
+    /// (including id 0) cannot name a group the writer saw.
+    group: Option<u32>,
+    /// The group ids the read version's definitions carried. A `Committed`
+    /// group ref must name one of these as well as still being live at apply:
+    /// the read mark alone cannot tell whether an id below it named a live
+    /// group at the read version (for example after a concurrent restore
+    /// brought an older group id back).
+    group_ids: Arc<HashSet<u32>>,
     /// The read version's row id watermark; `None` when it has no stable row
     /// ids, so no row id could have been reserved.
     next_row_id: Option<u64>,
@@ -190,6 +201,14 @@ impl ReadMarks {
             field: manifest.max_field_id(),
             base: max_base_id(manifest),
             clustering: manifest.max_clustering_id,
+            group: manifest.max_column_group_id,
+            group_ids: Arc::new(
+                manifest
+                    .column_groups
+                    .iter()
+                    .map(|definition| definition.group_id)
+                    .collect(),
+            ),
             next_row_id: manifest
                 .uses_stable_row_ids()
                 .then_some(manifest.next_row_id),
@@ -366,6 +385,20 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// The live column-group definitions, as the V2 group actions have left
+    /// them so far. The group objects themselves are written at publish; apply
+    /// only owns the authoritative definitions and the id high-water mark.
+    column_groups: Arc<Vec<ColumnGroupDefinition>>,
+    /// The group-id high-water mark covering the landing manifest and every id
+    /// this operation minted; `None` until any group id has been handed out.
+    /// Preserved by `ResetTable`.
+    group_high_water: Option<u32>,
+    /// Local token -> the group id minted for it, for this operation only.
+    group_tokens: Arc<HashMap<u32, u32>>,
+    /// Group ids minted by this operation.
+    new_group_ids: Arc<HashSet<u32>>,
+    /// Group ids this operation dropped.
+    removed_group_ids: Arc<HashSet<u32>>,
     /// Definitions minted by this operation, appended to the inherited list
     /// when assembling the manifest. ResetTable preserves them.
     new_clustering: Arc<Vec<ClusteringDefinition>>,
@@ -578,6 +611,11 @@ impl WorkingManifest {
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
             indices: Arc::new(indices),
+            column_groups: Arc::new(manifest.column_groups.clone()),
+            group_high_water: manifest.max_column_group_id,
+            group_tokens: Default::default(),
+            new_group_ids: Default::default(),
+            removed_group_ids: Default::default(),
             new_clustering: Default::default(),
             existing_clustering_ids: Arc::new(
                 manifest
@@ -838,10 +876,13 @@ impl WorkingManifest {
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
         let mut fragments = self.build_fragments()?;
+        let inherited_group_high_water = current_manifest.column_group_high_water();
+        let next_group_high_water = self.finished_group_high_water(inherited_group_high_water);
 
         let Self {
             mut schema,
             indices,
+            column_groups,
             touched_index_names,
             new_bases,
             new_clustering,
@@ -1013,6 +1054,17 @@ impl WorkingManifest {
         for base in Arc::unwrap_or_clone(new_bases) {
             manifest.base_paths.insert(base.id, base);
         }
+
+        // The group definitions this operation leaves behind, written to the
+        // manifest and paired with placeholder refs where publish will fill in
+        // object paths. This also enforces the group invariants (members,
+        // keys, high water never-decrease, false bases) on the finished state.
+        column_group::finalize_manifest_column_groups(
+            &mut manifest,
+            Arc::unwrap_or_clone(column_groups),
+            next_group_high_water,
+            inherited_group_high_water,
+        )?;
 
         manifest.table_metadata = Arc::unwrap_or_clone(table_metadata);
         // Only a change is validated: settings inherited as they were, even
@@ -1497,6 +1549,13 @@ impl WorkingManifest {
         Arc::make_mut(&mut self.indices).clear();
         Arc::make_mut(&mut self.added_index_segments).clear();
         Arc::make_mut(&mut self.adjusted_index_coverage).clear();
+        // Column-group definitions and local tokens are discarded with the
+        // schema they described; the high-water mark stays so a later
+        // allocation never reuses a dropped group's id.
+        Arc::make_mut(&mut self.column_groups).clear();
+        Arc::make_mut(&mut self.group_tokens).clear();
+        Arc::make_mut(&mut self.new_group_ids).clear();
+        Arc::make_mut(&mut self.removed_group_ids).clear();
         self.frag_reuse = Default::default();
         Arc::make_mut(&mut self.rebound_fields).clear();
         Arc::make_mut(&mut self.new_fragments).clear();
