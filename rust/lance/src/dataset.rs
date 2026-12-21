@@ -930,7 +930,10 @@ impl Dataset {
                     ))
         });
         if apply_column_groups {
-            crate::dataset::optimize::regroup_columns(&mut dataset).await?;
+            // Keep the compaction/repack state machine out of this future's
+            // layout: it is large enough to hit the compiler's query depth
+            // limit in downstream callers.
+            Box::pin(crate::dataset::optimize::regroup_columns(&mut dataset)).await?;
         }
         Ok(dataset)
     }
@@ -1163,7 +1166,7 @@ impl Dataset {
         *self = new_dataset;
 
         if write_params.regroup_column_groups {
-            crate::dataset::optimize::regroup_columns(self).await?;
+            Box::pin(crate::dataset::optimize::regroup_columns(self)).await?;
         }
 
         Ok(())
@@ -1180,7 +1183,7 @@ impl Dataset {
     pub async fn regroup_column_groups(
         &mut self,
     ) -> Result<Option<crate::dataset::optimize::RegroupMetrics>> {
-        crate::dataset::optimize::regroup_columns(self).await
+        Box::pin(crate::dataset::optimize::regroup_columns(self)).await
     }
 
     /// Open a lazy, read-only view of a dataset.

@@ -1958,6 +1958,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(vec![vec![ids[0]], vec![ids[1]]]),
             None,
         )
@@ -2336,6 +2337,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,

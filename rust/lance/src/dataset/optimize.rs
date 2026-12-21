@@ -190,7 +190,11 @@ pub async fn compact_files_with_planner(
     // Repacking the rewritten fragments restores per-group files without moving
     // rows. This is a no-op for datasets without column groups.
     if let Some(regroup) =
-        regroup::regroup_columns_preserving_groups(dataset, &regroup_options).await?
+        Box::pin(regroup::regroup_columns_preserving_groups(
+            dataset,
+            &regroup_options,
+        ))
+        .await?
     {
         info!(
             "Regrouped {} fragments into per-column-group files: +{} / -{} files",

@@ -1202,7 +1202,10 @@ pub struct ColumnManifestRef {
     #[prost(uint64, optional, tag = "5")]
     pub manifest_size: ::core::option::Option<u64>,
     /// Whether this group manifest currently owns index metadata.
-    /// `None` means the writer predates this hint.
+    ///
+    /// `None` means the writer predates this hint, so commit bookkeeping must
+    /// inspect the group. `Some(false)` lets the next commit skip reading this
+    /// group manifest when carrying group-owned indices forward.
     #[prost(bool, optional, tag = "6")]
     pub has_indices: ::core::option::Option<bool>,
 }
