@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
-use lance_table::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
+use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::{
     COLUMN_GROUPS_PACK_SIZE_KEY, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, DataFile,
     Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
@@ -314,8 +314,8 @@ async fn regroup_columns_with_mode(
     {
         let manifest = Arc::make_mut(&mut dataset.manifest);
         manifest.column_manifests = planned_refs;
-        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
     }
     let metrics = match execute_repack_plan_with_output_bases(dataset, plan).await {
         Ok(metrics) => metrics,

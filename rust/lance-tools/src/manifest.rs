@@ -7,7 +7,7 @@ use lance_core::Result;
 use lance_io::object_store::ObjectStore;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::{
-    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
+    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COLUMN_GROUP_LAYOUT, FLAG_COVERED_INDEX_METADATA,
     FLAG_DECIMAL32_AND_DECIMAL64, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES,
     FLAG_DISABLE_TRANSACTION_FILE, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
@@ -1394,6 +1394,7 @@ fn format_feature_flags(flags: u64) -> String {
         (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
         (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
         (FLAG_TABLE_UUID, "table_uuid"),
+        (FLAG_COLUMN_GROUP_LAYOUT, "column_group_layout"),
     ];
     let mut names = known_flags
         .iter()
@@ -1676,6 +1677,7 @@ mod tests {
             (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
             (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
             (FLAG_TABLE_UUID, "table_uuid"),
+            (FLAG_COLUMN_GROUP_LAYOUT, "column_group_layout"),
         ];
         let rendered = format_feature_flags(FLAG_UNKNOWN - 1);
         for (_, name) in known_flags {

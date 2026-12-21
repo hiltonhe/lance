@@ -45,8 +45,8 @@ use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::CachedFileSize;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-use lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX;
 use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
 use lance_table::io::column_manifest::{
     read_column_manifest_checked, resolve_column_manifest_path,
@@ -1742,10 +1742,14 @@ async fn group_manifest_owns_colocated_index() {
     assert_eq!(group.indices[0].name, "tl_red_idx");
 
     assert_ne!(
-        reopened.manifest().reader_feature_flags
-            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+        reopened.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         0,
-        "group-owned indices must set the group-index feature flag"
+        "group-owned index metadata is gated by the B layout flag"
+    );
+    assert_ne!(
+        reopened.manifest().writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+        0,
+        "the layout flag must be paired"
     );
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
     assert_eq!(loaded.len(), 1);
@@ -1982,11 +1986,17 @@ async fn group_manifest_owns_colocated_index() {
             .is_empty(),
         "dropping a group-owned index must remove its metadata"
     );
-    assert_eq!(
-        reopened.manifest().reader_feature_flags
-            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+    // The B layout flag is sticky: dropping the last group-owned index clears
+    // the per-ref hints but never downgrades the table to L0.
+    assert_ne!(
+        reopened.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         0,
-        "the flag must clear when no group owns an index"
+        "the layout flag must stay set when no group owns an index"
+    );
+    assert_ne!(
+        reopened.manifest().writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+        0,
+        "the layout flag must stay paired when no group owns an index"
     );
     assert!(
         reopened
@@ -4995,8 +5005,6 @@ async fn create_dataset_derives_column_group_pack_size() {
 
 #[tokio::test]
 async fn sharded_schema_roundtrips_and_projects() {
-    use lance_table::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
-
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = build(uri, true).await;
@@ -5020,7 +5028,8 @@ async fn sharded_schema_roundtrips_and_projects() {
     // The root-only view carries no schema, only the directory.
     let lazy = Dataset::open_lazy(uri).await.unwrap();
     let root = lazy.dataset().manifest();
-    assert_ne!(root.reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA, 0);
+    assert_ne!(root.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
+    assert_ne!(root.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT, 0);
     assert!(root.schema.fields.is_empty());
     assert_eq!(root.schema_directory.len(), schema_fields);
     assert!(root.directory_field_id("label_17").is_some());
@@ -5106,7 +5115,7 @@ async fn sharded_schema_roundtrips_and_projects() {
     let lazy_after = Dataset::open_lazy(uri).await.unwrap();
     assert!(lazy_after.dataset().manifest().schema.fields.is_empty());
     assert_ne!(
-        lazy_after.dataset().manifest().reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA,
+        lazy_after.dataset().manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         0
     );
 
@@ -8699,12 +8708,14 @@ async fn composite_drop_index_does_not_revive_group_owned_index() {
             .all(|reference| reference.has_indices != Some(true)),
         "no group reference may still advertise indices after the drop"
     );
-    assert_eq!(
-        committed.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_INDEX,
+    // Dropping the last group-owned index keeps the sticky layout flag in
+    // both feature words.
+    assert_ne!(
+        committed.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         0
     );
-    assert_eq!(
-        committed.manifest().writer_feature_flags & FLAG_COLUMN_GROUP_INDEX,
+    assert_ne!(
+        committed.manifest().writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         0
     );
 

@@ -17,9 +17,7 @@ use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
 };
-use lance_table::feature_flags::{
-    CoveringContract, FLAG_COLUMN_GROUP_INDEX, ensure_can_read_manifest,
-};
+use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
     BasePath, ColumnManifest, ColumnManifestRef, IndexMetadata, MAGIC, Manifest, pb,
     populate_manifest_schema_dictionaries, storage_contract::check_manifest_storage_version,
@@ -1203,14 +1201,14 @@ impl Table {
             let section =
                 read_message_from_buf::<pb::IndexSection>(&last_block.slice(offset_in_block..))?;
             // The root index section is not a complete listing once any group
-            // owns index metadata. Caching just the root here would make the
+            // may own index metadata. Caching just the root here would make the
             // later `load_all_indices` cache hit miss every group-owned index.
-            let group_may_own_indices = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_INDEX
-                != 0
-                || manifest
-                    .column_manifests
-                    .iter()
-                    .any(|reference| reference.has_indices == Some(true));
+            // Only an explicit `has_indices = Some(false)` proves a group is
+            // index-free; `None` is treated conservatively.
+            let group_may_own_indices = manifest
+                .column_manifests
+                .iter()
+                .any(|reference| reference.has_indices != Some(false));
             if !group_may_own_indices {
                 // Cached unfiltered: this is the same cache the commit path reads
                 // from, and an index this build cannot decode still has to survive

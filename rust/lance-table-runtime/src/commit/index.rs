@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
-use lance_table::feature_flags::{CoveringContract, FLAG_COLUMN_GROUP_INDEX};
+use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::column_manifest::read_column_manifest_checked;
@@ -41,14 +41,13 @@ pub(super) async fn append_group_indices(
     if manifest.column_manifests.is_empty() {
         return Ok(());
     }
-    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
-        & FLAG_COLUMN_GROUP_INDEX
-        != 0;
-    if !group_index_flag
-        && !manifest
-            .column_manifests
-            .iter()
-            .any(|reference| reference.has_indices == Some(true))
+    // The per-ref hint is the only signal now that the separate group-index
+    // flag is retired: `Some(false)` proves a group owns no index metadata,
+    // while `None` (unknown) is treated conservatively and opened.
+    if manifest
+        .column_manifests
+        .iter()
+        .all(|reference| reference.has_indices == Some(false))
     {
         return Ok(());
     }

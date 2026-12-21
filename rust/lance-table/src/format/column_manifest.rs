@@ -683,16 +683,15 @@ impl Manifest {
             }
             // Every file now spans groups (for example after a compaction
             // rewrote the table into all-column files). The old group objects
-            // no longer describe the live files; fall back to a plain root.
+            // no longer describe the live files, so the refs and the sharded
+            // directory are dropped. The B layout flag is sticky and stays:
+            // this yields an empty B layout, never a silent downgrade to L0.
+            // TODO(column-group B): the B design forbids silently dropping
+            // group state; the write path must reject or explicitly regroup
+            // before this fallback can be removed.
             let mut root = self.clone();
             root.column_manifests.clear();
             root.schema_directory.clear();
-            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
-            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
-            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
-            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
-            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
-            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
             return Ok(Some(ColumnGroupSplit {
                 root,
                 groups: Vec::new(),
@@ -1536,12 +1535,21 @@ mod tests {
                 has_indices: None,
             },
         ];
+        manifest.reader_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
         let split = manifest.split_for_storage(8).unwrap().unwrap();
         assert!(split.groups.is_empty());
         assert!(split.root.column_manifests.is_empty());
+        assert!(split.root.schema_directory.is_empty());
+        // The layout flag is sticky: dropping the refs leaves an empty B
+        // layout rather than downgrading the table to L0.
         assert_eq!(
-            split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST,
-            0
+            split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
+            crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
+        );
+        assert_eq!(
+            split.root.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
+            crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT
         );
         assert_eq!(split.root.fragments[0].files.len(), 1);
     }

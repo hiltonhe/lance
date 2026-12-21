@@ -22,9 +22,8 @@ use uuid::Uuid;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{
-    COVERING_FLAGS, FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, FLAG_COLUMN_GROUP_SCHEMA,
-    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS,
-    has_deprecated_v2_feature_flag,
+    COVERING_FLAGS, FLAG_COLUMN_GROUP_LAYOUT, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
+    STICKY_READER_FLAGS, STICKY_WRITER_FLAGS, has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -743,12 +742,11 @@ impl Manifest {
     }
 
     /// Whether this manifest carries any column-group state: group references,
-    /// any of the column-group feature flags, or a sharded schema directory.
+    /// the (paired, sticky) B layout flag, or a sharded schema directory.
     pub fn has_column_groups(&self) -> bool {
         !self.column_manifests.is_empty()
             || !self.schema_directory.is_empty()
-            || (self.reader_feature_flags | self.writer_feature_flags)
-                & (FLAG_COLUMN_GROUP_MANIFEST | FLAG_COLUMN_GROUP_SCHEMA | FLAG_COLUMN_GROUP_INDEX)
+            || (self.reader_feature_flags | self.writer_feature_flags) & FLAG_COLUMN_GROUP_LAYOUT
                 != 0
     }
 
@@ -1474,6 +1472,11 @@ impl TryFrom<pb::Manifest> for Manifest {
                 .collect::<Result<Vec<_>>>()?,
         );
         let fragment_offsets = compute_fragment_offsets(fragments.as_slice());
+        // A sharded root omits `fields` and carries only the ordered top-level
+        // directory; the group manifests supply the definitions. The wire
+        // directory itself is the signal, so a sharded manifest no longer needs
+        // a separate feature bit.
+        let shard_schema = p.fields.is_empty() && !p.schema_directory.is_empty();
         let fields_with_meta = FieldsWithMeta {
             fields: Fields(p.fields),
             metadata: p.schema_metadata,
@@ -1502,8 +1505,6 @@ impl TryFrom<pb::Manifest> for Manifest {
             Some(format) => DataStorageFormat::try_from(format)?,
         };
 
-        let shard_schema =
-            p.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
         let schema = Schema::try_from(fields_with_meta)?;
         // TODO(column-group layout): store `p.column_groups` and
         // `p.max_column_group_id` once `Manifest` carries the definitions and
@@ -1601,13 +1602,18 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             nanos: nanos as i32,
         })
     };
-    let shard_schema = m.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
+    // The root omits field definitions when the B layout is active and either
+    // the table is configured to shard its schema, or this manifest was read
+    // from a sharded root (empty fields plus a directory) and is being written
+    // back without reassembly.
+    let shard_schema = m.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0
+        && (m.column_groups_shard_schema() && !m.column_manifests.is_empty()
+            || m.schema.fields.is_empty() && !m.schema_directory.is_empty());
     let fields_with_meta: FieldsWithMeta = (&m.schema).into();
     // A sharded root stores an ordered top-level directory instead of the field
     // definitions; each group manifest carries the definitions it owns.
     let (fields, schema_directory) = if shard_schema {
-        (
-            Vec::new(),
+        let directory = if !m.schema.fields.is_empty() {
             m.schema
                 .fields
                 .iter()
@@ -1615,8 +1621,17 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                     name: field.name.clone(),
                     id: field.id,
                 })
-                .collect(),
-        )
+                .collect()
+        } else {
+            m.schema_directory
+                .iter()
+                .map(|(name, id)| pb::SchemaFieldDirectory {
+                    name: name.clone(),
+                    id: *id,
+                })
+                .collect()
+        };
+        (Vec::new(), directory)
     } else {
         (fields_with_meta.fields.0, Vec::new())
     };
@@ -2861,24 +2876,23 @@ mod tests {
             manifest_size: None,
             has_indices: None,
         }];
-        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
 
         let error = manifest.without_column_groups().unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
 
-        // Any residual group state alone is enough to refuse the downgrade.
-        let mut only_index = manifest.clone();
-        only_index.column_manifests.clear();
-        only_index.reader_feature_flags = FLAG_COLUMN_GROUP_INDEX;
-        only_index.writer_feature_flags = FLAG_COLUMN_GROUP_INDEX;
-        assert!(only_index.without_column_groups().is_err());
+        // The layout flag is sticky and paired: even an empty B layout (no
+        // refs, no directory) must not be downgraded to L0.
+        let mut empty_layout = manifest.clone();
+        empty_layout.column_manifests.clear();
+        assert!(empty_layout.without_column_groups().is_err());
 
-        let mut only_schema = manifest.clone();
-        only_schema.column_manifests.clear();
-        only_schema.reader_feature_flags = FLAG_COLUMN_GROUP_SCHEMA;
-        only_schema.writer_feature_flags = FLAG_COLUMN_GROUP_SCHEMA;
-        assert!(only_schema.without_column_groups().is_err());
+        // A half-set layout word is still group state and is refused too.
+        let mut reader_only_layout = manifest.clone();
+        reader_only_layout.column_manifests.clear();
+        reader_only_layout.writer_feature_flags = 0;
+        assert!(reader_only_layout.without_column_groups().is_err());
 
         let mut only_directory = manifest;
         only_directory.column_manifests.clear();
@@ -2903,5 +2917,45 @@ mod tests {
         );
         let kept = manifest.without_column_groups().unwrap();
         assert_eq!(kept, manifest);
+    }
+
+    #[test]
+    fn sharded_schema_roundtrips_from_config_without_a_schema_flag() {
+        let mut manifest = manifest_with_fragments(vec![]);
+        manifest.config.insert(
+            crate::format::column_manifest::COLUMN_GROUPS_SHARD_SCHEMA_KEY.to_string(),
+            "true".to_string(),
+        );
+        manifest.column_manifests = vec![crate::format::ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/00/a.manifest".to_string(),
+            base_id: None,
+            manifest_size: Some(1),
+            has_indices: Some(false),
+        }];
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+
+        let encoded = pb::Manifest::from(&manifest);
+        assert!(
+            encoded.fields.is_empty(),
+            "a sharded root omits field definitions"
+        );
+        assert_eq!(encoded.schema_directory.len(), 1);
+        assert_eq!(encoded.schema_directory[0].name, "id");
+        // Only the layout bit is emitted; the retired per-aspect schema flag
+        // (bit 28, now a reserved gap) is absent.
+        assert_eq!(
+            encoded.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            FLAG_COLUMN_GROUP_LAYOUT
+        );
+        assert_eq!(encoded.writer_feature_flags & (1 << 27 | 1 << 28), 0);
+
+        let decoded = Manifest::try_from(encoded).unwrap();
+        assert!(decoded.schema.fields.is_empty());
+        assert_eq!(decoded.schema_directory, vec![("id".to_string(), 0)]);
+        assert_eq!(decoded.column_manifests.len(), 1);
+        crate::feature_flags::ensure_can_read_manifest(&decoded).unwrap();
     }
 }

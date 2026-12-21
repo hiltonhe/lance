@@ -1780,12 +1780,14 @@ mod test {
             },
         );
         crate::feature_flags::apply_feature_flags(&mut split.root, false, false).unwrap();
-        for flags in [
-            &mut split.root.reader_feature_flags,
-            &mut split.root.writer_feature_flags,
-        ] {
-            *flags |= crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
-        }
+        assert_ne!(
+            split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
+        assert_ne!(
+            split.root.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
+            0
+        );
         let expected = split.root.clone().reassemble_column_groups(&groups).unwrap();
         let root_path = Path::from("dataset/_versions/1.manifest");
         write_manifest_file(&store, &root_path, &mut split.root).await;

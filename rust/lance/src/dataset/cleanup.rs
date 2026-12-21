@@ -122,10 +122,9 @@ struct ReferencedFiles {
     frag_reuse_map_ids: HashSet<String>,
 }
 
-/// Feature flags that mark a manifest as carrying a column-group layout.
-const COLUMN_GROUP_FLAGS: u64 = lance_table::feature_flags::FLAG_COLUMN_GROUP_MANIFEST
-    | lance_table::feature_flags::FLAG_COLUMN_GROUP_SCHEMA
-    | lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX;
+/// Feature flag that marks a manifest as using the B column-group layout. It is
+/// paired and sticky, so an empty B layout still counts as grouped.
+const COLUMN_GROUP_LAYOUT_FLAG: u64 = lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 
 /// Whether `manifest` carries column-group state or registers a data-only
 /// base. Both make base object cleanup depend on references
@@ -137,7 +136,9 @@ const COLUMN_GROUP_FLAGS: u64 = lance_table::feature_flags::FLAG_COLUMN_GROUP_MA
 pub(super) fn manifest_uses_column_groups_or_bases(manifest: &Manifest) -> bool {
     !manifest.column_manifests.is_empty()
         || !manifest.schema_directory.is_empty()
-        || (manifest.reader_feature_flags | manifest.writer_feature_flags) & COLUMN_GROUP_FLAGS != 0
+        || (manifest.reader_feature_flags | manifest.writer_feature_flags)
+            & COLUMN_GROUP_LAYOUT_FLAG
+            != 0
         || manifest
             .base_paths
             .values()

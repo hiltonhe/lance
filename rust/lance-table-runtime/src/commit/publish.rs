@@ -12,9 +12,9 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, FLAG_COLUMN_GROUP_SCHEMA,
-    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
-    ensure_can_read_manifest, validate_non_reusable_field_id_flags, validate_paired_feature_flags,
+    FLAG_COLUMN_GROUP_LAYOUT, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, ensure_can_read_manifest,
+    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
     DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig, pb,
@@ -544,18 +544,15 @@ pub async fn read_group_indices_for_commit_with_storage(
     manifest: &Manifest,
     group_manifest_cache: Option<&DSMetadataCache>,
 ) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
-    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
-        & FLAG_COLUMN_GROUP_INDEX
-        != 0;
-    // Manifests written before per-ref hints existed always set the flag when
-    // any group owned an index. New manifests also mark each ref explicitly.
-    // When neither signal says an index may exist, avoid opening every group
-    // manifest just to discover that there is nothing to carry forward.
-    if !group_index_flag
-        && !manifest
-            .column_manifests
-            .iter()
-            .any(|reference| reference.has_indices == Some(true))
+    // The per-ref hint is the only signal now that the separate group-index
+    // flag is retired: `Some(false)` proves a group owns no index metadata,
+    // while `None` (unknown) is treated conservatively and opened. Avoid
+    // opening every group manifest when all hints say there is nothing to
+    // carry forward.
+    if manifest
+        .column_manifests
+        .iter()
+        .all(|reference| reference.has_indices == Some(false))
     {
         return Ok(HashMap::new());
     }
@@ -910,21 +907,8 @@ async fn publish_manifest(
             indices.retain(|index| !group_index_uuids.contains(&index.uuid));
         }
         if !split.groups.is_empty() {
-            split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-            split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-        }
-        let has_group_indices = split.groups.iter().any(|group| !group.indices.is_empty());
-        for flags in [
-            &mut split.root.reader_feature_flags,
-            &mut split.root.writer_feature_flags,
-            &mut manifest.reader_feature_flags,
-            &mut manifest.writer_feature_flags,
-        ] {
-            if has_group_indices {
-                *flags |= FLAG_COLUMN_GROUP_INDEX;
-            } else {
-                *flags &= !FLAG_COLUMN_GROUP_INDEX;
-            }
+            split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+            split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
         }
         ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
         storage_manifest = Some(split.root);
@@ -1019,18 +1003,16 @@ async fn publish_manifest(
 
     if let Some(root) = storage_manifest {
         // The written root is authoritative for column-group state. A split
-        // that fell back to an all-spanning plain root clears the group flags
-        // and refs; syncing only `column_manifests` would leave a stale
-        // SCHEMA/INDEX bit (and schema directory) on the in-memory manifest,
-        // which is then cached as the committed version and fails to read.
-        const GROUP_FLAGS: u64 =
-            FLAG_COLUMN_GROUP_MANIFEST | FLAG_COLUMN_GROUP_SCHEMA | FLAG_COLUMN_GROUP_INDEX;
+        // that fell back to an all-spanning plain root clears the refs and the
+        // schema directory while keeping the sticky layout flag; syncing only
+        // `column_manifests` would leave a stale directory or layout bit on the
+        // in-memory manifest, which is then cached as the committed version.
         manifest.column_manifests = root.column_manifests;
         manifest.schema_directory = root.schema_directory;
-        manifest.reader_feature_flags =
-            (manifest.reader_feature_flags & !GROUP_FLAGS) | (root.reader_feature_flags & GROUP_FLAGS);
-        manifest.writer_feature_flags =
-            (manifest.writer_feature_flags & !GROUP_FLAGS) | (root.writer_feature_flags & GROUP_FLAGS);
+        manifest.reader_feature_flags = (manifest.reader_feature_flags & !FLAG_COLUMN_GROUP_LAYOUT)
+            | (root.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT);
+        manifest.writer_feature_flags = (manifest.writer_feature_flags & !FLAG_COLUMN_GROUP_LAYOUT)
+            | (root.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT);
         ensure_can_read_manifest(manifest).map_err(CommitError::OtherError)?;
     }
     Ok(location)
