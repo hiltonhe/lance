@@ -20,10 +20,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
-use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
+use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{
-    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+    COVERING_FLAGS, FLAG_COLUMN_GROUP_MANIFEST, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
+    STICKY_READER_FLAGS, STICKY_WRITER_FLAGS, has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -127,6 +127,18 @@ pub struct Manifest {
     /// first. Allocation takes `max_clustering_id + 1` and the value never
     /// decreases, including after definition removal or restore.
     pub max_clustering_id: u32,
+
+    /// References to immutable column-group manifests. The root manifest keeps
+    /// the row dimension; data files whose fields all belong to one group are
+    /// stored in the referenced group manifests instead. Empty for datasets
+    /// that do not use column groups.
+    pub column_manifests: Vec<ColumnManifestRef>,
+
+    /// Ordered top-level `(name, field id)` pairs when the persisted root
+    /// omits `fields` (schema sharding); the field definitions live in the
+    /// referenced group manifests. Empty for the legacy layout, where the root
+    /// carries the full schema.
+    pub schema_directory: Vec<(String, i32)>,
 
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
@@ -262,6 +274,8 @@ impl Manifest {
             base_paths,
             clustering: Vec::new(),
             max_clustering_id: 0,
+            column_manifests: Vec::new(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -298,6 +312,8 @@ impl Manifest {
             base_paths: previous.base_paths.clone(),
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
+            column_manifests: previous.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -383,6 +399,12 @@ impl Manifest {
             // the definitions they reference and the allocation high-water mark.
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
+            // A clone keeps the source group objects; preserving the refs lets
+            // the clone's writer reuse unchanged groups. Paths are resolved
+            // against the clone's own base, so clone/branch of a grouped
+            // dataset is refused by the higher layers until that is modeled.
+            column_manifests: self.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -721,6 +743,19 @@ impl Manifest {
 
     /// Creates a serialized copy of the manifest, suitable for IPC or temp storage
     /// and can be used to create a dataset
+    /// Return a storage-complete copy with the column-group refs removed.
+    ///
+    /// This is for byte-oriented transports (bindings, IPC) that receive the
+    /// fully reassembled manifest: the group objects are a storage detail and
+    /// the receiver cannot resolve them. The copy keeps every fragment file.
+    pub fn without_column_groups(&self) -> Self {
+        let mut manifest = self.clone();
+        manifest.column_manifests.clear();
+        manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
+        manifest
+    }
+
     pub fn serialized(&self) -> Vec<u8> {
         let pb_manifest: pb::Manifest = self.into();
         pb_manifest.encode_to_vec()
@@ -1453,7 +1488,19 @@ impl TryFrom<pb::Manifest> for Manifest {
             Some(format) => DataStorageFormat::try_from(format)?,
         };
 
+        let shard_schema =
+            p.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
         let schema = Schema::try_from(fields_with_meta)?;
+        let column_manifests = p
+            .column_manifests
+            .into_iter()
+            .map(ColumnManifestRef::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        // A sharded root carries no field definitions; the group manifests
+        // supply them. Refs are validated again after assembly.
+        if !shard_schema {
+            super::column_manifest::validate_refs(&schema, &column_manifests)?;
+        }
 
         Ok(Self {
             schema,
@@ -1477,6 +1524,12 @@ impl TryFrom<pb::Manifest> for Manifest {
             max_fragment_id: p.max_fragment_id,
             max_allocated_field_id: p.max_allocated_field_id,
             fragments,
+            column_manifests,
+            schema_directory: p
+                .schema_directory
+                .into_iter()
+                .map(|entry| (entry.name, entry.id))
+                .collect(),
             transaction_file: if p.transaction_file.is_empty() {
                 None
             } else {
@@ -1529,9 +1582,27 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             nanos: nanos as i32,
         })
     };
+    let shard_schema = m.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA != 0;
     let fields_with_meta: FieldsWithMeta = (&m.schema).into();
+    // A sharded root stores an ordered top-level directory instead of the field
+    // definitions; each group manifest carries the definitions it owns.
+    let (fields, schema_directory) = if shard_schema {
+        (
+            Vec::new(),
+            m.schema
+                .fields
+                .iter()
+                .map(|field| pb::SchemaFieldDirectory {
+                    name: field.name.clone(),
+                    id: field.id,
+                })
+                .collect(),
+        )
+    } else {
+        (fields_with_meta.fields.0, Vec::new())
+    };
     pb::Manifest {
-        fields: fields_with_meta.fields.0,
+        fields,
         schema_metadata: m
             .schema
             .metadata
@@ -1554,6 +1625,8 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             }),
         fragments: vec![],
         fragment_tree: None,
+        column_manifests: m.column_manifests.iter().map(Into::into).collect(),
+        schema_directory,
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),
@@ -2742,5 +2815,42 @@ mod tests {
 
         manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
         assert!(manifest.uses_fragment_tree());
+    }
+
+    #[test]
+    fn without_column_groups_keeps_files_but_drops_refs() {
+        let mut manifest = Manifest::new(
+            Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "col_0",
+                DataType::Int32,
+                true,
+            )]))
+            .unwrap(),
+            Arc::new(Vec::new()),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.column_manifests = vec![crate::format::ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/00/a.manifest".to_string(),
+            base_id: None,
+            manifest_size: None,
+            has_indices: None,
+        }];
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+
+        let stripped = manifest.without_column_groups();
+        assert!(stripped.column_manifests.is_empty());
+        assert_eq!(
+            stripped.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(
+            stripped.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(stripped.fragments.len(), manifest.fragments.len());
     }
 }

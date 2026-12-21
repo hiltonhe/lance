@@ -515,6 +515,7 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndex<'local>(
     fragments_jobj: JObject<'local>,         // List<Integer>
     index_uuid_jobj: JObject<'local>,        // String
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -530,6 +531,7 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndex<'local>(
             fragments_jobj,
             index_uuid_jobj,
             arrow_stream_addr_jobj,
+            base_id_jobj,
             None,
         )
     )
@@ -549,6 +551,7 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndexWithProgress<'loc
     index_uuid_jobj: JObject<'local>,        // String
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
     progress_jobj: JObject<'local>,          // IndexBuildProgress
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -564,6 +567,7 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndexWithProgress<'loc
             fragments_jobj,
             index_uuid_jobj,
             arrow_stream_addr_jobj,
+            base_id_jobj,
             progress_jobj,
         )
     )
@@ -582,6 +586,7 @@ fn inner_create_index_with_progress<'local>(
     fragments_jobj: JObject<'local>,
     index_uuid_jobj: JObject<'local>,
     arrow_stream_addr_jobj: JObject<'local>,
+    base_id_jobj: JObject<'local>,
     progress_jobj: JObject<'local>,
 ) -> Result<JObject<'local>> {
     let progress = Arc::new(JavaIndexBuildProgress::new(env, &progress_jobj)?);
@@ -597,6 +602,7 @@ fn inner_create_index_with_progress<'local>(
         fragments_jobj,
         index_uuid_jobj,
         arrow_stream_addr_jobj,
+        base_id_jobj,
         Some(progress),
     )
 }
@@ -614,6 +620,7 @@ fn inner_create_index<'local>(
     fragments_jobj: JObject<'local>,         // Optional<List<String>>
     index_uuid_jobj: JObject<'local>,        // Optional<String>
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
     progress: Option<Arc<dyn IndexBuildProgress>>,
 ) -> Result<JObject<'local>> {
     let columns = env.get_strings(&columns_jobj)?;
@@ -633,6 +640,9 @@ fn inner_create_index<'local>(
         })
         .transpose()?;
     let arrow_stream_addr_opt = env.get_long_opt(&arrow_stream_addr_jobj)?;
+    let base_id = env.get_optional(&base_id_jobj, |env, value| {
+        env.get_u32_bits_from_method(&value, "intValue")
+    })?;
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -715,6 +725,7 @@ fn inner_create_index<'local>(
             batch_reader,
             progress,
             skip_commit,
+            base_id,
         )
         .inspect_err(|_| {
             // A committed build may fail while materializing its return metadata. The clone
@@ -766,6 +777,7 @@ fn inner_create_index<'local>(
             batch_reader,
             None,
             skip_commit,
+            base_id,
         )?
     };
 
@@ -794,11 +806,13 @@ fn execute_create_index(
     batch_reader: Option<ArrowArrayStreamReader>,
     progress: Option<Arc<dyn IndexBuildProgress>>,
     skip_commit: bool,
+    base_id: Option<u32>,
 ) -> Result<IndexMetadata> {
     let mut index_builder = dataset
         .create_index_builder(columns, index_type, params)
         .replace(replace)
-        .train(train);
+        .train(train)
+        .base_id(base_id);
 
     if let Some(name) = name {
         index_builder = index_builder.name(name);

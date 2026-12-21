@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use super::refs::{Branches, Ref, Refs, check_valid_branch, normalize_branch, standardize_branch};
 use crate::branch_location::BranchLocation;
+use crate::manifest::{get_manifest_projected, load_root_manifest};
 use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
 use crate::{Table, TableSession};
 use futures::{FutureExt, TryStreamExt};
@@ -57,6 +58,10 @@ pub struct TableBuilder {
     /// namespace request targets is derived per call from the base path the
     /// handler is handed.
     namespace_managed: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
+    /// When set, load only the column groups needed by these top-level fields.
+    column_projection: Option<Vec<String>>,
+    /// When set, read only the root manifest and defer group loading.
+    defer_column_groups: bool,
 }
 
 impl std::fmt::Debug for TableBuilder {
@@ -78,6 +83,8 @@ impl std::fmt::Debug for TableBuilder {
                 &self.allow_external_blob_outside_bases,
             )
             .field("namespace_managed", &self.namespace_managed.is_some())
+            .field("column_projection", &self.column_projection.is_some())
+            .field("defer_column_groups", &self.defer_column_groups)
             .finish()
     }
 }
@@ -97,7 +104,29 @@ impl TableBuilder {
             base_store_params: HashMap::new(),
             allow_external_blob_outside_bases: false,
             namespace_managed: None,
+            column_projection: None,
+            defer_column_groups: false,
         }
+    }
+
+    /// Load only the column groups needed for `columns` (top-level field names).
+    ///
+    /// The resulting table is projection-scoped: its manifest only contains data
+    /// files for those fields. Use the embedding crate's projection-scoped
+    /// dataset view rather than running arbitrary reads or writes on it.
+    pub fn with_column_projection(mut self, columns: Vec<String>) -> Self {
+        self.column_projection = Some(columns);
+        self
+    }
+
+    /// Read only the root manifest and defer group loading to the caller.
+    ///
+    /// The returned table is not a complete snapshot: grouped files are missing
+    /// from its fragments. Use it through the lazy dataset view, which
+    /// reassembles each projection at scan time.
+    pub fn with_defer_column_groups(mut self) -> Self {
+        self.defer_column_groups = true;
+        self
     }
 
     /// Create a TableBuilder from a LanceNamespace client
@@ -232,6 +261,11 @@ impl TableBuilder {
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
+        if !manifest.column_manifests.is_empty() {
+            return Err(Error::not_supported_source(
+                "a serialized column-group manifest must be reassembled with its group objects before it can be passed by bytes".into(),
+            ));
+        }
         self.manifest = Some(manifest);
         Ok(self)
     }
@@ -710,11 +744,18 @@ impl TableBuilder {
                 .resolve_version_location(&base.path, version, &object_store.inner)
                 .await?;
             let (manifest, transaction) = if base.branch.is_some() {
-                Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
-                    .await?
+                Table::load_tagged_manifest(
+                    &object_store,
+                    &mut location,
+                    &base.path,
+                    &base.uri,
+                    &session,
+                )
+                .await?
             } else {
                 (
-                    Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
+                    Table::get_manifest(&object_store, &location, &base.path, &base.uri, &session)
+                        .await?,
                     None,
                 )
             };
@@ -847,6 +888,8 @@ impl TableBuilder {
         };
         let need_delay_checkout = branch.is_some() && !managed_store_active;
         let manifest = self.manifest.take();
+        let column_projection = self.column_projection.take();
+        let defer_column_groups = self.defer_column_groups;
         let table_uri = self.table_uri;
 
         // Reject malformed branch names at the boundary (mirroring the branch
@@ -884,6 +927,8 @@ impl TableBuilder {
         let table = Self::load_by_uri(
             session,
             manifest,
+            column_projection,
+            defer_column_groups,
             self.file_reader_options,
             table_uri,
             load_version,
@@ -936,6 +981,8 @@ impl TableBuilder {
     pub async fn load_by_uri(
         session: Arc<TableSession>,
         manifest: Option<Manifest>,
+        column_projection: Option<Vec<String>>,
+        defer_column_groups: bool,
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
@@ -946,8 +993,20 @@ impl TableBuilder {
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
         allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
+        let projected = column_projection.is_some();
+        if defer_column_groups && (projected || manifest.is_some()) {
+            return Err(Error::invalid_input(
+                "deferring column groups cannot be combined with a projection or preloaded manifest",
+            ));
+        }
+        let skip_full_manifest = projected || defer_column_groups;
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
+            if projected {
+                return Err(Error::invalid_input(
+                    "a column projection cannot be combined with a preloaded manifest",
+                ));
+            }
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
             let location = commit_handler
@@ -960,7 +1019,8 @@ impl TableBuilder {
             (Arc::new(manifest), location, None)
         } else {
             let should_fetch_tail = |version: u64| {
-                !session.require_manifest_etag
+                !skip_full_manifest
+                    && !session.require_manifest_etag
                     && session.should_fuse_manifest_tail(&table_uri, version)
             };
             let (mut manifest_location, prefetched_tail) = match version_number {
@@ -1008,15 +1068,44 @@ impl TableBuilder {
                     })?,
             };
 
-            let (manifest, prefetched_indices) = Table::get_manifest_with_tail(
-                &object_store,
-                &mut manifest_location,
-                &table_uri,
-                session.as_ref(),
-                prefetched_tail,
-                || {},
-            )
-            .await?;
+            let (manifest, prefetched_indices) = if defer_column_groups {
+                (
+                    Arc::new(
+                        load_root_manifest(
+                            &object_store,
+                            &manifest_location,
+                            &table_uri,
+                            session.as_ref(),
+                        )
+                        .await?,
+                    ),
+                    None,
+                )
+            } else if let Some(columns) = column_projection {
+                (
+                    get_manifest_projected(
+                        &object_store,
+                        &manifest_location,
+                        &base_path,
+                        &table_uri,
+                        session.as_ref(),
+                        &columns,
+                    )
+                    .await?,
+                    None,
+                )
+            } else {
+                Table::get_manifest_with_tail(
+                    &object_store,
+                    &mut manifest_location,
+                    &base_path,
+                    &table_uri,
+                    session.as_ref(),
+                    prefetched_tail,
+                    || {},
+                )
+                .await?
+            };
             (manifest, manifest_location, prefetched_indices)
         };
 

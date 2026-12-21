@@ -42,6 +42,24 @@ impl TryFrom<&str> for WriteMode {
     }
 }
 
+/// How a newly created dataset lays out its column-group manifests.
+///
+/// The chosen width is persisted as `lance.column_groups.pack_size` in the
+/// table config. Existing datasets keep their layout; this only applies to
+/// `WriteMode::Create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnGroupMode {
+    /// Do not enable column groups (the default).
+    #[default]
+    Disabled,
+    /// Derive a width from the schema at creation time. Wide tables get
+    /// wider groups; nested schemas are narrowed so a group does not expand
+    /// into too many physical columns.
+    Auto,
+    /// Use this many top-level columns per group.
+    Fixed(usize),
+}
+
 /// The strategy for handling external blob URIs on write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExternalBlobMode {
@@ -207,6 +225,23 @@ pub struct WriteParams<S> {
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
 
+    /// For a dataset with column groups, rewrite newly appended fragments into
+    /// per-group files after the append commits.
+    ///
+    /// The normal writer emits one all-column file per fragment; on a grouped
+    /// dataset that file stays in the root manifest. Enabling this keeps new
+    /// data group-aligned at the cost of reading and rewriting the new rows
+    /// once more (and one extra commit). Default is false: appends stay cheap
+    /// and the caller can run the dataset's regroup helper later.
+    pub regroup_column_groups: bool,
+
+    /// Column-group layout for a newly created dataset.
+    ///
+    /// Ignored when appending to or overwriting an existing dataset. `Auto`
+    /// derives the default pack size from the schema and persists it as the
+    /// table's `lance.column_groups.pack_size`.
+    pub column_groups: ColumnGroupMode,
+
     /// If true, this write's commit stores its transaction only inline in the
     /// manifest and skips the separate file under `_transactions/`, saving one
     /// object write per commit. The transaction is inlined regardless of its
@@ -312,6 +347,8 @@ impl<S> Default for WriteParams<S> {
             session: None,
             auto_cleanup: None,
             skip_auto_cleanup: false,
+            regroup_column_groups: false,
+            column_groups: ColumnGroupMode::Disabled,
             disable_transaction_file: false,
             overlap_data_manifest_write: false,
             transaction_properties: None,
@@ -349,6 +386,8 @@ impl<S> WriteParams<S> {
             session,
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
+            regroup_column_groups: self.regroup_column_groups,
+            column_groups: self.column_groups,
             disable_transaction_file: self.disable_transaction_file,
             overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,

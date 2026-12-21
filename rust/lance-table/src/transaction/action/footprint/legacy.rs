@@ -28,6 +28,31 @@ use std::collections::HashSet;
 impl Footprint {
     /// What the named `operation` reads and writes; see [`Footprint::of`].
     pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
+        // A delta merge restates the schema and adds files to fragments it
+        // names; expand it against the manifest it builds on so it reads the
+        // same footprint as the equivalent full merge.
+        if let Operation::MergeDelta {
+            fragments,
+            schema,
+            preserves_nullability,
+        } = operation
+        {
+            let mut footprint = Self::default();
+            match crate::transaction::merge_delta::apply_merge_delta(read, fragments) {
+                Ok(expanded) => {
+                    let normalized = Operation::Merge {
+                        fragments: expanded,
+                        schema: schema.clone(),
+                        preserves_nullability: *preserves_nullability,
+                    };
+                    return Self::of_named(&normalized, read);
+                }
+                Err(_) => {
+                    footprint.mark_opaque();
+                    return footprint;
+                }
+            }
+        }
         let mut footprint = Self::default();
         match operation {
             Operation::CompositeOperation(_) => {
@@ -213,6 +238,9 @@ impl Footprint {
             // no part describes yet. An unknown operation may touch anything.
             Operation::UpdateMemWalState { .. } | Operation::Unknown { .. } => {
                 footprint.mark_opaque()
+            }
+            Operation::MergeDelta { .. } => {
+                unreachable!("MergeDelta is normalized to Merge at the top of of_named")
             }
         }
         footprint

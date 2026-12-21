@@ -5616,6 +5616,7 @@ name = "lance-tools"
 version = "17.0.0-beta.3"
 dependencies = [
  "arrow-array",
+ "arrow-schema",
  "chrono",
  "clap",
  "futures",

@@ -1,0 +1,8001 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! End-to-end tests for the unstable column-group manifest path.
+//!
+//! The logical manifest stays complete in memory; only the persisted root is
+//! split. These tests reopen the dataset (which reassembles the groups) and
+//! compare it with a plain dataset built by the same operations.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, FixedSizeListArray, Float32Array, Int8DictionaryArray, Int32Array, ListArray,
+    RecordBatch, RecordBatchIterator, StringArray, StructArray,
+};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+use futures::TryStreamExt;
+use prost::Message;
+
+use crate::Dataset;
+use crate::dataset::ProjectedDataset;
+use crate::dataset::WriteDestination;
+use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::transaction::{DataOverlayGroup, Operation};
+use crate::dataset::{
+    BatchUDF, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
+    NewColumnTransform, WriteMode, WriteParams,
+};
+use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
+use crate::utils::test::FailingProxyStore;
+use lance_arrow::FixedSizeListArrayExt;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_file::writer::FileWriterOptions;
+use lance_index::IndexType;
+use lance_index::scalar::ScalarIndexParams;
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
+use lance_linalg::distance::MetricType;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+use lance_table::format::{BasePath, DataFile, file_top_level_fields, top_level_owner_map};
+use lance_table::io::column_manifest::{
+    read_column_manifest_checked, resolve_column_manifest_path,
+};
+use lance_table::io::manifest::read_manifest_indexes;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use roaring::RoaringBitmap;
+
+const BASE_COLUMNS: usize = 8;
+const LABELS: usize = 24;
+const FRAGMENTS: usize = 32;
+const ROWS: usize = 16;
+
+// W1-G: a greenfield table starts with base columns only; every later label
+// batch is a new named group written directly to B or C (never root -> move).
+// Keep the defaults small enough to run in a debug build; the point is a fixed,
+// repeatable workload with per-bucket evidence, not a release benchmark.
+const W1G_BASE_COLUMNS: usize = 64;
+const W1G_BASE_GROUP_WIDTH: usize = 16;
+const W1G_BATCHES: usize = 4;
+const W1G_COLUMNS_PER_BATCH: usize = 16;
+const W1G_FRAGMENTS: usize = 16;
+
+// W1: the table starts with base columns and an initial label batch in root/A;
+// every later refresh is a new named group written to B. This is the "old
+// batches were already written before the multi-bucket switch" case.
+const W1_BASE_COLUMNS: usize = 32;
+const W1_INITIAL_LABELS: usize = 32;
+const W1_GROUP_WIDTH: usize = 16;
+const W1_BATCHES: usize = 4;
+const W1_COLUMNS_PER_BATCH: usize = 16;
+const W1_FRAGMENTS: usize = 16;
+
+/// Authorize cross-store bases when the OSS smoke env vars are set.
+///
+/// Upstream current main refuses registered bases outside the dataset's storage
+/// authority unless they are explicitly granted. Local `file://` bases stay on
+/// the default authority path, so these helpers are no-ops for local runs.
+fn oss_base_store_params() -> Option<HashMap<String, ObjectStoreParams>> {
+    let mut params = HashMap::new();
+    for key in ["LANCE_OSS_BASE_1", "LANCE_OSS_BASE_2"] {
+        if let Ok(base) = std::env::var(key) {
+            params.insert(base, ObjectStoreParams::default());
+        }
+    }
+    (!params.is_empty()).then_some(params)
+}
+
+fn with_oss_base_authorization(mut builder: DatasetBuilder) -> DatasetBuilder {
+    if let Some(params) = oss_base_store_params() {
+        for (base, store_params) in params {
+            builder = builder.with_base_store_params(base, store_params);
+        }
+    }
+    builder
+}
+
+async fn open_oss_authorized(uri: &str) -> lance_core::Result<Dataset> {
+    with_oss_base_authorization(DatasetBuilder::from_uri(uri))
+        .load()
+        .await
+}
+
+/// Count and total-byte audit for a local base directory. This is the physical
+/// object evidence behind the per-bucket assertions; it deliberately walks the
+/// base directory rather than reading manifest bookkeeping.
+fn local_object_audit(base: &std::path::Path) -> (usize, u64) {
+    fn walk(dir: &std::path::Path, objects: &mut usize, bytes: &mut u64) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                walk(&entry.path(), objects, bytes);
+            } else {
+                *objects += 1;
+                *bytes += metadata.len();
+            }
+        }
+    }
+    let mut objects = 0;
+    let mut bytes = 0;
+    walk(base, &mut objects, &mut bytes);
+    (objects, bytes)
+}
+
+fn tracked_base_store_params(tracker: &Arc<IOTracker>) -> ObjectStoreParams {
+    ObjectStoreParams {
+        object_store_wrapper: Some(tracker.clone()),
+        ..Default::default()
+    }
+}
+
+fn w1_initial_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let columns = W1_BASE_COLUMNS + W1_INITIAL_LABELS;
+    let schema = Arc::new(ArrowSchema::new(
+        (0..columns)
+            .map(|column| {
+                let name = if column < W1_BASE_COLUMNS {
+                    format!("col_{column}")
+                } else {
+                    format!("init_label_{}", column - W1_BASE_COLUMNS)
+                };
+                ArrowField::new(name, DataType::Int32, true)
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let batches = (0..W1_FRAGMENTS)
+        .map(|fragment| {
+            let arrays = (0..columns)
+                .map(|column| {
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|row| ((fragment * 100 + column + row) % 1_000) as i32),
+                    )) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(schema.clone(), arrays).unwrap()
+        })
+        .collect::<Vec<_>>();
+    (schema, batches)
+}
+
+fn w5_mixed_batches(fragments: usize, rows: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    const NUM_I: usize = 48;
+    const NUM_S: usize = 48;
+    const NUM_L: usize = 48;
+    const NUM_ST: usize = 48;
+    const NUM_EMB: usize = 64;
+    const EMB_DIM: i32 = 8;
+
+    let list_item = Arc::new(ArrowField::new("item", DataType::Int32, true));
+    let struct_fields = Fields::from(vec![
+        ArrowField::new("x", DataType::Int32, true),
+        ArrowField::new("y", DataType::Float32, true),
+    ]);
+    let emb_item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+    let mut fields = Vec::new();
+    fields.extend((0..NUM_I).map(|i| ArrowField::new(format!("i_{i}"), DataType::Int32, true)));
+    fields.extend((0..NUM_S).map(|i| ArrowField::new(format!("s_{i}"), DataType::Utf8, true)));
+    fields.extend(
+        (0..NUM_L)
+            .map(|i| ArrowField::new(format!("l_{i}"), DataType::List(list_item.clone()), true)),
+    );
+    fields.extend((0..NUM_ST).map(|i| {
+        ArrowField::new(
+            format!("st_{i}"),
+            DataType::Struct(struct_fields.clone()),
+            true,
+        )
+    }));
+    fields.extend((0..NUM_EMB).map(|i| {
+        ArrowField::new(
+            format!("emb_{i}"),
+            DataType::FixedSizeList(emb_item.clone(), EMB_DIM),
+            true,
+        )
+    }));
+    let schema = Arc::new(ArrowSchema::new(fields));
+
+    let batches = (0..fragments)
+        .map(|fragment| {
+            let mut arrays: Vec<ArrayRef> = Vec::new();
+            for column in 0..NUM_I {
+                arrays.push(Arc::new(Int32Array::from_iter_values(
+                    (0..rows).map(|row| ((fragment * 100 + column * 10 + row) % 1_000) as i32),
+                )) as ArrayRef);
+            }
+            for column in 0..NUM_S {
+                arrays.push(Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("f{fragment}_s{column}_r{row}")),
+                )) as ArrayRef);
+            }
+            for column in 0..NUM_L {
+                let values = Int32Array::from_iter_values(
+                    (0..rows * 2).map(|k| ((fragment * 100 + column * 10 + k) % 1_000) as i32),
+                );
+                let offsets = OffsetBuffer::new(
+                    (0..=rows)
+                        .map(|row| (row * 2) as i32)
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                let list = ListArray::new(list_item.clone(), offsets, Arc::new(values), None);
+                arrays.push(Arc::new(list));
+            }
+            for column in 0..NUM_ST {
+                let x =
+                    Arc::new(Int32Array::from_iter_values((0..rows).map(|row| {
+                        ((fragment * 100 + column * 10 + row) % 1_000) as i32
+                    }))) as ArrayRef;
+                let y = Arc::new(Float32Array::from_iter_values(
+                    (0..rows).map(|row| ((fragment * 100 + column + row) % 1_000) as f32),
+                )) as ArrayRef;
+                let structure =
+                    StructArray::try_new(struct_fields.clone(), vec![x, y], None).unwrap();
+                arrays.push(Arc::new(structure));
+            }
+            for column in 0..NUM_EMB {
+                let values = Float32Array::from_iter_values(
+                    (0..rows * EMB_DIM as usize)
+                        .map(|k| ((fragment * 100 + column + k) % 1_000) as f32),
+                );
+                let vector = FixedSizeListArray::try_new_from_values(values, EMB_DIM).unwrap();
+                arrays.push(Arc::new(vector));
+            }
+            RecordBatch::try_new(schema.clone(), arrays).unwrap()
+        })
+        .collect::<Vec<_>>();
+    (schema, batches)
+}
+
+async fn build(uri: &str, grouped: bool) -> Dataset {
+    build_sized(uri, grouped, BASE_COLUMNS, LABELS, FRAGMENTS).await
+}
+
+async fn build_sized(
+    uri: &str,
+    grouped: bool,
+    base_columns: usize,
+    labels: usize,
+    fragments: usize,
+) -> Dataset {
+    let fields = (0..base_columns)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut batches = Vec::with_capacity(fragments);
+    for fragment in 0..fragments {
+        let columns = (0..base_columns)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    let params = WriteParams {
+        max_rows_per_file: ROWS,
+        skip_auto_cleanup: true,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
+
+    if grouped {
+        dataset
+            .update_config([("lance.column_groups.pack_size", "8")])
+            .await
+            .unwrap();
+    }
+
+    for label in 0..labels {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    format!("label_{label:02}"),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+}
+
+fn file_signature(dataset: &Dataset) -> Vec<(u64, Vec<Vec<i32>>)> {
+    // Data file names are random per dataset, so compare the physical shape:
+    // which top-level fields each fragment's files cover.
+    let mut fragments = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| {
+            let mut files = fragment
+                .files
+                .iter()
+                .map(|file| file.fields.to_vec())
+                .collect::<Vec<_>>();
+            files.sort();
+            (fragment.id, files)
+        })
+        .collect::<Vec<_>>();
+    fragments.sort();
+    fragments
+}
+
+async fn single_column_values(dataset: &Dataset, column: &str) -> Vec<i32> {
+    let batches = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+async fn write_grouped(uri: &str, columns: usize, fragments: usize) -> Dataset {
+    let fields = (0..columns)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut batches = Vec::with_capacity(fragments);
+    for fragment in 0..fragments {
+        let columns = (0..columns)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn create_writes_one_file_per_column_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_grouped(uri, 64, FRAGMENTS).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    // One file per group, and the create commit is the only version: the
+    // create-time regroup finds the fragments already aligned and writes
+    // nothing.
+    let group_count = dataset.manifest().column_manifests.len();
+    assert_eq!(group_count, 8);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == group_count)
+    );
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+
+    // No file spans groups: each one belongs to exactly one group.
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matches = dataset
+                .manifest()
+                .column_manifests
+                .iter()
+                .filter(|reference| tops.iter().all(|field| reference.field_ids.contains(field)))
+                .count();
+            assert_eq!(matches, 1, "file {:?} must belong to one group", file.path);
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), group_count);
+    let actual = reopened.scan().try_into_batch().await.unwrap();
+    assert_same_batches(&actual, &expected);
+}
+
+/// A table created without rows has no files to anchor its groups, so the
+/// create commit persists none. The first write must still honor the width the
+/// table was created with instead of collapsing every column into one group.
+#[tokio::test]
+async fn empty_table_groups_its_first_write() {
+    // Created empty with an explicit width.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, _) = bench_batches(64, 1);
+    let empty: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = Vec::new();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(empty, schema.clone()),
+        uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(dataset.manifest().column_manifests.is_empty());
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+
+    let (_, batches) = bench_batches(64, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    // The write produces the group files directly: no regrouping commit.
+    assert_eq!(dataset.versions().await.unwrap().len(), 2);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 8)
+    );
+    let fragment = dataset.manifest().fragments.first().unwrap();
+    for file in &fragment.files {
+        assert_eq!(file.fields.len(), 8, "each file covers one group");
+    }
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), 8);
+    assert_eq!(single_column_values(&reopened, "col_3").await.len(), ROWS);
+
+    // The width may also arrive through the table config.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, _) = bench_batches(64, 1);
+    let empty: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = Vec::new();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(empty, schema.clone()),
+        uri,
+        Some(WriteParams {
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "8")])
+        .await
+        .unwrap();
+    assert!(dataset.manifest().column_manifests.is_empty());
+
+    let (_, batches) = bench_batches(64, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 8)
+    );
+}
+
+/// A width that yields more files than the old 64-per-fragment fallback used to
+/// allow must now be written directly: 544 columns at width 8 is 68 groups.
+#[tokio::test]
+async fn wide_fixed_width_writes_groups_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dataset.manifest().column_manifests.len(), 68);
+    // Written once: no create-time regroup commit.
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 68)
+    );
+
+    let (_, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    dataset.append(reader, None).await.unwrap();
+    assert_eq!(dataset.versions().await.unwrap().len(), 2);
+    let last = dataset.manifest().fragments.last().unwrap();
+    assert_eq!(last.files.len(), 68, "appends keep the persisted groups");
+}
+
+/// A derived layout above the writer budget fails loudly instead of silently
+/// falling back to one all-column file.
+#[tokio::test]
+async fn fixed_width_beyond_the_writer_limit_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let error = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(1),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .err()
+    .expect("544 groups per fragment must be rejected");
+    assert!(error.to_string().contains("exceeds the limit"), "{error}");
+}
+
+/// An explicit regroup must not create a layout the writer would refuse to
+/// maintain later.
+#[tokio::test]
+async fn regroup_rejects_more_groups_than_the_writer_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(544, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(32),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "1")])
+        .await
+        .unwrap();
+
+    let error = dataset
+        .regroup_column_groups()
+        .await
+        .err()
+        .expect("544 groups per fragment must be rejected");
+    assert!(error.to_string().contains("above the limit"), "{error}");
+}
+
+/// A layout above the writer limit can still exist: schema evolution adds
+/// groups through the commit split, not the writer. Later writes honor the
+/// persisted layout, and an explicit regroup cannot shrink it because regroup
+/// only splits groups.
+#[tokio::test]
+async fn persisted_layout_above_the_writer_limit_is_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..ROWS as i32))],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "1")])
+        .await
+        .unwrap();
+    let expressions: Vec<(String, String)> = (0..260)
+        .map(|index| (format!("c{index}"), "id".to_string()))
+        .collect();
+    dataset
+        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .await
+        .unwrap();
+    let groups = dataset.manifest().column_manifests.len();
+    assert!(groups > 256, "expected more than 256 groups, got {groups}");
+
+    // Writes follow the persisted layout even above the limit.
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let arrays = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), arrays).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch)], arrow_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    let last_files = dataset.manifest().fragments.last().unwrap().files.len();
+    assert_eq!(last_files, groups, "one file per persisted group");
+
+    // The columns added in one batch are readable after reopening.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        single_column_values(&reopened, "c100").await.len(),
+        2 * ROWS
+    );
+
+    // Regroup only splits, so a wider width cannot bring the layout down.
+    dataset
+        .update_config([("lance.column_groups.pack_size", "16")])
+        .await
+        .unwrap();
+    let error = dataset
+        .regroup_column_groups()
+        .await
+        .err()
+        .expect("a layout above the limit cannot be regrouped smaller");
+    assert!(error.to_string().contains("already has"), "{error}");
+    assert!(error.to_string().contains("only splits"), "{error}");
+    assert_eq!(dataset.manifest().column_manifests.len(), groups);
+}
+
+fn group_refs(dataset: &Dataset) -> Vec<(u32, Vec<i32>, String)> {
+    dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                reference.field_ids.clone(),
+                reference.manifest_path.clone(),
+            )
+        })
+        .collect()
+}
+
+fn new_group_spec(columns: &[&str], mode: ColumnGroupWriteMode) -> ColumnGroupSpec {
+    ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "traffic_light".to_string(),
+            version: "2026-12".to_string(),
+        },
+        mode,
+        columns: columns.iter().map(|column| column.to_string()).collect(),
+        base_id: None,
+    }
+}
+
+/// A business group is written as one file per fragment, and creating a new
+/// group leaves every existing group untouched.
+#[tokio::test]
+async fn add_columns_places_a_batch_in_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(1000, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let before = group_refs(&dataset);
+    let files_before = dataset.manifest().fragments.first().unwrap().files.len();
+
+    let labels = ["tl_red", "tl_yellow", "tl_green"];
+    let expressions = labels
+        .iter()
+        .map(|label| (label.to_string(), "col_0".to_string()))
+        .collect();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            new_group_spec(&labels, ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 1);
+    let after_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    for (id, fields, path) in &before {
+        let (new_fields, new_path) = after_map.get(id).unwrap();
+        assert_eq!(fields, new_fields, "existing group {id} changed fields");
+        assert_eq!(path, new_path, "existing group {id} changed object");
+    }
+
+    let new_group = after
+        .iter()
+        .find(|(_, fields, _)| fields.len() == labels.len())
+        .expect("a three-column group");
+    for field_id in &new_group.1 {
+        let field = dataset.schema().field_by_id(*field_id).unwrap();
+        assert_eq!(
+            field.metadata.get("lance.column_group").map(String::as_str),
+            Some("traffic_light")
+        );
+        assert_eq!(
+            field
+                .metadata
+                .get("lance.column_group_version")
+                .map(String::as_str),
+            Some("2026-12")
+        );
+    }
+    let fragment = dataset.manifest().fragments.first().unwrap();
+    assert_eq!(fragment.files.len(), files_before + 1);
+    assert!(
+        fragment
+            .files
+            .iter()
+            .any(|file| file.fields.len() == labels.len()),
+        "one file should hold the three new labels"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_manifests.len(), after.len());
+}
+
+/// Appending to an existing business group changes only that group; the other
+/// groups keep their objects and files.
+#[tokio::test]
+async fn append_to_a_named_group_touches_only_that_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(1000, 4);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let first = ["tl_red", "tl_yellow", "tl_green"];
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(
+                first
+                    .iter()
+                    .map(|label| (label.to_string(), "col_0".to_string()))
+                    .collect(),
+            ),
+            None,
+            None,
+            new_group_spec(&first, ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let after_first = group_refs(&dataset);
+    let files_after_first = dataset.manifest().fragments.first().unwrap().files.len();
+
+    // The group key lives in field metadata, so append works after a reopen.
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    let second = ["tl_red_p", "tl_yellow_p"];
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(
+                second
+                    .iter()
+                    .map(|label| (label.to_string(), "col_0".to_string()))
+                    .collect(),
+            ),
+            None,
+            None,
+            new_group_spec(&second, ColumnGroupWriteMode::Append),
+        )
+        .await
+        .unwrap();
+
+    let after_second = group_refs(&dataset);
+    assert_eq!(after_second.len(), after_first.len());
+    let first_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after_first
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    let mut changed = 0usize;
+    for (id, fields, path) in &after_second {
+        let (old_fields, old_path) = first_map.get(id).unwrap();
+        if old_fields != fields || old_path != path {
+            changed += 1;
+            assert_eq!(fields.len(), first.len() + second.len());
+        } else {
+            assert_eq!(fields, old_fields);
+        }
+    }
+    assert_eq!(changed, 1, "only the target group should change");
+    assert_eq!(
+        dataset.manifest().fragments.first().unwrap().files.len(),
+        files_after_first + 1
+    );
+}
+
+/// `Ensure` creates the group when missing and appends once it exists; an
+/// empty `columns` list means every new column of the call.
+#[tokio::test]
+async fn ensure_and_empty_columns_place_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups_before = dataset.manifest().column_manifests.len();
+
+    let mut spec = new_group_spec(&["tl_red"], ColumnGroupWriteMode::Ensure);
+    spec.columns.clear();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
+
+    let mut spec = new_group_spec(&["tl_yellow"], ColumnGroupWriteMode::Ensure);
+    spec.columns.clear();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_yellow".into(), "col_0".into())]),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
+    let group = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| reference.field_ids.len() == 2)
+        .expect("both columns should share one group");
+    assert_eq!(group.field_ids.len(), 2);
+}
+
+/// A legacy `add_columns` call (no spec) must not land in a business group
+/// that happens to have room.
+#[tokio::test]
+async fn plain_add_columns_does_not_fill_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["tl_red"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let before = group_refs(&dataset);
+    let named = before
+        .iter()
+        .find(|(_, fields, _)| {
+            fields
+                .iter()
+                .any(|id| dataset.schema().field_by_id(*id).unwrap().name == "tl_red")
+        })
+        .map(|(id, fields, path)| (*id, fields.clone(), path.clone()))
+        .unwrap();
+
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("unrelated".into(), "col_0".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 1);
+    let after_named = after
+        .iter()
+        .find(|(id, _, _)| *id == named.0)
+        .expect("named group must still exist");
+    assert_eq!(after_named.1, named.1, "named group fields changed");
+    assert_eq!(after_named.2, named.2, "named group object changed");
+}
+
+/// Two business groups can live on two different registered bases (two
+/// object stores). The group objects stay at the dataset root; only their data
+/// files move.
+#[tokio::test]
+async fn named_groups_can_use_different_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // Default is two local file bases (an OSS stand-in). Set
+    // LANCE_OSS_BASE_1/2 to run against real object stores, e.g.
+    // oss://bucket/prefix-a and oss://bucket/prefix-b.
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let bases_are_local = local_base1.is_some() && local_base2.is_some();
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("labels-a".into()), false),
+                BasePath::new(2, base2_path, Some("labels-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let add = |name: &str, version: &str, column: &str, base_id: u32| {
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: name.to_string(),
+                version: version.to_string(),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: vec![column.to_string()],
+            base_id: Some(base_id),
+        };
+        let transform =
+            NewColumnTransform::SqlExpressions(vec![(column.to_string(), "col_0".to_string())]);
+        (transform, spec)
+    };
+
+    let (transform, spec) = add("traffic_light", "2026-12", "tl_red", 1);
+    dataset
+        .add_columns_with_groups(transform, None, None, spec)
+        .await
+        .unwrap();
+    let (transform, spec) = add("weather", "2026-12", "rain", 2);
+    dataset
+        .add_columns_with_groups(transform, None, None, spec)
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    for reference in &dataset.manifest().column_manifests {
+        let is_ours = reference.field_ids.iter().any(|id| {
+            let field = dataset.schema().field_by_id(*id).unwrap();
+            field.name == "tl_red" || field.name == "rain"
+        });
+        if !is_ours {
+            continue;
+        }
+        let (group_store, path) = crate::dataset::group_manifest_location(
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
+            &dataset.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            group_store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        let bases: Vec<Option<u32>> = group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| file.base_id))
+            .collect();
+        assert!(!bases.is_empty());
+        assert!(
+            bases.iter().all(|base| base.is_some()),
+            "group files should be on a non-primary base: {bases:?}"
+        );
+        seen.push(bases[0].unwrap());
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![1, 2], "two groups should use two bases");
+    if bases_are_local {
+        for (base, label) in [
+            (local_base1.as_ref().unwrap().path(), "base 1"),
+            (local_base2.as_ref().unwrap().path(), "base 2"),
+        ] {
+            let files = std::fs::read_dir(base)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_file())
+                .count();
+            assert!(files > 0, "{label} should physically hold group data files");
+        }
+    }
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let listed = reopened.list_column_groups().unwrap();
+    for (name, base_id) in [("traffic_light", 1), ("weather", 2)] {
+        let group = listed
+            .iter()
+            .find(|group| group.name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(group.base_id, Some(base_id));
+    }
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "rain"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS as usize);
+}
+
+#[tokio::test]
+async fn list_and_drop_a_named_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("tl_red".into(), "col_0".into()),
+                ("tl_yellow".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            new_group_spec(
+                &["tl_red", "tl_yellow"],
+                ColumnGroupWriteMode::NewGeneration,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let listed = dataset.list_column_groups().unwrap();
+    let named = listed
+        .iter()
+        .find(|group| group.name.as_deref() == Some("traffic_light"))
+        .expect("named group should be listed");
+    assert_eq!(named.version.as_deref(), Some("2026-12"));
+    assert_eq!(named.field_names, vec!["tl_red", "tl_yellow"]);
+
+    let old_refs: Vec<(u32, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter(|reference| reference.group_id != named.group_id)
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    dataset
+        .drop_column_group("traffic_light", "2026-12")
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("tl_red").is_none());
+    assert!(reopened.schema().field("tl_yellow").is_none());
+    assert!(
+        reopened
+            .list_column_groups()
+            .unwrap()
+            .iter()
+            .all(|group| group.name.as_deref() != Some("traffic_light"))
+    );
+    let after: std::collections::HashMap<u32, String> = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    for (group_id, path) in old_refs {
+        assert_eq!(after.get(&group_id), Some(&path), "group {group_id} moved");
+    }
+    assert_eq!(
+        single_column_values(&reopened, "col_0").await.len(),
+        2 * ROWS
+    );
+}
+
+#[tokio::test]
+async fn name_an_anonymous_group_and_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let group_id = dataset.list_column_groups().unwrap()[0].group_id;
+    dataset
+        .name_column_group(group_id, "legacy_labels", "v1")
+        .await
+        .unwrap();
+    let listed = dataset.list_column_groups().unwrap();
+    let named = listed
+        .iter()
+        .find(|group| group.group_id == group_id)
+        .unwrap();
+    assert_eq!(named.name.as_deref(), Some("legacy_labels"));
+    assert_eq!(named.version.as_deref(), Some("v1"));
+
+    let before = listed.len();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("legacy_extra".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "legacy_labels".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::Append,
+                columns: vec!["legacy_extra".to_string()],
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let after = dataset.list_column_groups().unwrap();
+    assert_eq!(after.len(), before);
+    let named = after
+        .iter()
+        .find(|group| group.group_id == group_id)
+        .unwrap();
+    assert!(named.field_names.contains(&"legacy_extra".to_string()));
+}
+
+/// An existing group can be copied to another registered base and committed
+/// without changing rows or field ids.
+#[tokio::test]
+async fn move_an_existing_group_to_another_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("move-a".into()), false),
+                BasePath::new(2, base2_path, Some("move-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let add = |name: &str, column: &str, base_id: u32| ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: name.to_string(),
+            version: "v1".to_string(),
+        },
+        mode: ColumnGroupWriteMode::NewGeneration,
+        columns: vec![column.to_string()],
+        base_id: Some(base_id),
+    };
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            add("traffic_light", "tl_red", 1),
+        )
+        .await
+        .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("rain".into(), "col_0".into())]),
+            None,
+            None,
+            add("weather", "rain", 2),
+        )
+        .await
+        .unwrap();
+
+    let other_path = dataset
+        .list_column_groups()
+        .unwrap()
+        .into_iter()
+        .find(|group| group.name.as_deref() == Some("weather"))
+        .unwrap()
+        .manifest_path;
+
+    dataset
+        .move_column_group("traffic_light", "v1", 2)
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let groups = reopened.list_column_groups().unwrap();
+    let moved = groups
+        .iter()
+        .find(|group| group.name.as_deref() == Some("traffic_light"))
+        .unwrap();
+    let other = groups
+        .iter()
+        .find(|group| group.name.as_deref() == Some("weather"))
+        .unwrap();
+    assert_eq!(other.manifest_path, other_path, "unrelated group moved");
+
+    let moved_ref = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| reference.group_id == moved.group_id)
+        .unwrap();
+    let (group_store, path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        moved_ref,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        group_store.as_ref(),
+        &path,
+        &moved_ref.manifest_path,
+        moved_ref.manifest_size,
+    )
+    .await
+    .unwrap();
+    let bases: Vec<Option<u32>> = group
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter().map(|file| file.base_id))
+        .collect();
+    assert!(!bases.is_empty());
+    assert!(
+        bases.iter().all(|base| *base == Some(2)),
+        "moved group should be on base 2: {bases:?}"
+    );
+
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "rain"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+/// An index built on a group must stay valid when that group's data files
+/// move to another base: index files stay at the root, row addresses do not
+/// change, and the reader resolves the moved data files through base_id.
+#[tokio::test]
+async fn index_survives_group_move_across_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let indices_before = dataset.describe_indices(None).await.unwrap().len();
+    assert!(indices_before > 0);
+    let rows_before = filtered_rows(&dataset, "tl_red = 0").await;
+    assert!(rows_before > 0);
+
+    dataset
+        .move_column_group("traffic_light", "v1", 2)
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    assert_eq!(
+        reopened.describe_indices(None).await.unwrap().len(),
+        indices_before,
+        "moving data files must not drop the index"
+    );
+    assert_eq!(
+        filtered_rows(&reopened, "tl_red = 0").await,
+        rows_before,
+        "the same indexed filter should return the same rows"
+    );
+
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+fn count_files_recursive(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            if entry.path().is_dir() {
+                count_files_recursive(&entry.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+async fn base_index_dir_entries(dataset: &Dataset, base_id: u32) -> Vec<String> {
+    let store = dataset.object_store(Some(base_id)).await.unwrap();
+    let root = dataset.index_dir_for_base(Some(base_id)).unwrap();
+    store.read_dir(root).await.unwrap()
+}
+
+async fn filtered_rows(dataset: &Dataset, filter: &str) -> usize {
+    let batches = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    batches.iter().map(|batch| batch.num_rows()).sum()
+}
+
+/// P3a: index files can be written to a separate base while the index
+/// metadata stays in the root manifest.
+#[tokio::test]
+async fn index_files_can_live_on_a_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let metadata = dataset
+        .create_index_on_base(
+            &["col_0"],
+            IndexType::BTree,
+            Some("col_0_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.base_id, Some(2));
+    let root_index_dir = std::path::Path::new(uri)
+        .join("_indices")
+        .join(metadata.uuid.to_string());
+    assert!(
+        !root_index_dir.exists(),
+        "direct build must not stage index files under the dataset root"
+    );
+
+    if let Some(local_base2) = &local_base2 {
+        let index_dir = local_base2.path().join(metadata.uuid.to_string());
+        let files = std::fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert!(files > 0, "index files should be on base 2");
+    }
+
+    let bitmap = dataset
+        .create_index_on_base(
+            &["col_0"],
+            IndexType::Bitmap,
+            Some("col_0_bitmap".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bitmap.base_id, Some(2));
+    let bitmap_root = std::path::Path::new(uri)
+        .join("_indices")
+        .join(bitmap.uuid.to_string());
+    assert!(
+        !bitmap_root.exists(),
+        "non-BTree direct build must not stage under the dataset root"
+    );
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("col_0_idx").await.unwrap();
+    assert!(loaded.iter().all(|index| index.base_id == Some(2)));
+    assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
+}
+
+/// P3b/Q4: an index whose files live on the group's base is stored in the group
+/// manifest, not in the root index section, and follows the group when it moves.
+#[tokio::test]
+async fn group_manifest_owns_colocated_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(2));
+    assert_eq!(
+        reference.has_indices,
+        Some(true),
+        "the indexed group reference must advertise its index metadata"
+    );
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|other| other.group_id != reference.group_id)
+            .all(|other| other.has_indices == Some(false)),
+        "unindexed group references must be marked so commits can skip them"
+    );
+    let (store, path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group.indices.len(), 1);
+    assert_eq!(group.indices[0].base_id, Some(2));
+    assert_eq!(group.indices[0].name, "tl_red_idx");
+
+    assert_ne!(
+        reopened.manifest().reader_feature_flags
+            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+        0,
+        "group-owned indices must set the group-index feature flag"
+    );
+    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 1);
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    let mut compacted = open_oss_authorized(uri).await.unwrap();
+    compact_files(
+        &mut compacted,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    assert_eq!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "compaction must keep the group-owned index"
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    let version_before_move = reopened.version_id();
+    let rows_before_move = filtered_rows(&reopened, "tl_red = 0").await;
+
+    // A later move takes the group-owned index files and metadata with it.
+    let mut moved = open_oss_authorized(uri).await.unwrap();
+    moved
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1, "group index metadata must survive a move");
+    assert_eq!(
+        loaded[0].base_id,
+        Some(1),
+        "a group-owned index must follow its group to the new base"
+    );
+    assert_eq!(
+        filtered_rows(&reopened, "tl_red = 0").await,
+        rows_before_move
+    );
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices.iter().all(|index| index.name != "tl_red_idx"),
+        "a moved group index must not also remain in the root index section"
+    );
+
+    let moved_reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(moved_reference.base_id, Some(1));
+    let (group_store, group_path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        moved_reference,
+    )
+    .await
+    .unwrap();
+    let moved_group = read_column_manifest_checked(
+        group_store.as_ref(),
+        &group_path,
+        &moved_reference.manifest_path,
+        moved_reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved_group.indices.len(), 1);
+    assert_eq!(moved_group.indices[0].base_id, Some(1));
+    assert!(
+        moved_group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id == Some(1)),
+        "the moved group's data must stay on its new base"
+    );
+
+    let old = reopened
+        .checkout_version(version_before_move)
+        .await
+        .unwrap();
+    let old_loaded = old.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(old_loaded.len(), 1);
+    assert_eq!(
+        old_loaded[0].base_id,
+        Some(2),
+        "old versions must keep reading the index from the old base"
+    );
+    assert_eq!(
+        filtered_rows(&old, "tl_red = 0").await,
+        rows_before_move,
+        "old versions must remain queryable through the old bucket"
+    );
+
+    assert_eq!(
+        reopened.version_id(),
+        version_before_move + 2,
+        "a group move with a co-located index should commit data and index relocation"
+    );
+    let intermediate = reopened
+        .checkout_version(version_before_move + 1)
+        .await
+        .unwrap();
+    let intermediate_root_indices = read_manifest_indexes(
+        intermediate.table_state.object_store.as_ref(),
+        intermediate.manifest_location(),
+        intermediate.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        intermediate_root_indices
+            .iter()
+            .all(|index| index.name != "tl_red_idx"),
+        "a group index must not be duplicated into the root index section"
+    );
+    let intermediate_loaded = intermediate
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(
+        intermediate_loaded[0].base_id,
+        Some(2),
+        "the intermediate version keeps the index on the old base"
+    );
+    assert_eq!(
+        filtered_rows(&intermediate, "tl_red = 0").await,
+        rows_before_move
+    );
+
+    let version_after_move = reopened.version_id();
+    let mut again = open_oss_authorized(uri).await.unwrap();
+    again
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    let reopened_again = open_oss_authorized(uri).await.unwrap();
+    assert_eq!(
+        reopened_again.version_id(),
+        version_after_move,
+        "repeating a completed group move must not create another version"
+    );
+    let loaded_again = reopened_again
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(loaded_again.len(), 1);
+    assert_eq!(loaded_again[0].base_id, Some(1));
+
+    let index_uuid = loaded_again[0].uuid.to_string();
+    assert!(
+        base_index_dir_entries(&reopened_again, 2)
+            .await
+            .contains(&index_uuid),
+        "old base must still hold the index files for old versions"
+    );
+    assert!(
+        base_index_dir_entries(&reopened_again, 1)
+            .await
+            .contains(&index_uuid),
+        "new base must hold the moved index files"
+    );
+
+    let current_version = reopened_again.version_id();
+    crate::dataset::cleanup::cleanup_old_versions(
+        &reopened_again,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(current_version),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_cleanup = open_oss_authorized(uri).await.unwrap();
+    let cleaned_loaded = after_cleanup
+        .load_indices_by_name("tl_red_idx")
+        .await
+        .unwrap();
+    assert_eq!(cleaned_loaded.len(), 1);
+    assert_eq!(cleaned_loaded[0].base_id, Some(1));
+    assert_eq!(
+        filtered_rows(&after_cleanup, "tl_red = 0").await,
+        rows_before_move
+    );
+    assert!(
+        !base_index_dir_entries(&after_cleanup, 2)
+            .await
+            .contains(&index_uuid),
+        "cleanup should reclaim old-base index files once old versions are gone"
+    );
+    assert!(
+        base_index_dir_entries(&after_cleanup, 1)
+            .await
+            .contains(&index_uuid),
+        "cleanup must keep the new-base index files"
+    );
+
+    let mut dropped = open_oss_authorized(uri).await.unwrap();
+    dropped.drop_index("tl_red_idx").await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    assert!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "dropping a group-owned index must remove its metadata"
+    );
+    assert_eq!(
+        reopened.manifest().reader_feature_flags
+            & lance_table::feature_flags::FLAG_COLUMN_GROUP_INDEX,
+        0,
+        "the flag must clear when no group owns an index"
+    );
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "all group references must clear the index hint"
+    );
+}
+
+#[tokio::test]
+async fn move_group_moves_all_colocated_indices_in_one_index_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(8, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(4),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("multi-a".into()), false),
+                BasePath::new(2, base2_path, Some("multi-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("tl_red".into(), "col_0".into()),
+                ("tl_green".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string(), "tl_green".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_green"],
+            IndexType::Bitmap,
+            Some("tl_green_bitmap".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    let version_before_move = dataset.version_id();
+    dataset
+        .move_column_group("traffic_light", "v1", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.version_id(),
+        version_before_move + 2,
+        "the data move and all group indices should commit as two versions"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    for name in ["tl_red_idx", "tl_green_bitmap"] {
+        let loaded = reopened.load_indices_by_name(name).await.unwrap();
+        assert_eq!(loaded.len(), 1, "{name} should survive the group move");
+        assert_eq!(loaded[0].base_id, Some(1), "{name} should follow the group");
+    }
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices.is_empty(),
+        "both moved indices must live only in the group manifest"
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "tl_green = 0").await > 0);
+}
+
+#[tokio::test]
+async fn cleanup_removes_group_index_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("gc-a".into()), false),
+                BasePath::new(2, base2_path, Some("gc-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    let index = dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    let index_uuid = index.uuid;
+    let local_index_dir = local_base2
+        .as_ref()
+        .map(|base| base.path().join(index_uuid.to_string()));
+    if let Some(index_dir) = &local_index_dir {
+        assert!(index_dir.exists());
+    }
+
+    let manifest_count_before = std::fs::read_dir(
+        local_base2
+            .as_ref()
+            .map(|base| base.path().join("_column_manifests"))
+            .unwrap_or_default(),
+    )
+    .map(|entries| entries.filter_map(Result::ok).count())
+    .unwrap_or(0);
+    dataset.drop_index("tl_red_idx").await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let current = reopened.version_id();
+    crate::dataset::cleanup::cleanup_old_versions(
+        &reopened,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(current),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(index_dir) = &local_index_dir {
+        assert!(
+            !index_dir.exists(),
+            "cleanup should remove unreferenced group index files from the base"
+        );
+        let manifest_root = local_base2
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("_column_manifests");
+        assert!(manifest_count_before > 0);
+        assert_eq!(
+            count_files_recursive(&manifest_root),
+            1,
+            "cleanup should keep only the current group manifest on the base"
+        );
+    } else {
+        let store = reopened.object_store(Some(2)).await.unwrap();
+        let root = reopened.index_dir_for_base(Some(2)).unwrap();
+        let entries = store.read_dir(root).await.unwrap();
+        assert!(
+            !entries.contains(&index_uuid.to_string()),
+            "cleanup should remove the index UUID directory from the OSS base"
+        );
+    }
+}
+
+/// P3d: a root/global index and a group-owned index coexist; the merged
+/// listing exposes both and each filter still works.
+#[tokio::test]
+async fn group_and_global_indices_coexist() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base2_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base1 = base1_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base2 = base2_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base1_path = base1_env
+        .unwrap_or_else(|| format!("file://{}", local_base1.as_ref().unwrap().path().display()));
+    let base2_path = base2_env
+        .unwrap_or_else(|| format!("file://{}", local_base2.as_ref().unwrap().path().display()));
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("idx-a".into()), false),
+                BasePath::new(2, base2_path, Some("idx-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            base_store_params: oss_base_store_params(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.move_index_to_base("tl_red_idx", 2).await.unwrap();
+    dataset
+        .create_index(
+            &["col_0"],
+            IndexType::BTree,
+            Some("col_0_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let mut names: Vec<String> = reopened
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["col_0_idx", "tl_red_idx"]);
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 2);
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "col_0 = 0").await > 0);
+
+    let mut dropped = open_oss_authorized(uri).await.unwrap();
+    dropped.drop_index("col_0_idx").await.unwrap();
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let names: Vec<String> = reopened
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    assert_eq!(names, vec!["tl_red_idx"]);
+}
+
+#[tokio::test]
+async fn index_base_must_match_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(
+                    1,
+                    format!("file://{}", base1.path().display()),
+                    Some("idx-a".into()),
+                    false,
+                ),
+                BasePath::new(
+                    2,
+                    format!("file://{}", base2.path().display()),
+                    Some("idx-b".into()),
+                    false,
+                ),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let error = dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .err()
+        .expect("index files must not be placed on a different base");
+    assert!(error.to_string().contains("does not match"), "{error}");
+
+    dataset
+        .create_index(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let error = dataset
+        .move_index_to_base("tl_red_idx", 2)
+        .await
+        .err()
+        .expect("moving a group-owned index to another base must fail");
+    assert!(error.to_string().contains("does not match"), "{error}");
+}
+
+#[tokio::test]
+async fn named_group_requires_existing_column_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(10, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("a plain table cannot accept a business group");
+    assert!(
+        error.to_string().contains("already has column groups"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn named_group_specs_are_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Append to a key that does not exist.
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::Append),
+        )
+        .await
+        .err()
+        .expect("append to a missing group must fail");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+
+    // Columns not assigned to the single spec.
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![
+                ("a".into(), "col_0".into()),
+                ("b".into(), "col_0".into()),
+            ]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("uncovered new column must fail");
+    assert!(error.to_string().contains("not assigned"), "{error}");
+
+    // Create the group, then refuse a second NewGeneration with the same key.
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("a".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .unwrap();
+    let error = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("b".into(), "col_0".into())]),
+            None,
+            None,
+            new_group_spec(&["b"], ColumnGroupWriteMode::NewGeneration),
+        )
+        .await
+        .err()
+        .expect("duplicate NewGeneration must fail");
+    assert!(error.to_string().contains("already exists"), "{error}");
+}
+
+fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let schema = Arc::new(ArrowSchema::new(
+        (0..columns)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = (0..fragments)
+        .map(|fragment| {
+            let arrays = (0..columns)
+                .map(|column| {
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..ROWS).map(|row| ((fragment * 100 + column + row) % 1_000) as i32),
+                    )) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(schema.clone(), arrays).unwrap()
+        })
+        .collect::<Vec<_>>();
+    (schema, batches)
+}
+
+async fn bench_reads(uri: &str, tag: &str) {
+    let start = std::time::Instant::now();
+    let full = Dataset::open(uri).await.unwrap();
+    let open_full_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let stats = full.table_state.object_store.as_ref().io_stats_snapshot();
+
+    let start = std::time::Instant::now();
+    let projected = ProjectedDataset::open(uri, &["col_0"]).await.unwrap();
+    let open_projected_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let projected_stats = projected
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot();
+    let before_scan = projected_stats.read_bytes;
+    let start = std::time::Instant::now();
+    let batch = projected
+        .scan(&["col_0"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let after_scan = projected
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    println!(
+        "BENCH tag={tag} open_full_ms={open_full_ms:.1} open_full_bytes={} open_full_iops={} \
+         open_projected_ms={open_projected_ms:.1} open_projected_bytes={} open_projected_iops={} \
+         scan_projected_ms={scan_ms:.1} scan_rows={} scan_bytes={}",
+        stats.read_bytes,
+        stats.read_iops,
+        projected_stats.read_bytes,
+        projected_stats.read_iops,
+        batch.num_rows(),
+        after_scan.saturating_sub(before_scan),
+    );
+}
+
+#[ignore = "column-group benchmark; run with --ignored --nocapture"]
+#[tokio::test]
+async fn column_group_benchmark() {
+    for (columns, fragments) in [(544usize, 64usize), (1056, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let start = std::time::Instant::now();
+        Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        println!(
+            "BENCH case={columns}x{fragments} w=plain path=plain create_ms={:.1}",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        bench_reads(uri, &format!("{columns}x{fragments}-plain")).await;
+    }
+
+    for (columns, fragments, pack_size) in [
+        (544usize, 64usize, 16usize),
+        (544, 64, 64),
+        (544, 256, 64),
+        (1056, 64, 32),
+        (1056, 64, 128),
+    ] {
+        // New path: the grouped writer produces the final files directly.
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+        let start = std::time::Instant::now();
+        let dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                column_groups: ColumnGroupMode::Fixed(pack_size),
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot();
+        let groups = dataset.manifest().column_manifests.len();
+        let files = dataset
+            .manifest()
+            .fragments
+            .first()
+            .map(|fragment| fragment.files.len())
+            .unwrap_or_default();
+        let versions = dataset.versions().await.unwrap().len();
+        println!(
+            "BENCH case={columns}x{fragments} w={pack_size} path=new create_ms={create_ms:.1} \
+             write_bytes={} write_iops={} groups={groups} files_per_fragment={files} versions={versions}",
+            stats.written_bytes, stats.write_iops
+        );
+        bench_reads(uri, &format!("{columns}x{fragments}-w{pack_size}")).await;
+        drop(dir);
+
+        // Old path: one all-column file, then a regrouping rewrite.
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        let pack_size_value = pack_size.to_string();
+        dataset
+            .update_config([("lance.column_groups.pack_size", pack_size_value.as_str())])
+            .await
+            .unwrap();
+        dataset.regroup_column_groups().await.unwrap();
+        let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot();
+        let groups = dataset.manifest().column_manifests.len();
+        println!(
+            "BENCH case={columns}x{fragments} w={pack_size} path=old regroup_ms={regroup_ms:.1} \
+             total_write_bytes={} total_write_iops={} groups={groups}",
+            stats.written_bytes, stats.write_iops
+        );
+        drop(dir);
+    }
+}
+
+#[ignore = "W1-G greenfield multi-bucket benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1_greenfield_multibucket_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    // Local file stores share one process-wide store/tracker, so use explicit
+    // per-base wrappers when we want per-bucket IO evidence.
+    let tracker1 = Arc::new(IOTracker::default());
+    let tracker2 = Arc::new(IOTracker::default());
+    let base_store_params = || {
+        Some(HashMap::from([
+            (
+                base1_path.clone(),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(tracker1.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                base2_path.clone(),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(tracker2.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]))
+    };
+
+    let (schema, batches) = bench_batches(W1G_BASE_COLUMNS, W1G_FRAGMENTS);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(W1G_BASE_GROUP_WIDTH),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path.clone(), Some("w1g-b1".into()), false),
+                BasePath::new(2, base2_path.clone(), Some("w1g-b2".into()), false),
+            ]),
+            base_store_params: base_store_params(),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(local_object_audit(base1.path()), (0usize, 0u64));
+    assert_eq!(local_object_audit(base2.path()), (0usize, 0u64));
+    println!(
+        "W1G create base_columns={} fragments={} batches={} columns_per_batch={} create_ms={create_ms:.1}",
+        W1G_BASE_COLUMNS, W1G_FRAGMENTS, W1G_BATCHES, W1G_COLUMNS_PER_BATCH
+    );
+
+    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                (reference.field_ids.clone(), reference.manifest_path.clone()),
+            )
+        })
+        .collect();
+    let mut previous_base_counts = [(0usize, 0u64); 2];
+
+    for batch_idx in 0..W1G_BATCHES {
+        let target_base = if batch_idx % 2 == 0 { 1 } else { 2 };
+        let other_base = if target_base == 1 { 2 } else { 1 };
+        let columns: Vec<String> = (0..W1G_COLUMNS_PER_BATCH)
+            .map(|column| format!("w1g_b{batch_idx}_{column}"))
+            .collect();
+        let expressions = columns
+            .iter()
+            .map(|column| (column.clone(), "col_0".to_string()))
+            .collect();
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: "w1g_labels".to_string(),
+                version: format!("v{}", batch_idx + 1),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: columns.clone(),
+            base_id: Some(target_base),
+        };
+
+        let before_objects: [usize; 2] = [
+            local_object_audit(base1.path()).0,
+            local_object_audit(base2.path()).0,
+        ];
+        assert_eq!(
+            before_objects,
+            [previous_base_counts[0].0, previous_base_counts[1].0],
+            "base object counts moved before the batch"
+        );
+
+        let root_store = dataset.table_state.object_store.clone();
+        let _ = tracker1.incremental_stats();
+        let _ = tracker2.incremental_stats();
+        let _ = root_store.as_ref().io_stats_incremental();
+
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                spec,
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+
+        let base1_io = tracker1.incremental_stats();
+        let base2_io = tracker2.incremental_stats();
+        let root_io = root_store.as_ref().io_stats_incremental();
+        let (target_write_bytes, target_write_iops) = if target_base == 1 {
+            (base1_io.written_bytes, base1_io.write_iops)
+        } else {
+            (base2_io.written_bytes, base2_io.write_iops)
+        };
+        let (other_write_bytes, other_write_iops) = if other_base == 1 {
+            (base1_io.written_bytes, base1_io.write_iops)
+        } else {
+            (base2_io.written_bytes, base2_io.write_iops)
+        };
+        assert!(
+            target_write_bytes > 0,
+            "batch {batch_idx} wrote no bytes to target base {target_base}"
+        );
+        assert_eq!(
+            other_write_bytes, 0,
+            "batch {batch_idx} wrote {other_write_bytes} bytes to the non-target base {other_base}"
+        );
+
+        let after_objects = [
+            local_object_audit(base1.path()),
+            local_object_audit(base2.path()),
+        ];
+        assert_eq!(
+            after_objects[(other_base - 1) as usize].0,
+            before_objects[(other_base - 1) as usize],
+            "batch {batch_idx} changed non-target base {other_base} objects"
+        );
+        previous_base_counts = after_objects;
+
+        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                (
+                    reference.group_id,
+                    (reference.field_ids.clone(), reference.manifest_path.clone()),
+                )
+            })
+            .collect();
+        for (group_id, (fields, path)) in &previous_refs {
+            assert_eq!(
+                after_refs.get(group_id),
+                Some(&(fields.clone(), path.clone())),
+                "batch {batch_idx} rewrote existing group {group_id}"
+            );
+        }
+        let new_groups: Vec<_> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|reference| !previous_refs.contains_key(&reference.group_id))
+            .collect();
+        assert_eq!(new_groups.len(), 1, "one new group per batch");
+        let new_ref = new_groups[0];
+        assert_eq!(new_ref.base_id, Some(target_base));
+        assert_eq!(new_ref.field_ids.len(), W1G_COLUMNS_PER_BATCH);
+        previous_refs = after_refs;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_bytes = version.manifest_size.unwrap_or(0);
+        let group_bytes: u64 = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+        let group_count = dataset.manifest().column_manifests.len();
+        let old_groups_reused = group_count - 1;
+        println!(
+            "W1G batch={batch_idx} target_base={target_base} add_ms={add_ms:.1} \
+             root_bytes={root_bytes} group_bytes={group_bytes} groups={group_count} \
+             old_groups_reused={old_groups_reused} base1_objects={} base1_bytes={} \
+             base2_objects={} base2_bytes={} target_write_bytes={target_write_bytes} \
+             target_write_iops={target_write_iops} other_write_bytes={other_write_bytes} \
+             other_write_iops={other_write_iops} root_write_bytes={} root_write_iops={}",
+            after_objects[0].0,
+            after_objects[0].1,
+            after_objects[1].0,
+            after_objects[1].1,
+            root_io.written_bytes,
+            root_io.write_iops
+        );
+
+        // After the first batch, every later batch must leave an older label
+        // group's base untouched during a projected read.
+        if batch_idx > 0 {
+            let old_column = format!("w1g_b{}_0", batch_idx - 1);
+            let old_base = if (batch_idx - 1) % 2 == 0 { 1 } else { 2 };
+            assert_ne!(old_base, target_base);
+
+            let _ = tracker1.incremental_stats();
+            let _ = tracker2.incremental_stats();
+
+            let start = std::time::Instant::now();
+            let projected = DatasetBuilder::from_uri(uri)
+                .with_base_store_params(
+                    &base1_path,
+                    ObjectStoreParams {
+                        object_store_wrapper: Some(tracker1.clone()),
+                        ..Default::default()
+                    },
+                )
+                .with_base_store_params(
+                    &base2_path,
+                    ObjectStoreParams {
+                        object_store_wrapper: Some(tracker2.clone()),
+                        ..Default::default()
+                    },
+                )
+                .load_projected(&[old_column.as_str()])
+                .await
+                .unwrap();
+            let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let open_base1 = tracker1.incremental_stats();
+            let open_base2 = tracker2.incremental_stats();
+
+            let start = std::time::Instant::now();
+            let old_batch = projected
+                .scan(&[old_column.as_str()])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let scan_base1 = tracker1.incremental_stats();
+            let scan_base2 = tracker2.incremental_stats();
+            assert_eq!(old_batch.num_rows(), W1G_FRAGMENTS * ROWS);
+            let old_base_read = if old_base == 1 {
+                scan_base1.read_bytes
+            } else {
+                scan_base2.read_bytes
+            };
+            let new_base_read = if target_base == 1 {
+                scan_base1.read_bytes
+            } else {
+                scan_base2.read_bytes
+            };
+            assert!(
+                old_base_read > 0,
+                "old projection read no bytes from old base {old_base}"
+            );
+            assert_eq!(
+                new_base_read, 0,
+                "old projection read {new_base_read} bytes from newer base {target_base}"
+            );
+            println!(
+                "W1G read batch={batch_idx} old_col={old_column} old_base={old_base} \
+                 open_ms={open_ms:.1} scan_ms={scan_ms:.1} open_b1_read={} open_b2_read={} \
+                 scan_b1_read={} scan_b2_read={} scan_b1_iops={} scan_b2_iops={}",
+                open_base1.read_bytes,
+                open_base2.read_bytes,
+                scan_base1.read_bytes,
+                scan_base2.read_bytes,
+                scan_base1.read_iops,
+                scan_base2.read_iops
+            );
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        previous_refs.len()
+    );
+    let expected = single_column_values(&reopened, "col_0").await;
+    let first_label = single_column_values(&reopened, "w1g_b0_0").await;
+    assert_eq!(first_label, expected);
+    println!(
+        "W1G final groups={} base1_objects={} base2_objects={} values_checked={}",
+        reopened.manifest().column_manifests.len(),
+        local_object_audit(base1.path()).0,
+        local_object_audit(base2.path()).0,
+        expected.len()
+    );
+}
+
+#[ignore = "W1 batch-refresh isolation benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1_batch_refresh_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let tracker1 = Arc::new(IOTracker::default());
+
+    let (schema, batches) = w1_initial_batches();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(W1_GROUP_WIDTH),
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                base1_path.clone(),
+                Some("w1-b1".into()),
+                false,
+            )]),
+            base_store_params: Some(HashMap::from([(
+                base1_path.clone(),
+                tracked_base_store_params(&tracker1),
+            )])),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(local_object_audit(base1.path()), (0usize, 0u64));
+    let initial_values = single_column_values(&dataset, "init_label_0").await;
+    assert_eq!(initial_values.len(), W1_FRAGMENTS * ROWS);
+    let initial_root_bytes = dataset
+        .versions()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .manifest_size
+        .unwrap_or(0);
+    let initial_group_bytes: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let initial_groups = dataset.manifest().column_manifests.len();
+    println!(
+        "W1 create base_columns={} initial_labels={} fragments={} batches={} columns_per_batch={} \
+         create_ms={create_ms:.1} root_bytes={initial_root_bytes} group_bytes={initial_group_bytes} \
+         groups={initial_groups}",
+        W1_BASE_COLUMNS, W1_INITIAL_LABELS, W1_FRAGMENTS, W1_BATCHES, W1_COLUMNS_PER_BATCH
+    );
+
+    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                (reference.field_ids.clone(), reference.manifest_path.clone()),
+            )
+        })
+        .collect();
+    let mut previous_base_objects = 0usize;
+
+    for batch_idx in 0..W1_BATCHES {
+        let columns: Vec<String> = (0..W1_COLUMNS_PER_BATCH)
+            .map(|column| format!("w1_b{batch_idx}_{column}"))
+            .collect();
+        let expressions = columns
+            .iter()
+            .map(|column| (column.clone(), "col_0".to_string()))
+            .collect();
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: "w1_labels".to_string(),
+                version: format!("v{}", batch_idx + 1),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: columns.clone(),
+            base_id: Some(1),
+        };
+
+        assert_eq!(
+            local_object_audit(base1.path()).0,
+            previous_base_objects,
+            "base1 object count moved before batch {batch_idx}"
+        );
+        let root_store = dataset.table_state.object_store.clone();
+        let _ = tracker1.incremental_stats();
+        let _ = root_store.as_ref().io_stats_incremental();
+
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                spec,
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let base1_io = tracker1.incremental_stats();
+        let root_io = root_store.as_ref().io_stats_incremental();
+        assert!(base1_io.written_bytes > 0);
+        assert!(root_io.written_bytes > 0);
+
+        let base1_objects = local_object_audit(base1.path());
+        assert!(
+            base1_objects.0 > previous_base_objects,
+            "batch {batch_idx} wrote no objects to base1"
+        );
+        previous_base_objects = base1_objects.0;
+
+        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                (
+                    reference.group_id,
+                    (reference.field_ids.clone(), reference.manifest_path.clone()),
+                )
+            })
+            .collect();
+        for (group_id, (fields, path)) in &previous_refs {
+            assert_eq!(
+                after_refs.get(group_id),
+                Some(&(fields.clone(), path.clone())),
+                "batch {batch_idx} rewrote existing group {group_id}"
+            );
+        }
+        let new_groups: Vec<_> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|reference| !previous_refs.contains_key(&reference.group_id))
+            .collect();
+        assert_eq!(new_groups.len(), 1, "one new group per batch");
+        assert_eq!(new_groups[0].base_id, Some(1));
+        assert_eq!(new_groups[0].field_ids.len(), W1_COLUMNS_PER_BATCH);
+        previous_refs = after_refs;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_bytes = version.manifest_size.unwrap_or(0);
+        let group_bytes: u64 = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+        let group_count = dataset.manifest().column_manifests.len();
+        println!(
+            "W1 batch={batch_idx} add_ms={add_ms:.1} root_bytes={root_bytes} group_bytes={group_bytes} \
+             groups={group_count} old_groups_reused={} base1_objects={} base1_bytes={} \
+             base1_write_bytes={} base1_write_iops={} root_write_bytes={} root_write_iops={}",
+            group_count - 1,
+            base1_objects.0,
+            base1_objects.1,
+            base1_io.written_bytes,
+            base1_io.write_iops,
+            root_io.written_bytes,
+            root_io.write_iops
+        );
+
+        // The initial label group lives in root/A. Every refresh must leave it
+        // readable without touching B.
+        let _ = tracker1.incremental_stats();
+        let _ = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let start = std::time::Instant::now();
+        let projected = DatasetBuilder::from_uri(uri)
+            .with_base_store_params(&base1_path, tracked_base_store_params(&tracker1))
+            .load_projected(&["init_label_0"])
+            .await
+            .unwrap();
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let root_open = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let base_open = tracker1.incremental_stats();
+
+        let start = std::time::Instant::now();
+        let old_batch = projected
+            .scan(&["init_label_0"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let root_scan = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        let base_scan = tracker1.incremental_stats();
+        assert_eq!(old_batch.num_rows(), W1_FRAGMENTS * ROWS);
+        let old_values = old_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        assert_eq!(old_values, initial_values);
+        assert_eq!(base_open.read_bytes, 0);
+        assert_eq!(base_scan.read_bytes, 0);
+        assert!(root_open.read_bytes + root_scan.read_bytes > 0);
+        println!(
+            "W1 read batch={batch_idx} column=init_label_0 open_ms={open_ms:.1} scan_ms={scan_ms:.1} \
+             root_open_read_bytes={} root_scan_read_bytes={} base1_open_read_bytes={} \
+             base1_scan_read_bytes={} root_scan_iops={} base1_scan_iops={}",
+            root_open.read_bytes,
+            root_scan.read_bytes,
+            base_open.read_bytes,
+            base_scan.read_bytes,
+            root_scan.read_iops,
+            base_scan.read_iops
+        );
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        previous_refs.len()
+    );
+    assert_eq!(
+        single_column_values(&reopened, "init_label_0").await,
+        initial_values
+    );
+    println!(
+        "W1 final groups={} base1_objects={} values_checked={}",
+        reopened.manifest().column_manifests.len(),
+        local_object_audit(base1.path()).0,
+        initial_values.len()
+    );
+}
+
+#[ignore = "W5 scale benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_scale_benchmark() {
+    for (columns, fragments) in [(1_000usize, 16usize), (10_000, 16), (10_000, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (schema, batches) = bench_batches(columns, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let start = std::time::Instant::now();
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: ROWS,
+                column_groups: ColumnGroupMode::Auto,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_bytes = version.manifest_size.unwrap_or(0);
+        let group_count = dataset.manifest().column_manifests.len();
+        let group_bytes: u64 = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+        println!(
+            "W5 create columns={columns} fragments={fragments} rows={} create_ms={create_ms:.1} \
+             root_bytes={root_bytes} groups={group_count} group_bytes={group_bytes}",
+            fragments * ROWS
+        );
+
+        let start = std::time::Instant::now();
+        let full = Dataset::open(uri).await.unwrap();
+        let full_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let full_bytes = full
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        drop(full);
+
+        let start = std::time::Instant::now();
+        let projected = ProjectedDataset::open(uri, &["col_0"]).await.unwrap();
+        let proj_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let proj_open_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        let start = std::time::Instant::now();
+        let batch = projected
+            .scan(&["col_0"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let scan_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes
+            .saturating_sub(proj_open_bytes);
+        println!(
+            "W5 read columns={columns} fragments={fragments} full_open_ms={full_open_ms:.1} \
+             full_bytes={full_bytes} proj_open_ms={proj_open_ms:.1} proj_open_bytes={proj_open_bytes} \
+             proj_scan_ms={scan_ms:.1} scan_bytes={scan_bytes} rows={}",
+            batch.num_rows()
+        );
+        drop(projected);
+
+        let before_groups = group_refs(&dataset);
+        let new_columns = 200usize;
+        let names: Vec<String> = (0..new_columns)
+            .map(|index| format!("new_{index:03}"))
+            .collect();
+        let expressions = names
+            .iter()
+            .map(|name| (name.clone(), "col_0".to_string()))
+            .collect();
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "w5_batch".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: names,
+                    base_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let after_groups = group_refs(&dataset);
+        let reused_groups = before_groups
+            .iter()
+            .filter(|(group_id, _, path)| {
+                after_groups
+                    .iter()
+                    .any(|(other_id, _, other_path)| group_id == other_id && path == other_path)
+            })
+            .count();
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_after = version.manifest_size.unwrap_or(0);
+        println!(
+            "W5 add columns={columns} fragments={fragments} new_columns={new_columns} \
+             add_ms={add_ms:.1} groups={} reused_groups={reused_groups} root_bytes={root_after}",
+            after_groups.len()
+        );
+
+        let start = std::time::Instant::now();
+        let old_projected = ProjectedDataset::open(uri, &["col_0"]).await.unwrap();
+        let old_proj_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let old_proj_bytes = old_projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        drop(old_projected);
+        let start = std::time::Instant::now();
+        let new_projected = ProjectedDataset::open(uri, &["new_000"]).await.unwrap();
+        let new_proj_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let new_proj_bytes = new_projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        println!(
+            "W5 postadd columns={columns} fragments={fragments} \
+             old_proj_open_ms={old_proj_ms:.1} old_proj_bytes={old_proj_bytes} \
+             new_proj_open_ms={new_proj_ms:.1} new_proj_bytes={new_proj_bytes}"
+        );
+        drop(new_projected);
+    }
+}
+
+#[ignore = "W5 mixed-schema benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_mixed_schema_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = w5_mixed_batches(8, ROWS);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Auto,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let version = dataset.versions().await.unwrap().pop().unwrap();
+    let root_bytes = version.manifest_size.unwrap_or(0);
+    let group_count = dataset.manifest().column_manifests.len();
+    let group_bytes: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    println!(
+        "W5_MIXED create columns=256 fragments=8 rows={} create_ms={create_ms:.1} \
+         root_bytes={root_bytes} groups={group_count} group_bytes={group_bytes}",
+        8 * ROWS
+    );
+    for (projection, tag) in [
+        ("s_0", "string"),
+        ("st_0", "struct"),
+        ("emb_0", "embedding"),
+    ] {
+        let start = std::time::Instant::now();
+        let projected = ProjectedDataset::open(uri, &[projection]).await.unwrap();
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let open_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        let start = std::time::Instant::now();
+        let batch = projected
+            .scan(&[projection])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let scan_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes
+            .saturating_sub(open_bytes);
+        println!(
+            "W5_MIXED read type={tag} projection={projection} open_ms={open_ms:.1} \
+             open_bytes={open_bytes} scan_ms={scan_ms:.1} scan_bytes={scan_bytes} rows={}",
+            batch.num_rows()
+        );
+        drop(projected);
+    }
+}
+
+#[ignore = "W5 production-like mixed schema/rows benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_production_like_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fragments = 16usize;
+    let rows = 1_024usize;
+    let (schema, batches) = w5_mixed_batches(fragments, rows);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: rows,
+            max_rows_per_group: rows,
+            column_groups: ColumnGroupMode::Auto,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let version = dataset.versions().await.unwrap().pop().unwrap();
+    let root_bytes = version.manifest_size.unwrap_or(0);
+    let group_count = dataset.manifest().column_manifests.len();
+    let group_bytes: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    println!(
+        "W5_PROD create columns=256 fragments={fragments} rows={} create_ms={create_ms:.1} \
+         root_bytes={root_bytes} groups={group_count} group_bytes={group_bytes}",
+        fragments * rows
+    );
+    let start = std::time::Instant::now();
+    let full = Dataset::open(uri).await.unwrap();
+    let full_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!(
+        "W5_PROD read full_open_ms={full_open_ms:.1} full_bytes={full_bytes} rows={}",
+        fragments * rows
+    );
+    drop(full);
+    for (projection, tag) in [
+        ("s_0", "string"),
+        ("st_0", "struct"),
+        ("emb_0", "embedding"),
+    ] {
+        let start = std::time::Instant::now();
+        let projected = ProjectedDataset::open(uri, &[projection]).await.unwrap();
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let open_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        let start = std::time::Instant::now();
+        let batch = projected
+            .scan(&[projection])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let scan_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes
+            .saturating_sub(open_bytes);
+        println!(
+            "W5_PROD read type={tag} projection={projection} open_ms={open_ms:.1} \
+             open_bytes={open_bytes} scan_ms={scan_ms:.1} scan_bytes={scan_bytes} rows={}",
+            batch.num_rows()
+        );
+        drop(projected);
+    }
+}
+
+#[ignore = "W5 65k group-limit probe; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_65k_group_limit_probe() {
+    // 1) Default Auto grouping: 65k columns should exceed the per-fragment
+    // group-file limit.
+    let auto_dir = tempfile::tempdir().unwrap();
+    let auto_uri = auto_dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(65_000, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let auto = Dataset::write(
+        reader,
+        auto_uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Auto,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    match auto {
+        Ok(dataset) => {
+            let version = dataset.versions().await.unwrap().pop().unwrap();
+            println!(
+                "W5_65K auto_ok create_ms={:.1} root_bytes={} groups={}",
+                start.elapsed().as_secs_f64() * 1_000.0,
+                version.manifest_size.unwrap_or(0),
+                dataset.manifest().column_manifests.len()
+            );
+        }
+        Err(error) => {
+            println!(
+                "W5_65K auto_err create_ms={:.1} error={error}",
+                start.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+    }
+
+    // 2) Explicit 256-column groups: 65k / 256 = 254 groups, just under the
+    // per-fragment limit. This is the feasible boundary, if any.
+    let fixed_dir = tempfile::tempdir().unwrap();
+    let fixed_uri = fixed_dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(65_000, 1);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    match Dataset::write(
+        reader,
+        fixed_uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(256),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    {
+        Ok(dataset) => {
+            let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let version = dataset.versions().await.unwrap().pop().unwrap();
+            let group_bytes: u64 = dataset
+                .manifest()
+                .column_manifests
+                .iter()
+                .filter_map(|reference| reference.manifest_size)
+                .sum();
+            println!(
+                "W5_65K fixed256_ok create_ms={create_ms:.1} root_bytes={} groups={} group_bytes={group_bytes}",
+                version.manifest_size.unwrap_or(0),
+                dataset.manifest().column_manifests.len()
+            );
+            let start = std::time::Instant::now();
+            let dataset = Dataset::open(fixed_uri).await.unwrap();
+            let full_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let full_bytes = dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            let start = std::time::Instant::now();
+            let projected = ProjectedDataset::open(fixed_uri, &["col_0"]).await.unwrap();
+            let proj_open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let proj_bytes = projected
+                .dataset()
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            println!(
+                "W5_65K fixed256_read full_open_ms={full_open_ms:.1} full_bytes={full_bytes} \
+                 proj_open_ms={proj_open_ms:.1} proj_bytes={proj_bytes} rows={}",
+                ROWS
+            );
+            drop(projected);
+        }
+        Err(error) => {
+            println!(
+                "W5_65K fixed256_err create_ms={:.1} error={error}",
+                start.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
+    }
+}
+
+#[ignore = "OSS multi-bucket benchmark; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn oss_multibucket_benchmark() {
+    let Ok(root_uri) = std::env::var("LANCE_OSS_ROOT") else {
+        eprintln!("skipped: LANCE_OSS_ROOT is not set");
+        return;
+    };
+    let base1_path = std::env::var("LANCE_OSS_BASE_1").expect("LANCE_OSS_BASE_1 must be set");
+    let base2_path = std::env::var("LANCE_OSS_BASE_2").expect("LANCE_OSS_BASE_2 must be set");
+    let tracker1 = Arc::new(IOTracker::default());
+    let tracker2 = Arc::new(IOTracker::default());
+    let base_store_params = || {
+        Some(HashMap::from([
+            (base1_path.clone(), tracked_base_store_params(&tracker1)),
+            (base2_path.clone(), tracked_base_store_params(&tracker2)),
+        ]))
+    };
+
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let start = std::time::Instant::now();
+    let mut dataset = Dataset::write(
+        reader,
+        root_uri.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path.clone(), Some("oss-perf-b1".into()), false),
+                BasePath::new(2, base2_path.clone(), Some("oss-perf-b2".into()), false),
+            ]),
+            base_store_params: base_store_params(),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let create_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    println!(
+        "OSS_MB create root={root_uri} base1={base1_path} base2={base2_path} \
+         base_columns=64 fragments=16 batches=4 columns_per_batch=16 create_ms={create_ms:.1}"
+    );
+    let mut previous_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| {
+            (
+                reference.group_id,
+                (reference.field_ids.clone(), reference.manifest_path.clone()),
+            )
+        })
+        .collect();
+
+    for batch_idx in 0..4usize {
+        let target_base = if batch_idx % 2 == 0 { 1 } else { 2 };
+        let columns: Vec<String> = (0..16)
+            .map(|column| format!("oss_b{batch_idx}_{column}"))
+            .collect();
+        let expressions = columns
+            .iter()
+            .map(|column| (column.clone(), "col_0".to_string()))
+            .collect();
+        let spec = ColumnGroupSpec {
+            key: ColumnGroupKey {
+                name: "oss_labels".to_string(),
+                version: format!("v{}", batch_idx + 1),
+            },
+            mode: ColumnGroupWriteMode::NewGeneration,
+            columns: columns.clone(),
+            base_id: Some(target_base),
+        };
+        let root_store = dataset.table_state.object_store.clone();
+        let _ = tracker1.incremental_stats();
+        let _ = tracker2.incremental_stats();
+        let _ = root_store.as_ref().io_stats_incremental();
+
+        let start = std::time::Instant::now();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(expressions),
+                None,
+                None,
+                spec,
+            )
+            .await
+            .unwrap();
+        let add_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let base1_io = tracker1.incremental_stats();
+        let base2_io = tracker2.incremental_stats();
+        let root_io = root_store.as_ref().io_stats_incremental();
+        let (target_write_bytes, target_write_iops, other_write_bytes, other_write_iops) =
+            if target_base == 1 {
+                (
+                    base1_io.written_bytes,
+                    base1_io.write_iops,
+                    base2_io.written_bytes,
+                    base2_io.write_iops,
+                )
+            } else {
+                (
+                    base2_io.written_bytes,
+                    base2_io.write_iops,
+                    base1_io.written_bytes,
+                    base1_io.write_iops,
+                )
+            };
+        assert!(target_write_bytes > 0);
+        assert_eq!(other_write_bytes, 0);
+
+        let after_refs: HashMap<u32, (Vec<i32>, String)> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| {
+                (
+                    reference.group_id,
+                    (reference.field_ids.clone(), reference.manifest_path.clone()),
+                )
+            })
+            .collect();
+        for (group_id, (fields, path)) in &previous_refs {
+            assert_eq!(
+                after_refs.get(group_id),
+                Some(&(fields.clone(), path.clone())),
+                "batch {batch_idx} rewrote existing group {group_id}"
+            );
+        }
+        let new_groups: Vec<_> = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .filter(|reference| !previous_refs.contains_key(&reference.group_id))
+            .collect();
+        assert_eq!(new_groups.len(), 1);
+        assert_eq!(new_groups[0].base_id, Some(target_base));
+        assert_eq!(new_groups[0].field_ids.len(), 16);
+        previous_refs = after_refs;
+        println!(
+            "OSS_MB batch={batch_idx} target_base={target_base} add_ms={add_ms:.1} \
+             target_write_bytes={} target_write_iops={} other_write_bytes={} \
+             other_write_iops={} root_write_bytes={} root_write_iops={} groups={}",
+            target_write_bytes,
+            target_write_iops,
+            other_write_bytes,
+            other_write_iops,
+            root_io.written_bytes,
+            root_io.write_iops,
+            previous_refs.len()
+        );
+        println!(
+            "OSS_MB batch={batch_idx} base1_write={}/{} base2_write={}/{}",
+            base1_io.written_bytes,
+            base1_io.write_iops,
+            base2_io.written_bytes,
+            base2_io.write_iops
+        );
+
+        if batch_idx > 0 {
+            let old_column = format!("oss_b{}_0", batch_idx - 1);
+            let old_base = if (batch_idx - 1) % 2 == 0 { 1 } else { 2 };
+            assert_ne!(old_base, target_base);
+            let _ = tracker1.incremental_stats();
+            let _ = tracker2.incremental_stats();
+            let _ = dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_incremental();
+            let start = std::time::Instant::now();
+            let projected = DatasetBuilder::from_uri(&root_uri)
+                .with_base_store_params(&base1_path, tracked_base_store_params(&tracker1))
+                .with_base_store_params(&base2_path, tracked_base_store_params(&tracker2))
+                .load_projected(&[old_column.as_str()])
+                .await
+                .unwrap();
+            let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let root_open = projected
+                .dataset()
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_incremental();
+            let base1_open = tracker1.incremental_stats();
+            let base2_open = tracker2.incremental_stats();
+            let start = std::time::Instant::now();
+            let old_batch = projected
+                .scan(&[old_column.as_str()])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let scan_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let root_scan = projected
+                .dataset()
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_incremental();
+            let base1_scan = tracker1.incremental_stats();
+            let base2_scan = tracker2.incremental_stats();
+            assert_eq!(old_batch.num_rows(), 16 * ROWS);
+            let old_base_read = if old_base == 1 {
+                base1_open.read_bytes + base1_scan.read_bytes
+            } else {
+                base2_open.read_bytes + base2_scan.read_bytes
+            };
+            let new_base_read = if target_base == 1 {
+                base1_open.read_bytes + base1_scan.read_bytes
+            } else {
+                base2_open.read_bytes + base2_scan.read_bytes
+            };
+            assert!(old_base_read > 0);
+            assert_eq!(new_base_read, 0);
+            println!(
+                "OSS_MB read batch={batch_idx} old_col={old_column} old_base={old_base} \
+                 open_ms={open_ms:.1} scan_ms={scan_ms:.1} root_open_bytes={} root_scan_bytes={} \
+                 base1_open_bytes={} base1_scan_bytes={} base2_open_bytes={} base2_scan_bytes={}",
+                root_open.read_bytes,
+                root_scan.read_bytes,
+                base1_open.read_bytes,
+                base1_scan.read_bytes,
+                base2_open.read_bytes,
+                base2_scan.read_bytes
+            );
+        }
+    }
+
+    let reopened = DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(&base1_path, tracked_base_store_params(&tracker1))
+        .with_base_store_params(&base2_path, tracked_base_store_params(&tracker2))
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        previous_refs.len()
+    );
+    println!(
+        "OSS_MB final groups={} base1={} base2={}",
+        reopened.manifest().column_manifests.len(),
+        base1_path,
+        base2_path
+    );
+}
+
+async fn concurrent_add_batch(mut dataset: Dataset, batch_idx: usize) -> lance_core::Result<()> {
+    let columns: Vec<String> = (0..16)
+        .map(|column| format!("conc_b{batch_idx}_{column}"))
+        .collect();
+    let expressions = columns
+        .iter()
+        .map(|column| (column.clone(), "col_0".to_string()))
+        .collect();
+    let spec = ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "conc_batch".to_string(),
+            version: format!("v{}", batch_idx + 1),
+        },
+        mode: ColumnGroupWriteMode::NewGeneration,
+        columns,
+        base_id: Some(if batch_idx % 2 == 0 { 1 } else { 2 }),
+    };
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            spec,
+        )
+        .await
+}
+
+#[ignore = "W1-G concurrent-write benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1g_concurrent_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("conc-b1".into()), false),
+                BasePath::new(2, base2_path, Some("conc-b2".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let initial_groups = dataset.manifest().column_manifests.len();
+
+    let d0 = Dataset::open(uri).await.unwrap();
+    let d1 = Dataset::open(uri).await.unwrap();
+    let d2 = Dataset::open(uri).await.unwrap();
+    let d3 = Dataset::open(uri).await.unwrap();
+    let start = std::time::Instant::now();
+    let (r0, r1, r2, r3) = tokio::join!(
+        concurrent_add_batch(d0, 0),
+        concurrent_add_batch(d1, 1),
+        concurrent_add_batch(d2, 2),
+        concurrent_add_batch(d3, 3),
+    );
+    let join_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let results = [r0, r1, r2, r3];
+    let first_ok = results.iter().filter(|result| result.is_ok()).count();
+    let mut retried = 0usize;
+    let mut already_present = 0usize;
+    let mut retry_ms = 0.0;
+    for (batch_idx, result) in results.into_iter().enumerate() {
+        if result.is_ok() {
+            continue;
+        }
+        let latest = Dataset::open(uri).await.unwrap();
+        if latest
+            .schema()
+            .field(&format!("conc_b{batch_idx}_0"))
+            .is_some()
+        {
+            already_present += 1;
+            continue;
+        }
+        let start = std::time::Instant::now();
+        concurrent_add_batch(latest, batch_idx).await.unwrap();
+        retry_ms += start.elapsed().as_secs_f64() * 1_000.0;
+        retried += 1;
+    }
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        initial_groups + 4
+    );
+    for batch_idx in 0..4 {
+        assert!(
+            reopened
+                .schema()
+                .field(&format!("conc_b{batch_idx}_0"))
+                .is_some()
+        );
+    }
+    println!(
+        "CONC tasks=4 first_ok={first_ok} retried={retried} already_present={already_present} \
+         join_ms={join_ms:.1} retry_ms={retry_ms:.1} groups={}",
+        reopened.manifest().column_manifests.len()
+    );
+}
+
+#[ignore = "W1-G failure/retry benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w1g_failure_retry_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let failing = Arc::new(FailingProxyStore::new());
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("fail-b1".into()), false),
+                BasePath::new(2, base2_path, Some("fail-b2".into()), false),
+            ]),
+            base_store_params: Some(HashMap::from([(
+                format!("file://{}", base2.path().display()),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(failing.clone()),
+                    ..Default::default()
+                },
+            )])),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups_before = dataset.manifest().column_manifests.len();
+    let base2_before = local_object_audit(base2.path());
+    for method in ["put", "put_multipart", "put_opts"] {
+        failing.fail_when(method, ".lance", "injected base2 data write failure");
+    }
+    let columns: Vec<String> = (0..16).map(|column| format!("fail_b_{column}")).collect();
+    let expressions: Vec<(String, String)> = columns
+        .iter()
+        .map(|column| (column.clone(), "col_0".to_string()))
+        .collect();
+    let spec = ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "fail_group".to_string(),
+            version: "v1".to_string(),
+        },
+        mode: ColumnGroupWriteMode::NewGeneration,
+        columns: columns.clone(),
+        base_id: Some(2),
+    };
+    let start = std::time::Instant::now();
+    let result = dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions.clone()),
+            None,
+            None,
+            spec.clone(),
+        )
+        .await;
+    let fail_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let error = result
+        .err()
+        .expect("injected failure should fail the write");
+    assert_eq!(dataset.manifest().column_manifests.len(), groups_before);
+    let base2_after_fail = local_object_audit(base2.path());
+    for method in ["put", "put_multipart", "put_opts"] {
+        failing.clear_fail_when(method, ".lance");
+    }
+    let mut retry_dataset = Dataset::open(uri).await.unwrap();
+    let start = std::time::Instant::now();
+    retry_dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            spec,
+        )
+        .await
+        .unwrap();
+    let retry_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.manifest().column_manifests.len(),
+        groups_before + 1
+    );
+    let base2_after_retry = local_object_audit(base2.path());
+    assert!(base2_after_retry.0 > base2_after_fail.0);
+    println!(
+        "FAILURE fail_ms={fail_ms:.1} retry_ms={retry_ms:.1} groups={} \
+         base2_before={} base2_after_fail={} base2_after_retry={} error={error}",
+        reopened.manifest().column_manifests.len(),
+        base2_before.0,
+        base2_after_fail.0,
+        base2_after_retry.0
+    );
+}
+
+#[ignore = "W5 history migration/update benchmark; run with --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn w5_history_update_benchmark() {
+    // Grouped historical table: name and move every initial group to B/C.
+    let root = tempfile::tempdir().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let uri = root.path().to_str().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+    let (schema, batches) = bench_batches(128, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut grouped = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(16),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("hist-b1".into()), false),
+                BasePath::new(2, base2_path, Some("hist-b2".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let groups = grouped.list_column_groups().unwrap();
+    let group_ids: Vec<u32> = groups.iter().map(|group| group.group_id).collect();
+    let start = std::time::Instant::now();
+    for (index, group_id) in group_ids.iter().enumerate() {
+        grouped
+            .name_column_group(*group_id, &format!("hist_{index}"), "v1")
+            .await
+            .unwrap();
+    }
+    let name_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let old_version = grouped.version_id();
+    let base1_before = local_object_audit(base1.path());
+    let base2_before = local_object_audit(base2.path());
+    let start = std::time::Instant::now();
+    for (index, _) in group_ids.iter().enumerate() {
+        let target = if index % 2 == 0 { 1 } else { 2 };
+        grouped
+            .move_column_group(&format!("hist_{index}"), "v1", target)
+            .await
+            .unwrap();
+    }
+    let move_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let moved_groups = grouped.list_column_groups().unwrap();
+    assert_eq!(moved_groups.len(), group_ids.len());
+    assert!(
+        grouped
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.base_id.is_some())
+    );
+    let historical = grouped.checkout_version(old_version).await.unwrap();
+    assert_eq!(
+        historical.manifest().column_manifests.len(),
+        group_ids.len()
+    );
+    assert!(
+        historical
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.base_id.is_none())
+    );
+    let base1_after = local_object_audit(base1.path());
+    let base2_after = local_object_audit(base2.path());
+    println!(
+        "HIST grouped groups={} name_ms={name_ms:.1} move_ms={move_ms:.1} \
+         base1_objects={}->{} base2_objects={}->{}",
+        group_ids.len(),
+        base1_before.0,
+        base1_after.0,
+        base2_before.0,
+        base2_after.0
+    );
+
+    // Legacy plain table: enabling groups requires a rewrite.
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(64, 16);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut plain = Dataset::write(
+        reader,
+        plain_uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    plain
+        .update_config([("lance.column_groups.pack_size", "16")])
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let metrics = plain.regroup_column_groups().await.unwrap();
+    let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let (fragments, added, removed) = metrics
+        .map(|metrics| {
+            (
+                metrics.fragments,
+                metrics.files_added,
+                metrics.files_removed,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    println!(
+        "HIST plain_regroup groups={} regroup_ms={regroup_ms:.1} fragments={fragments} \
+         added={added} removed={removed}",
+        plain.manifest().column_manifests.len()
+    );
+
+    // Current UpdateBuilder path (RewriteRows) on a grouped table.
+    let update_dir = tempfile::tempdir().unwrap();
+    let update_uri = update_dir.path().to_str().unwrap();
+    let dataset = build(update_uri, true).await;
+    let groups_before = dataset.list_column_groups().unwrap().len();
+    let start = std::time::Instant::now();
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("col_0 >= 0")
+        .unwrap()
+        .set("label_17", "label_17 + 1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    let update_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let updated = Arc::try_unwrap(updated).unwrap_or_else(|dataset| dataset.as_ref().clone());
+    println!(
+        "HIST update update_ms={update_ms:.1} groups_before={groups_before} groups_after={}",
+        updated.list_column_groups().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn dictionary_columns_survive_grouping() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, true),
+        ArrowField::new("d", dict_type, true),
+        ArrowField::new("x", DataType::Int32, true),
+    ]));
+    let mut batches = Vec::new();
+    for fragment in 0..4 {
+        let id: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            (0..ROWS as i32).map(|row| fragment * 100 + row),
+        ));
+        let keys = arrow_array::Int8Array::from_iter_values((0..ROWS as i8).map(|row| row % 3));
+        let values = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let dictionary = Int8DictionaryArray::try_new(keys, values).unwrap();
+        let x: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            (0..ROWS as i32).map(|row| row * 2),
+        ));
+        batches.push(Ok(RecordBatch::try_new(
+            schema.clone(),
+            vec![id, Arc::new(dictionary), x],
+        )
+        .unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    // A dictionary-typed schema keeps the single-file write path, but grouping
+    // must still work through the create-time regroup.
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(1),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.manifest().column_manifests.len(), 3);
+
+    // Schema sharding is not used for dictionaries, and the table still opens.
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+
+    let batch = reopened
+        .scan()
+        .project(&["d"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let column = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int8DictionaryArray>()
+        .expect("dictionary column");
+    assert_eq!(column.len(), 4 * ROWS);
+    let keys = column.keys();
+    let values = column
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("dictionary values");
+    assert_eq!(values.value(keys.value(0) as usize), "a");
+    assert_eq!(values.value(keys.value(1) as usize), "b");
+}
+
+#[tokio::test]
+async fn append_and_compaction_write_grouped_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_grouped(uri, 64, FRAGMENTS).await;
+    let groups = dataset.manifest().column_manifests.len();
+    assert_eq!(groups, 8);
+
+    // An append to a grouped table writes one file per group as well.
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let columns = (0..64)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS as i32).map(|row| (column * 7 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    dataset.append(reader, None).await.unwrap();
+    let appended = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .max_by_key(|fragment| fragment.id)
+        .unwrap();
+    assert_eq!(appended.files.len(), groups);
+
+    // Compaction rewrites fragments; the rewritten ones stay one file per group
+    // and no file spans groups.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: ROWS * 4,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            assert!(
+                dataset
+                    .manifest()
+                    .column_manifests
+                    .iter()
+                    .any(|reference| tops.iter().all(|field| reference.field_ids.contains(field))),
+                "file {:?} spans column groups",
+                file.path
+            );
+        }
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.count_rows(None).await.unwrap(),
+        (FRAGMENTS + 1) * ROWS
+    );
+}
+
+#[tokio::test]
+async fn grouped_manifest_roundtrips_and_shrinks_root() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+
+    let grouped = build(grouped_uri, true).await;
+    let plain = build(plain_uri, false).await;
+
+    // The full in-memory manifest must be identical to the plain one.
+    assert_eq!(file_signature(&grouped), file_signature(&plain));
+    assert!(!grouped.manifest().column_manifests.is_empty());
+
+    // Reopen: this forces the root + group manifests through the read path and
+    // reassembles them before the caller sees a manifest.
+    let reopened = Dataset::open(grouped_uri).await.unwrap();
+    assert_eq!(file_signature(&reopened), file_signature(&plain));
+    assert_eq!(
+        single_column_values(&reopened, "label_17").await,
+        single_column_values(&plain, "label_17").await
+    );
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&plain, "col_3").await
+    );
+
+    let grouped_versions = reopened.versions().await.unwrap();
+    let plain_versions = plain.versions().await.unwrap();
+    let root_bytes = grouped_versions.last().unwrap().manifest_size.unwrap_or(0);
+    let plain_bytes = plain_versions.last().unwrap().manifest_size.unwrap_or(0);
+    let group_bytes = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum::<u64>();
+    let group_count = reopened.manifest().column_manifests.len();
+
+    let location = reopened.manifest_location().clone();
+    let root_pb = lance_table::io::manifest::read_manifest_proto(
+        reopened.table_state.object_store.as_ref(),
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    let plain_location = plain.manifest_location().clone();
+    let plain_pb = lance_table::io::manifest::read_manifest_proto(
+        plain.table_state.object_store.as_ref(),
+        &plain_location.path,
+        plain_location.size,
+    )
+    .await
+    .unwrap();
+    let root_pb_len = root_pb.encoded_len();
+    let plain_pb_len = plain_pb.encoded_len();
+
+    println!(
+        "COLUMN_GROUPS root_pb={root_pb_len} plain_pb={plain_pb_len} root_object={root_bytes} plain_object={plain_bytes} groups={group_bytes} groups_count={group_count}"
+    );
+    assert!(group_bytes > 0);
+    assert!(group_count > 1);
+    for reference in &reopened.manifest().column_manifests {
+        let path = std::path::Path::new(grouped_uri).join(&reference.manifest_path);
+        assert!(
+            path.is_file(),
+            "group manifest {} must live at its dataset-relative path",
+            reference.manifest_path
+        );
+    }
+    assert!(
+        root_pb_len * 2 < plain_pb_len,
+        "grouped root protobuf {root_pb_len} should be less than half of plain {plain_pb_len}"
+    );
+    // The object size also carries the inline transaction at this fixture size;
+    // it still has to be smaller than the plain manifest object.
+    assert!(
+        root_bytes < plain_bytes,
+        "grouped root object {root_bytes} should be smaller than plain {plain_bytes}"
+    );
+    assert!(
+        root_bytes * 10 < plain_bytes,
+        "the delta transaction should keep the grouped manifest object an order of \
+         magnitude smaller ({root_bytes} vs {plain_bytes})"
+    );
+}
+
+#[tokio::test]
+async fn compaction_regroups_rewritten_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "col_3").await;
+
+    // Compaction rewrites every column into one all-column file per fragment.
+    // That file spans all groups, so the split must fall back to a plain root
+    // rather than leaving refs that point at group objects for dead files.
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "col_3").await, expected);
+    let refs = &reopened.manifest().column_manifests;
+    let total_files: usize = reopened
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .sum();
+    println!(
+        "COLUMN_GROUP_COMPACT refs_after={} files={total_files}",
+        refs.len()
+    );
+    // Compaction rewrote every column into one file; the automatic regroup
+    // must have split it again instead of dropping the column-group layout.
+    assert!(!refs.is_empty());
+    assert!(total_files >= refs.len());
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .any(|fragment| fragment.files.len() > 1),
+        "the compacted fragment should have been split into per-group files"
+    );
+    for fragment in reopened.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let matching = refs
+                .iter()
+                .filter(|reference| {
+                    file.fields
+                        .iter()
+                        .all(|field| reference.field_ids.contains(field))
+                })
+                .count();
+            assert_eq!(matching, 1, "file should belong to exactly one group");
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_files_consolidates_files_within_a_column_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "label_17").await;
+    let groups_before: Vec<Vec<i32>> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.clone())
+        .collect();
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+    assert!(
+        files_before > groups_before.len(),
+        "fixture should have several files per group per fragment"
+    );
+    let version_before = dataset.versions().await.unwrap().pop().unwrap();
+    let manifest_before = version_before.manifest_size.unwrap_or(0);
+    let group_before: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let projected_before = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_before_bytes = projected_before
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    // A target of one row leaves every fragment above the row target, so the
+    // plan holds no rewrite tasks and the only work is group consolidation.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: Some(8),
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options.clone(), None)
+        .await
+        .unwrap();
+    assert!(metrics.files_removed > 0);
+
+    let files_after = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+    let version_after = dataset.versions().await.unwrap().pop().unwrap();
+    let manifest_after = version_after.manifest_size.unwrap_or(0);
+    let group_after: u64 = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    let projected_after = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_after_bytes = projected_after
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    println!(
+        "COLUMN_GROUP_CONSOLIDATE files_before={files_before} files_after={files_after} \
+         added={} removed={} group_before={group_before} group_after={group_after} \
+         manifest_before={manifest_before} manifest_after={manifest_after} \
+         projected_before={projected_before_bytes} projected_after={projected_after_bytes}",
+        metrics.files_added, metrics.files_removed
+    );
+    assert!(group_after < group_before);
+    assert!(projected_after_bytes < projected_before_bytes);
+    assert_eq!(
+        files_after,
+        groups_before.len(),
+        "each group should hold one file per fragment after consolidation"
+    );
+    let groups_after: Vec<Vec<i32>> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.clone())
+        .collect();
+    assert_eq!(
+        groups_before, groups_after,
+        "group definitions must not change"
+    );
+    assert_eq!(single_column_values(&dataset, "label_17").await, expected);
+
+    // A second pass has nothing left to consolidate.
+    let again = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(again.files_added, 0);
+    assert_eq!(again.files_removed, 0);
+}
+
+#[tokio::test]
+async fn compact_files_respects_column_group_consolidation_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap();
+
+    // Eight files per group is below a threshold of sixteen; nothing moves.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: Some(16),
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.files_added, 0);
+    assert_eq!(metrics.files_removed, 0);
+    assert_eq!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .max()
+            .unwrap(),
+        files_before
+    );
+
+    // `None` disables consolidation entirely.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        max_data_files_per_column_group: None,
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.files_added, 0);
+}
+
+#[tokio::test]
+async fn regroup_splits_oversized_base_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // 16 base columns in one physical file, but the target group size is 8:
+    // the initial split cannot break the base file, so it becomes one 16-column
+    // group. Regroup must split it into two without moving rows.
+    let mut dataset = build_sized(uri, true, 16, 16, FRAGMENTS).await;
+    let before = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.field_ids.len())
+        .collect::<Vec<_>>();
+    let values = single_column_values(&dataset, "col_15").await;
+
+    let metrics = dataset.regroup_column_groups().await.unwrap().unwrap();
+    println!(
+        "COLUMN_GROUP_REGROUP fragments={} added={} removed={} before={before:?} after={:?}",
+        metrics.fragments,
+        metrics.files_added,
+        metrics.files_removed,
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| reference.field_ids.len())
+            .collect::<Vec<_>>()
+    );
+    assert!(before.iter().any(|size| *size > 8));
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.field_ids.len() <= 8)
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "col_15").await, values);
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
+    );
+}
+
+#[tokio::test]
+async fn grouped_version_refresh_reads_less_than_plain() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    build(grouped_uri, true).await;
+    build(plain_uri, false).await;
+
+    let mut grouped_reader = Dataset::open(grouped_uri).await.unwrap();
+    let mut plain_reader = Dataset::open(plain_uri).await.unwrap();
+    let mut grouped_writer = Dataset::open(grouped_uri).await.unwrap();
+    let mut plain_writer = Dataset::open(plain_uri).await.unwrap();
+
+    for writer in [&mut grouped_writer, &mut plain_writer] {
+        writer
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "refresh_col".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    grouped_reader
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
+    grouped_reader.checkout_latest().await.unwrap();
+    let grouped_read = grouped_reader
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental()
+        .read_bytes;
+
+    plain_reader
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
+    plain_reader.checkout_latest().await.unwrap();
+    let plain_read = plain_reader
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental()
+        .read_bytes;
+
+    println!("COLUMN_GROUP_REFRESH_READ grouped={grouped_read} plain={plain_read}");
+    assert!(
+        grouped_read < plain_read,
+        "grouped refresh read {grouped_read} should be smaller than plain {plain_read}"
+    );
+}
+
+#[tokio::test]
+async fn add_column_reuses_unchanged_group_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+
+    let before = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_final".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let reused = before
+        .iter()
+        .filter(|(group_id, path)| after.get(group_id) == Some(path))
+        .count();
+    println!(
+        "COLUMN_GROUP_REUSE before={} after={} reused={reused}",
+        before.len(),
+        after.len()
+    );
+    assert!(
+        reused >= before.len() - 1,
+        "adding one column should rewrite at most one existing group"
+    );
+
+    // Reopen and make sure the reused paths still resolve to full data.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        single_column_values(&reopened, "label_final").await,
+        single_column_values(&dataset, "label_final").await
+    );
+}
+
+#[tokio::test]
+async fn batch_add_columns_writes_one_file_per_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // Eight base columns fill one group; the next sixteen columns form two
+    // more groups of eight.
+    let mut dataset = build_sized(uri, true, 8, 0, FRAGMENTS).await;
+    let expected = single_column_values(&dataset, "col_0").await;
+
+    let expressions = (0..16)
+        .map(|index| (format!("batch_{index:02}"), "col_0".to_string()))
+        .collect::<Vec<_>>();
+    dataset
+        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .await
+        .unwrap();
+
+    let refs = dataset.manifest().column_manifests.clone();
+    assert_eq!(refs.len(), 3, "base group plus two batch groups");
+    for reference in &refs {
+        assert_eq!(reference.field_ids.len(), 8);
+    }
+
+    // The sixteen new columns span two groups. A single file would span both
+    // and stay in the root; the writer must emit one file per group instead.
+    let fragment = &dataset.manifest().fragments[0];
+    assert_eq!(
+        fragment.files.len(),
+        3,
+        "one base file plus one file per batch group"
+    );
+    for file in &fragment.files {
+        let matching = refs
+            .iter()
+            .filter(|reference| {
+                file.fields
+                    .iter()
+                    .all(|field| reference.field_ids.contains(field))
+            })
+            .count();
+        assert_eq!(matching, 1, "each file must belong to exactly one group");
+    }
+    // Every batch column lands in one of those files.
+    for index in [0usize, 7, 8, 15] {
+        assert_eq!(
+            single_column_values(&dataset, &format!("batch_{index:02}")).await,
+            expected
+        );
+    }
+
+    // Reopening reassembles the split files.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "batch_15").await, expected);
+    assert_eq!(reopened.manifest().column_manifests.len(), 3);
+}
+
+#[tokio::test]
+async fn create_dataset_derives_column_group_pack_size() {
+    fn wide_batch(columns: usize) -> (RecordBatch, Arc<ArrowSchema>) {
+        let fields = (0..columns)
+            .map(|idx| ArrowField::new(format!("c{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let arrays = (0..columns)
+            .map(|idx| Arc::new(Int32Array::from(vec![idx as i32; 4])) as ArrayRef)
+            .collect::<Vec<_>>();
+        (
+            RecordBatch::try_new(schema.clone(), arrays).unwrap(),
+            schema,
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (batch, schema) = wide_batch(64);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Auto,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // 64 top-level columns target 8 groups, so the derived width is 8, and
+    // creation applies it to the initial all-column files.
+    assert_eq!(
+        dataset.manifest().column_groups_pack_size().unwrap(),
+        Some(8)
+    );
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|group| group.field_ids.len() <= 8)
+    );
+
+    let fixed_dir = tempfile::tempdir().unwrap();
+    let fixed_uri = fixed_dir.path().to_str().unwrap();
+    let (batch, schema) = wide_batch(64);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        fixed_uri,
+        Some(WriteParams {
+            column_groups: ColumnGroupMode::Fixed(16),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dataset.manifest().column_groups_pack_size().unwrap(),
+        Some(16)
+    );
+}
+
+#[tokio::test]
+async fn sharded_schema_roundtrips_and_projects() {
+    use lance_table::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let expected = single_column_values(&dataset, "label_17").await;
+    let schema_fields = dataset.schema().fields.len();
+    let before_len = lance_table::format::pb::Manifest::from(dataset.manifest()).encoded_len();
+
+    // The same commit that enables sharding moves the field definitions into
+    // the group objects and leaves only the ordered directory in the root.
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    let after_len = lance_table::format::pb::Manifest::from(dataset.manifest()).encoded_len();
+    println!(
+        "COLUMN_GROUP_SHARD schema_fields={schema_fields} manifest_before={before_len} \
+         manifest_after={after_len}"
+    );
+    assert!(after_len < before_len);
+
+    // The root-only view carries no schema, only the directory.
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let root = lazy.dataset().manifest();
+    assert_ne!(root.reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA, 0);
+    assert!(root.schema.fields.is_empty());
+    assert_eq!(root.schema_directory.len(), schema_fields);
+    assert!(root.directory_field_id("label_17").is_some());
+
+    // Eager open rebuilds the full schema from the group shards.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.schema().fields.len(), schema_fields);
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+
+    // Projection-scoped open loads only the projected group's schema.
+    let projected = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    assert_eq!(projected.schema().fields.len(), 1);
+    assert_eq!(
+        projected.count_rows().await.unwrap(),
+        reopened.count_rows(None).await.unwrap()
+    );
+    let projected_values = projected
+        .scan(&["label_17"])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(projected_values, expected);
+
+    // Lazy scan resolves the name through the directory, then assembles only
+    // the projected schema.
+    let lazy_values = lazy
+        .scan(&["label_17"])
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lazy_values, expected);
+
+    // A later commit keeps the root sharded and the assembled schema complete.
+    let mut reopened = Dataset::open(uri).await.unwrap();
+    reopened
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "after_shard".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let after = Dataset::open(uri).await.unwrap();
+    assert_eq!(after.schema().fields.len(), schema_fields + 1);
+    assert_eq!(
+        single_column_values(&after, "after_shard").await,
+        single_column_values(&after, "col_0").await
+    );
+    let lazy_after = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy_after.dataset().manifest().schema.fields.is_empty());
+    assert_ne!(
+        lazy_after.dataset().manifest().reader_feature_flags & FLAG_COLUMN_GROUP_SCHEMA,
+        0
+    );
+
+    // Maintenance rewrites keep the sharded layout and the assembled schema.
+    let mut compacted = Dataset::open(uri).await.unwrap();
+    compact_files(
+        &mut compacted,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let after_compact = Dataset::open(uri).await.unwrap();
+    assert_eq!(after_compact.schema().fields.len(), schema_fields + 1);
+    assert_eq!(
+        single_column_values(&after_compact, "label_17").await,
+        expected
+    );
+    let lazy_compact = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy_compact.dataset().manifest().schema.fields.is_empty());
+
+    // Dropping a column removes it from the directory and from the groups.
+    let mut after_compact = Dataset::open(uri).await.unwrap();
+    after_compact.drop_columns(&["label_00"]).await.unwrap();
+    let after_drop = Dataset::open(uri).await.unwrap();
+    assert!(after_drop.schema().field("label_00").is_none());
+    assert_eq!(after_drop.schema().fields.len(), schema_fields);
+    assert_eq!(
+        single_column_values(&after_drop, "label_17").await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn sharded_schema_preserves_struct_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "s".to_string(),
+                "named_struct('a', col_0, 'b', col_1)".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // The struct's children must survive the group-manifest field
+    // serialization; otherwise assembly would produce a leaf-only schema.
+    let reopened = Dataset::open(uri).await.unwrap();
+    let field = reopened.schema().field("s").expect("struct column");
+    assert_eq!(field.children.len(), 2);
+    assert_eq!(reopened.schema().fields.len(), 33);
+
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    assert!(lazy.dataset().manifest().directory_field_id("s").is_some());
+}
+
+fn nested_schema() -> ArrowSchema {
+    ArrowSchema::new(vec![
+        ArrowField::new("c0", DataType::Int32, true),
+        ArrowField::new("c1", DataType::Int32, true),
+        ArrowField::new(
+            "s",
+            DataType::Struct(arrow_schema::Fields::from(vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("b", DataType::Int32, true),
+            ])),
+            true,
+        ),
+        ArrowField::new(
+            "l",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+            true,
+        ),
+    ])
+}
+
+fn nested_batch(rows: usize) -> RecordBatch {
+    let schema = Arc::new(nested_schema());
+    let c0: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+    let c1: ArrayRef = Arc::new(Int32Array::from_iter_values(
+        (0..rows as i32).map(|v| v * 10),
+    ));
+    let a = Int32Array::from_iter_values((0..rows as i32).map(|v| v * 2));
+    let b = Int32Array::from_iter_values((0..rows as i32).map(|v| v * 3));
+    let s = StructArray::new(
+        arrow_schema::Fields::from(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]),
+        vec![Arc::new(a) as ArrayRef, Arc::new(b) as ArrayRef],
+        None,
+    );
+    let values = Arc::new(Int32Array::from_iter_values(0..(rows * 2) as i32)) as ArrayRef;
+    let l = ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::from_lengths(std::iter::repeat(2).take(rows)),
+        values,
+        None,
+    );
+    RecordBatch::try_new(schema, vec![c0, c1, Arc::new(s), Arc::new(l)]).unwrap()
+}
+
+async fn write_nested(uri: &str, column_groups: ColumnGroupMode) -> Dataset {
+    let batch = nested_batch(ROWS * 4);
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+fn assert_same_batches(actual: &RecordBatch, expected: &RecordBatch) {
+    assert_eq!(actual.num_rows(), expected.num_rows());
+    assert_eq!(actual.num_columns(), expected.num_columns());
+    for (actual, expected) in actual.columns().iter().zip(expected.columns()) {
+        assert_eq!(actual.to_data(), expected.to_data());
+    }
+}
+
+#[tokio::test]
+async fn create_with_nested_schema_groups_the_nested_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_nested(uri, ColumnGroupMode::Fixed(2)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    drop(dataset);
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let manifest = reopened.manifest();
+    assert!(!manifest.column_manifests.is_empty());
+    assert_eq!(reopened.schema().field("s").unwrap().children.len(), 2);
+
+    // Every top-level field, nested ones included, belongs to exactly one group.
+    let mut grouped: Vec<i32> = manifest
+        .column_manifests
+        .iter()
+        .flat_map(|reference| reference.field_ids.iter().copied())
+        .collect();
+    grouped.sort_unstable();
+    let mut top_level: Vec<i32> = reopened
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.id)
+        .collect();
+    top_level.sort_unstable();
+    assert_eq!(grouped, top_level);
+    assert!(
+        manifest
+            .column_manifests
+            .iter()
+            .all(|reference| reference.field_ids.len() <= 2),
+        "the fixed width should cap each group"
+    );
+
+    // The initial write is one file per fragment covering every column, so
+    // nothing may stay in the persisted root once groups are derived from the
+    // files. `open_lazy` exposes the root without reassembling the groups.
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let root = lazy.dataset().manifest();
+    assert!(
+        root.fragments
+            .iter()
+            .all(|fragment| fragment.files.is_empty()),
+        "nested columns must move into their groups, not stay in the root"
+    );
+    assert_eq!(root.column_manifests.len(), 2);
+
+    let actual = reopened.scan().try_into_batch().await.unwrap();
+    assert_same_batches(&actual, &expected);
+
+    // A projection of the struct reads the struct's group only.
+    let projected = ProjectedDataset::open(uri, &["s"]).await.unwrap();
+    let batch = projected
+        .scan(&["s"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.column(0).to_data(), expected.column(2).to_data());
+}
+
+#[tokio::test]
+async fn sharded_nested_table_reopens_and_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = write_nested(uri, ColumnGroupMode::Fixed(2)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    drop(dataset);
+
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+    // Commit once more so the storage split writes the sharded root.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("c2".to_string(), "c0 + 1".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let struct_field = reopened.schema().field("s").expect("struct column");
+    assert_eq!(struct_field.children.len(), 2);
+    assert!(reopened.schema().field("l").is_some());
+
+    let manifest = reopened.manifest();
+    assert!(!manifest.column_manifests.is_empty());
+    // The sharded root carries one directory entry per top-level field.
+    assert_eq!(
+        manifest.schema_directory.len(),
+        reopened.schema().fields.len()
+    );
+    assert!(
+        manifest
+            .schema_directory
+            .iter()
+            .any(|(name, _)| name == "s")
+    );
+
+    let actual = reopened
+        .scan()
+        .project(&["c0", "c1", "s", "l"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_same_batches(&actual, &expected);
+}
+
+#[tokio::test]
+async fn compact_files_consolidates_nested_column_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_nested(uri, ColumnGroupMode::Fixed(4)).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    // Two struct backfills land in the same new group, so that group ends with
+    // two files per fragment until compaction merges them.
+    for column in ["s2", "s3"] {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    column.to_string(),
+                    "named_struct('a', c0, 'b', c1)".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let files_before = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.files.len())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(files_before, 3, "two add_columns append one file each");
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            max_data_files_per_column_group: Some(2),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.files_removed > 0,
+        "the nested group was consolidated"
+    );
+
+    let group_count = dataset.manifest().column_manifests.len();
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == group_count),
+        "each fragment should hold one file per column group"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.schema().field("s2").unwrap().children.len(), 2);
+    let actual = reopened
+        .scan()
+        .project(&["c0", "c1", "s", "l"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_same_batches(&actual, &expected);
+}
+
+#[tokio::test]
+async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build_sized(uri, false, 16, 0, FRAGMENTS).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    // The first split anchors the all-column file, so the base group is wider
+    // than the requested width; only an explicit regroup may split it.
+    for column in ["e1", "e2"] {
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(column.to_string(), "col_0".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let widest = |dataset: &Dataset| {
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .map(|reference| reference.field_ids.len())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(widest(&dataset) > 4, "the anchored base group is wider");
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1,
+            max_data_files_per_column_group: Some(2),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(metrics.files_removed > 0);
+    assert!(
+        widest(&dataset) > 4,
+        "routine compaction must not split the anchored group"
+    );
+
+    // An explicit regroup is allowed to split it down to the target width.
+    dataset.regroup_column_groups().await.unwrap().unwrap();
+    assert!(
+        widest(&dataset) <= 4,
+        "explicit regroup splits the oversized group"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let actual = reopened
+        .scan()
+        .project(&["col_0", "col_15", "e1", "e2"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual.num_rows(), expected.num_rows());
+}
+
+#[tokio::test]
+async fn all_null_columns_get_a_group_before_schema_sharding() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, false).await;
+
+    // An all-null column is metadata-only: no fragment holds a file for it, so
+    // it cannot be derived from the physical layout.
+    let null_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "nn",
+        DataType::Int32,
+        true,
+    )]));
+    dataset
+        .add_columns(NewColumnTransform::AllNulls(null_schema), None, None)
+        .await
+        .unwrap();
+
+    // Enabling grouping and sharding in one commit takes the first-split path,
+    // where groups are derived from files: the null column has no file.
+    dataset
+        .update_config([
+            ("lance.column_groups.pack_size", "8"),
+            ("lance.column_groups.shard_schema", "true"),
+        ])
+        .await
+        .unwrap();
+    // A data commit takes the first split against the new config.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("extra".to_string(), "col_0".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let null_field = reopened.schema().field("nn").expect("null column").id;
+    let grouped: HashSet<i32> = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .flat_map(|reference| reference.field_ids.iter().copied())
+        .collect();
+    assert!(
+        grouped.contains(&null_field),
+        "every top-level field needs a group once the schema is sharded"
+    );
+
+    let batches = reopened
+        .scan()
+        .project(&["nn"])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let total: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    let nulls: usize = batches
+        .iter()
+        .map(|batch| batch.column(0).null_count())
+        .sum();
+    assert_eq!(total, nulls, "the column reads back as all nulls");
+}
+
+#[tokio::test]
+async fn delete_and_drop_on_grouped_dataset_keep_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let before = dataset.count_rows(None).await.unwrap();
+    dataset.delete("col_0 = 0").await.unwrap();
+    let after = dataset.count_rows(None).await.unwrap();
+    assert!(after < before, "delete should remove rows");
+
+    let mut reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.count_rows(None).await.unwrap(), after);
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    let label_field = reopened.schema().field("label_00").unwrap().id;
+    let values = single_column_values(&reopened, "label_17").await;
+
+    reopened.drop_columns(&["label_00"]).await.unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("label_00").is_none());
+    assert!(
+        reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| !reference.field_ids.contains(&label_field))
+    );
+    assert_eq!(single_column_values(&reopened, "label_17").await, values);
+}
+
+#[tokio::test]
+async fn append_with_regroup_option_keeps_group_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let columns = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    dataset
+        .append(
+            reader,
+            Some(WriteParams {
+                regroup_column_groups: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
+    );
+}
+
+#[tokio::test]
+async fn overwrite_with_regroup_option_keeps_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    // Overwrite with the same widths so the schema/config stay comparable.
+    let full = Dataset::open(uri).await.unwrap();
+    let arrow_schema = Arc::new(ArrowSchema::from(full.schema()));
+    let columns = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            regroup_column_groups: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    println!(
+        "COLUMN_GROUP_OVERWRITE refs={} files={:?}",
+        reopened.manifest().column_manifests.len(),
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .collect::<Vec<_>>()
+    );
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() >= 4)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_add_columns_retry_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let mut left = Dataset::open(uri).await.unwrap();
+    let mut right = Dataset::open(uri).await.unwrap();
+    let left_add = left.add_columns(
+        NewColumnTransform::SqlExpressions(vec![(
+            "concurrent_left".to_string(),
+            "col_0".to_string(),
+        )]),
+        None,
+        None,
+    );
+    let right_add = right.add_columns(
+        NewColumnTransform::SqlExpressions(vec![(
+            "concurrent_right".to_string(),
+            "col_0".to_string(),
+        )]),
+        None,
+        None,
+    );
+    let (left_result, right_result) = tokio::join!(left_add, right_add);
+    println!(
+        "COLUMN_GROUP_CONCURRENT left_ok={} right_ok={}",
+        left_result.is_ok(),
+        right_result.is_ok()
+    );
+    assert!(
+        left_result.is_ok() || right_result.is_ok(),
+        "at least one concurrent add should commit: {left_result:?} / {right_result:?}"
+    );
+
+    // The loser sees a retryable conflict; a client retries against the latest
+    // version. Both columns must survive and the group layout must stay valid.
+    let mut latest = Dataset::open(uri).await.unwrap();
+    if latest.schema().field("concurrent_left").is_none() {
+        latest
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "concurrent_left".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    if latest.schema().field("concurrent_right").is_none() {
+        latest
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    "concurrent_right".to_string(),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("concurrent_left").is_some());
+    assert!(reopened.schema().field("concurrent_right").is_some());
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "concurrent_left").await,
+        single_column_values(&reopened, "concurrent_right").await
+    );
+}
+
+#[tokio::test]
+#[ignore = "large wide-table benchmark; run explicitly with --ignored"]
+async fn large_wide_table_metrics() {
+    let grouped_dir = tempfile::tempdir().unwrap();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let grouped_uri = grouped_dir.path().to_str().unwrap();
+    let plain_uri = plain_dir.path().to_str().unwrap();
+    let grouped = build_sized(grouped_uri, true, 512, 32, 64).await;
+    let plain = build_sized(plain_uri, false, 512, 32, 64).await;
+
+    let plain_version = plain.versions().await.unwrap().pop().unwrap();
+    let grouped_version = grouped.versions().await.unwrap().pop().unwrap();
+    let root_object = grouped_version.manifest_size.unwrap_or(0);
+    let plain_object = plain_version.manifest_size.unwrap_or(0);
+    let group_count = grouped.manifest().column_manifests.len();
+    let group_bytes: u64 = grouped
+        .manifest()
+        .column_manifests
+        .iter()
+        .filter_map(|reference| reference.manifest_size)
+        .sum();
+    println!(
+        "COLUMN_GROUP_LARGE root_object={root_object} plain_object={plain_object} groups={group_bytes} group_count={group_count}"
+    );
+    assert!(group_count > 1);
+    // At 512 base columns the root still carries the O(columns) schema and the
+    // root transaction, so use a looser bound than the 32-column fixture.
+    assert!(
+        root_object * 3 < plain_object,
+        "large fixture root {root_object} vs plain {plain_object}"
+    );
+}
+
+/// Break the persisted root manifest into its O(columns) and O(fragments)
+/// parts, and compare a full open with a projection-scoped open.
+///
+/// This is the measurement behind "schema sharding": once the schema dominates
+/// the root, moving field definitions into the group objects is what makes a
+/// narrow read cheap. Run explicitly:
+///
+/// ```text
+/// cargo test -p lance --lib root_metadata_composition -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "metadata composition measurement; run explicitly with --ignored --nocapture"]
+async fn root_metadata_composition() {
+    for (base_columns, fragments) in [(512usize, 64usize), (1024, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = build_sized(uri, true, base_columns, 32, fragments).await;
+
+        let version = dataset.versions().await.unwrap().pop().unwrap();
+        let root_object = version.manifest_size.unwrap_or(0);
+        let manifest = dataset.manifest();
+        let pb = lance_table::format::pb::Manifest::from(manifest);
+        let pb_total = pb.encoded_len();
+        let fields_bytes: usize = pb.fields.iter().map(|field| field.encoded_len()).sum();
+        let schema_metadata_bytes: usize = pb
+            .schema_metadata
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        let fragment_bytes: usize = pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.encoded_len())
+            .sum();
+        let ref_bytes: usize = pb
+            .column_manifests
+            .iter()
+            .map(|reference| reference.encoded_len())
+            .sum();
+        let config_bytes: usize = pb
+            .config
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        let group_count = manifest.column_manifests.len();
+        let group_bytes: u64 = manifest
+            .column_manifests
+            .iter()
+            .filter_map(|reference| reference.manifest_size)
+            .sum();
+
+        let full = Dataset::open(uri).await.unwrap();
+        let full_bytes = full
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+        let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+        let projected_bytes = projected
+            .dataset()
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_snapshot()
+            .read_bytes;
+
+        // The root-only manifest (no group reassembly) is what every open pays
+        // for before it can start loading groups.
+        let lazy = Dataset::open_lazy(uri).await.unwrap();
+        let root_pb = lance_table::format::pb::Manifest::from(lazy.dataset().manifest());
+        let root_total = root_pb.encoded_len();
+        let root_fields: usize = root_pb.fields.iter().map(|field| field.encoded_len()).sum();
+        let root_fragments: usize = root_pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.encoded_len())
+            .sum();
+        let root_refs: usize = root_pb
+            .column_manifests
+            .iter()
+            .map(|reference| reference.encoded_len())
+            .sum();
+        let root_files: usize = root_pb
+            .fragments
+            .iter()
+            .map(|fragment| fragment.files.len())
+            .sum();
+
+        println!(
+            "ROOT_COMPOSITION columns={} fragments={fragments} root_object={root_object} \
+             pb_total={pb_total} fields={fields_bytes} schema_metadata={schema_metadata_bytes} \
+             fragments_pb={fragment_bytes} refs={ref_bytes} config={config_bytes} \
+             group_count={group_count} group_bytes={group_bytes} \
+             full_open={full_bytes} projected_open={projected_bytes} \
+             root_pb_total={root_total} root_fields={root_fields} \
+             root_fragments={root_fragments} root_refs={root_refs} root_files={root_files}",
+            base_columns + 32
+        );
+
+        // Measure the same fixture after consolidating group files, then with
+        // the field definitions sharded into the group objects. Only the
+        // 544-column case keeps the run short.
+        if base_columns == 512 {
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+            let projected_consolidated = projected
+                .dataset()
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            println!(
+                "ROOT_COMPOSITION_CONSOLIDATED columns=544 projected_open={projected_consolidated}"
+            );
+
+            dataset
+                .update_config([("lance.column_groups.shard_schema", "true")])
+                .await
+                .unwrap();
+            let version = dataset.versions().await.unwrap().pop().unwrap();
+            let root_object = version.manifest_size.unwrap_or(0);
+            let lazy = Dataset::open_lazy(uri).await.unwrap();
+            let root_pb = lance_table::format::pb::Manifest::from(lazy.dataset().manifest());
+            let root_pb_len = root_pb.encoded_len();
+            let full = Dataset::open(uri).await.unwrap();
+            let full_sharded = full
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            let projected = ProjectedDataset::open(uri, &["label_00"]).await.unwrap();
+            let projected_sharded = projected
+                .dataset()
+                .table_state
+                .object_store
+                .as_ref()
+                .io_stats_snapshot()
+                .read_bytes;
+            println!(
+                "ROOT_COMPOSITION_SHARDED_CONSOLIDATED columns=544 root_object={root_object} \
+                 root_pb={root_pb_len} full_open={full_sharded} projected_open={projected_sharded}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lazy_open_defers_groups_until_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    let expected = single_column_values(&full, "label_17").await;
+
+    let lazy = Dataset::open_lazy(uri).await.unwrap();
+    let via_builder = crate::dataset::builder::DatasetBuilder::from_uri(uri)
+        .load_lazy()
+        .await
+        .unwrap();
+    assert_eq!(via_builder.version(), lazy.version());
+    let open_bytes = lazy
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    assert_eq!(
+        lazy.count_rows().await.unwrap(),
+        full.count_rows(None).await.unwrap()
+    );
+
+    let scanner = lazy.scan(&["label_17"]).await.unwrap();
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+
+    let outside_filter = lazy
+        .scan_with_filter(&["label_17"], "label_00 = 0")
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await;
+    assert!(
+        outside_filter.is_err(),
+        "a lazy filter outside the scan projection must fail at planning"
+    );
+
+    let scanned_bytes = lazy
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    let filtered = lazy
+        .scan_with_filter(&["label_17"], "label_17 >= 0")
+        .await
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        values.len()
+    );
+
+    println!("COLUMN_GROUP_LAZY full={full_bytes} open={open_bytes} scanned={scanned_bytes}");
+    assert!(
+        open_bytes * 2 < full_bytes,
+        "lazy open read {open_bytes} bytes, full open read {full_bytes}"
+    );
+    assert!(
+        scanned_bytes < full_bytes,
+        "lazy scan read {scanned_bytes} bytes, full open read {full_bytes}"
+    );
+}
+
+#[tokio::test]
+async fn projected_open_reads_only_the_needed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    build(uri, true).await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    let expected = single_column_values(&full, "label_17").await;
+
+    let projected = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_bytes = projected
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+    assert_eq!(
+        projected.count_rows().await.unwrap(),
+        full.count_rows(None).await.unwrap()
+    );
+
+    let scanner = projected.scan(&["label_17"]).unwrap();
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+    assert!(projected.scan(&["label_00"]).is_err());
+    let outside_filter = projected
+        .scan(&["label_17"])
+        .unwrap()
+        .filter("label_00 = 0")
+        .unwrap()
+        .try_into_stream()
+        .await;
+    assert!(
+        outside_filter.is_err(),
+        "a filter on a non-projected column must fail at planning"
+    );
+    println!("COLUMN_GROUP_PROJECTED full={full_bytes} projected={projected_bytes}");
+    assert!(
+        projected_bytes * 2 < full_bytes,
+        "projection open read {projected_bytes} bytes, full open read {full_bytes}"
+    );
+}
+
+#[tokio::test]
+async fn projected_load_through_builder_is_projection_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let version = dataset.manifest().version;
+    let expected = single_column_values(&dataset, "label_17").await;
+
+    let full = Dataset::open(uri).await.unwrap();
+    let full_bytes = full
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    // The builder form is the configurable entry point (version, session,
+    // storage options), so a projected view does not have to go through
+    // `ProjectedDataset::open` and lose those settings.
+    let projected = crate::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_version(version)
+        .load_projected(&["label_17"])
+        .await
+        .unwrap();
+    let projected_bytes = projected
+        .dataset()
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_snapshot()
+        .read_bytes;
+
+    assert!(projected_bytes < full_bytes);
+    assert_eq!(projected.dataset().manifest().version, version);
+
+    let batches = projected
+        .scan_with_filter(&["label_17"], "label_17 >= 0")
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values = batches
+        .into_iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected);
+
+    // A filter on a column outside the projection must not resolve. The
+    // scanner parses the SQL eagerly but resolves columns during planning, so
+    // the failure surfaces when the stream is built (same contract as
+    // `ProjectedDataset::scan` + `filter`).
+    let outside = projected
+        .scan_with_filter(&["label_17"], "label_00 = 0")
+        .expect("SQL parse should succeed");
+    assert!(
+        outside.try_into_stream().await.is_err(),
+        "a filter on a non-projected column must fail before planning"
+    );
+}
+
+#[tokio::test]
+async fn index_and_filter_on_grouped_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    dataset
+        .create_index(
+            &["col_0"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    let batches = reopened
+        .scan()
+        .filter("col_0 = 0")
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert!(rows > 0, "the indexed filter should return rows");
+}
+
+#[tokio::test]
+async fn restore_grouped_version_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let v1 = dataset.version().version;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "restore_extra".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut old = dataset.checkout_version(v1).await.unwrap();
+    old.restore().await.unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.schema().field("restore_extra").is_none());
+    assert!(!reopened.manifest().column_manifests.is_empty());
+}
+
+#[tokio::test]
+async fn branch_of_grouped_dataset_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = build(uri, true).await;
+    let error = dataset
+        .create_branch("grouped-branch", 1, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("column-group"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn grouped_dataset_root_is_droppable() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    crate::dataset::validate_dataset_root_for_drop(
+        dataset.table_state.object_store.as_ref(),
+        &dataset.table_state.base,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_keeps_column_group_data_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let latest = dataset.version().version;
+    let expected = single_column_values(&dataset, "label_17").await;
+
+    // A fake orphan from a failed commit: no manifest references it, so cleanup
+    // may delete it once `delete_unverified` is set.
+    use object_store::ObjectStoreExt;
+    let live_ref = dataset.manifest().column_manifests[0].manifest_path.clone();
+    let live_path = resolve_column_manifest_path(&dataset.table_state.base, &live_ref);
+    let bytes = dataset
+        .table_state
+        .object_store
+        .inner
+        .get(&live_path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let orphan_path = resolve_column_manifest_path(
+        &dataset.table_state.base,
+        "_column_manifests/zz/orphan.manifest",
+    );
+    dataset
+        .table_state
+        .object_store
+        .inner
+        .put(&orphan_path, object_store::PutPayload::from(bytes.to_vec()))
+        .await
+        .unwrap();
+
+    let policy = crate::dataset::cleanup::CleanupPolicy {
+        before_version: Some(latest),
+        delete_unverified: true,
+        ..Default::default()
+    };
+    let stats = crate::dataset::cleanup::cleanup_old_versions(&dataset, policy)
+        .await
+        .unwrap();
+    assert!(
+        stats.column_manifests_removed > 0,
+        "the orphan group manifest should be removed"
+    );
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .inner
+            .head(&orphan_path)
+            .await
+            .is_err(),
+        "orphan group manifest should be gone"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn blob_v2_dataset_keeps_blob_files_in_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let blob_field = complete_blob_v2_field("blob", true);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("col_0", DataType::Int32, true),
+        blob_field,
+    ]));
+    let blob = complete_blob_v2_array(
+        (0..ROWS).map(|_| Some(b"hello".to_vec())).collect(),
+        vec![None; ROWS],
+        vec![None; ROWS],
+        vec![None; ROWS],
+        None,
+    );
+    let column = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
+    let batch = RecordBatch::try_new(schema.clone(), vec![column, blob]).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "8")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_blob".to_string(),
+                "col_0".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_0").await,
+        (0..ROWS as i32).collect::<Vec<_>>()
+    );
+    let blob_batch = reopened
+        .scan()
+        .project(&["blob"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(blob_batch.num_rows(), ROWS);
+}
+
+#[tokio::test]
+async fn data_overlay_on_grouped_dataset_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let original = single_column_values(&dataset, "label_17").await;
+    let fragment_id = dataset.get_fragments()[0].id() as u64;
+    let field_id = dataset.schema().field("label_17").unwrap().id;
+
+    let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join("data")
+        .join("overlay.lance");
+    let object_writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_1::create_writer(
+        object_writer,
+        overlay_schema,
+        FileWriterOptions::default(),
+    )
+    .unwrap();
+    writer
+        .write_column(0, Arc::new(Int32Array::from(vec![999])) as ArrayRef)
+        .await
+        .unwrap();
+    let summary = writer.finish().await.unwrap();
+    let mut data_file =
+        DataFile::new_unstarted("overlay.lance".to_string(), ConcreteFileVersion::V2_1);
+    data_file.fields = vec![field_id].into();
+    data_file.column_indices = vec![0].into();
+    data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+
+    let overlaid = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::DataOverlay {
+            groups: vec![DataOverlayGroup {
+                fragment_id,
+                overlays: vec![DataOverlayFile {
+                    data_file,
+                    coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                    committed_version: 0,
+                }],
+            }],
+        },
+        Some(dataset.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!overlaid.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut expected = original;
+    expected[0] = 999;
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn update_on_grouped_dataset_keeps_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let original = single_column_values(&dataset, "label_17").await;
+    let expected = original
+        .iter()
+        .map(|value| value + 1000)
+        .collect::<Vec<_>>();
+
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("col_0 >= 0")
+        .unwrap()
+        .set("label_17", "label_17 + 1000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    let updated = Arc::try_unwrap(updated).unwrap_or_else(|dataset| dataset.as_ref().clone());
+    assert!(!updated.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(single_column_values(&reopened, "label_17").await, expected);
+}
+
+#[tokio::test]
+async fn stable_row_ids_group_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fields = (0..8)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let columns = (0..8)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|row| (column * 10 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "label_stable".to_string(),
+                "col_3".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.manifest().uses_stable_row_ids());
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&reopened, "label_stable").await
+    );
+}
+
+#[tokio::test]
+async fn manual_multifile_fragment_can_be_committed() {
+    use lance_file::versions::v2_1;
+    use lance_table::format::Fragment;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let full_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let mut columns = Vec::new();
+    for (idx, field) in full_schema.fields().iter().enumerate() {
+        let array: ArrayRef = match field.data_type() {
+            DataType::Int32 => Arc::new(Int32Array::from_iter_values([idx as i32])),
+            other => panic!("unexpected test column type {other:?}"),
+        };
+        columns.push(array);
+    }
+    let batch = RecordBatch::try_new(full_schema.clone(), columns).unwrap();
+
+    let mut files = Vec::new();
+    for (group_idx, reference) in dataset.manifest().column_manifests.iter().enumerate() {
+        let group_schema = dataset.schema().project_by_ids(&reference.field_ids, true);
+        let arrow_schema = Arc::new(ArrowSchema::from(&group_schema));
+        let arrays = reference
+            .field_ids
+            .iter()
+            .map(|field_id| {
+                let position = dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .position(|field| field.id == *field_id)
+                    .unwrap();
+                batch.column(position).clone()
+            })
+            .collect::<Vec<_>>();
+        let group_batch = RecordBatch::try_new(arrow_schema, arrays).unwrap();
+
+        let relative = format!("data/manual-group-{group_idx}.lance");
+        let path = dataset.table_state.base.clone().join(relative.as_str());
+        let object_writer = dataset
+            .table_state
+            .object_store
+            .create(&path)
+            .await
+            .unwrap();
+        let mut writer =
+            v2_1::create_writer(object_writer, group_schema, FileWriterOptions::default()).unwrap();
+        for (column_idx, array) in group_batch.columns().iter().enumerate() {
+            writer
+                .write_column(column_idx, array.clone())
+                .await
+                .unwrap();
+        }
+        let summary = writer.finish().await.unwrap();
+
+        let mut data_file = DataFile::new_unstarted(relative, ConcreteFileVersion::V2_1);
+        data_file.fields = reference.field_ids.clone().into();
+        data_file.column_indices = (0..reference.field_ids.len() as i32)
+            .collect::<Vec<_>>()
+            .into();
+        data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+        files.push(data_file);
+    }
+
+    let mut fragment = Fragment::new(0);
+    fragment.physical_rows = Some(1);
+    fragment.files = files;
+    let committed = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::Append {
+            fragments: vec![fragment],
+        },
+        Some(dataset.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!committed.manifest().column_manifests.is_empty());
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.count_rows(None).await.unwrap(),
+        ROWS * FRAGMENTS + 1
+    );
+}
+
+#[tokio::test]
+async fn legacy_v1_files_group_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fields = (0..8)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let columns = (0..8)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|row| (column * 10 + row) as i32),
+            )) as ArrayRef
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            max_rows_per_file: ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([("lance.column_groups.pack_size", "4")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("label_v1".to_string(), "col_3".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(
+        single_column_values(&reopened, "col_3").await,
+        single_column_values(&reopened, "label_v1").await
+    );
+}
+
+#[tokio::test]
+async fn grouped_root_refuses_plain_manifest_reader() {
+    // `read_manifest` must refuse a root that it cannot reassemble, rather than
+    // returning a manifest whose grouped files look absent.
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dataset = build(uri, true).await;
+    let location = dataset.manifest_location().clone();
+    let err = lance_table::io::manifest::read_manifest(
+        dataset.table_state.object_store.as_ref(),
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("column-group"),
+        "unexpected error: {err}"
+    );
+}
+
+/// A multi-group add-columns call writes each named group to its own base in
+/// one commit and leaves every pre-existing group object untouched.
+#[tokio::test]
+async fn add_columns_creates_multiple_groups_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("multi-a".into()), false),
+                BasePath::new(2, base2_path, Some("multi-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let version_before = dataset.version_id();
+    let before = group_refs(&dataset);
+    let refs_before = dataset.manifest().column_manifests.clone();
+    let transforms = NewColumnTransform::SqlExpressions(vec![
+        ("tl_red".to_string(), "col_0".to_string()),
+        ("rain".to_string(), "col_1".to_string()),
+    ]);
+    dataset
+        .add_columns_with_group_specs(
+            transforms,
+            None,
+            None,
+            vec![
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "traffic_light".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["tl_red".to_string()],
+                    base_id: Some(1),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "weather".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["rain".to_string()],
+                    base_id: Some(2),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dataset.version_id(),
+        version_before + 1,
+        "all groups must land in one atomic commit"
+    );
+    let after = group_refs(&dataset);
+    assert_eq!(after.len(), before.len() + 2);
+    let after_map: std::collections::HashMap<u32, (Vec<i32>, String)> = after
+        .iter()
+        .map(|(id, fields, path)| (*id, (fields.clone(), path.clone())))
+        .collect();
+    for (id, fields, path) in &before {
+        let (new_fields, new_path) = after_map.get(id).unwrap();
+        assert_eq!(fields, new_fields, "existing group {id} changed fields");
+        assert_eq!(path, new_path, "existing group {id} changed object");
+    }
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "the new groups carry no indices yet"
+    );
+
+    let reference_for = |name: &str| {
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| {
+                reference.field_ids.iter().any(|id| {
+                    dataset
+                        .schema()
+                        .field_by_id(*id)
+                        .is_some_and(|field| field.name == name)
+                })
+            })
+            .unwrap()
+            .clone()
+    };
+    for (name, expected_base) in [("tl_red", 1), ("rain", 2)] {
+        let reference = reference_for(name);
+        assert_eq!(reference.base_id, Some(expected_base), "{name} base");
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
+            &dataset.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert_eq!(group.fragments.len(), 2);
+        for fragment in &group.fragments {
+            assert_eq!(
+                fragment.files.len(),
+                1,
+                "each group gets one file per fragment"
+            );
+            assert!(
+                fragment
+                    .files
+                    .iter()
+                    .all(|file| file.base_id == Some(expected_base)),
+                "{name} files must live on base {expected_base}"
+            );
+        }
+    }
+    assert_eq!(
+        refs_before.len() + 2,
+        dataset.manifest().column_manifests.len()
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "rain"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+/// The per-ref index hint lets commit bookkeeping skip group manifests that
+/// cannot own index metadata. Delete those objects outright: the lookup must
+/// not try to open them.
+#[tokio::test]
+async fn group_index_hint_skips_unindexed_group_manifest_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(!dataset.manifest().column_manifests.is_empty());
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| reference.has_indices == Some(false)),
+        "an index-free grouped dataset must mark every group as index-free"
+    );
+
+    for reference in dataset.manifest().column_manifests.clone() {
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
+            &dataset.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        store.as_ref().delete(&path).await.unwrap();
+    }
+
+    let previous = crate::dataset::read_group_indices_for_commit(
+        dataset.table_state.object_store.as_ref(),
+        &dataset.table_state.base,
+        dataset.manifest(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        previous.is_empty(),
+        "the commit path must not read groups that the hint says are index-free"
+    );
+    assert!(
+        dataset.load_indices().await.unwrap().is_empty(),
+        "index listing must also skip index-free group manifests"
+    );
+}
+
+/// Vector indexes use the same writer target as scalar indexes and can now be
+/// built directly on a group's base without a staging copy under the root.
+#[tokio::test]
+async fn vector_index_can_be_direct_built_on_a_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..64))],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            column_groups: ColumnGroupMode::Fixed(1),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("vec-a".into()), false),
+                BasePath::new(2, base2_path, Some("vec-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let vector_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "vec",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            4,
+        ),
+        true,
+    )]));
+    let output_schema = vector_schema.clone();
+    let mapper = move |batch: &RecordBatch| {
+        let num_rows = batch.num_rows();
+        let values =
+            Float32Array::from_iter_values((0..num_rows * 4).map(|value| (value % 17) as f32));
+        let vector = FixedSizeListArray::try_new_from_values(values, 4)?;
+        Ok(RecordBatch::try_new(
+            output_schema.clone(),
+            vec![Arc::new(vector)],
+        )?)
+    };
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::BatchUDF(BatchUDF {
+                mapper: Box::new(mapper),
+                output_schema: vector_schema,
+                result_checkpoint: None,
+            }),
+            Some(vec!["id".to_string()]),
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "embedding".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["vec".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    let metadata = dataset
+        .create_index_on_base(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".to_string()),
+            &VectorIndexParams::ivf_flat(2, MetricType::L2),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.base_id, Some(2));
+    let root_index_dir = std::path::Path::new(uri)
+        .join("_indices")
+        .join(metadata.uuid.to_string());
+    assert!(
+        !root_index_dir.exists(),
+        "vector direct build must not stage index files under the dataset root"
+    );
+    let index_dir = base2.path().join(metadata.uuid.to_string());
+    assert!(
+        std::fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count()
+            > 0,
+        "vector index files should be written to base 2"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let loaded = reopened.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+}
+
+/// Appending with an omitted `base_id` must inherit the existing group's base
+/// rather than dropping the new file into the dataset root.
+#[tokio::test]
+async fn append_without_base_id_stays_on_the_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("append-a".into()), false),
+                BasePath::new(2, base2_path, Some("append-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_yellow".into(), "col_1".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::Append,
+                columns: vec!["tl_yellow".to_string()],
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reference = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                dataset
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_yellow")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(2));
+    let (store, path) = crate::dataset::group_manifest_location(
+        dataset.table_state.object_store.as_ref(),
+        &dataset.table_state.base,
+        &dataset.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert!(
+        group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id == Some(2)),
+        "all group files must remain on base 2"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let mut scan = reopened.scan();
+    scan.project(&["tl_red", "tl_yellow"]).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), 2);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
+}
+
+/// Once a dataset is open, its immutable group manifests are in the metadata
+/// cache. A later commit and index listing must reuse those cached manifests
+/// instead of re-downloading every indexed group object.
+#[tokio::test]
+async fn indexed_group_commit_reuses_metadata_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("cache-a".into()), false),
+                BasePath::new(2, base2_path, Some("cache-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    // A full open caches every immutable group manifest.
+    let mut cached = Dataset::open(uri).await.unwrap();
+    for reference in cached.manifest().column_manifests.clone() {
+        let (store, path) = crate::dataset::group_manifest_location(
+            cached.table_state.object_store.as_ref(),
+            &cached.table_state.base,
+            &cached.manifest.base_paths,
+            &reference,
+        )
+        .await
+        .unwrap();
+        store.as_ref().delete(&path).await.unwrap();
+    }
+
+    // Both the index listing and the next commit can still reach the indexed
+    // group through the cache. Removing the objects above makes any fallback
+    // read fail loudly.
+    cached.load_indices_by_name("tl_red_idx").await.unwrap();
+    cached
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("rain".into(), "col_1".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "weather".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["rain".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let loaded = cached.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_id, Some(2));
+    assert!(
+        filtered_rows(&cached, "tl_red = 0").await > 0,
+        "the cached group manifest must keep the index usable after commit"
+    );
+}
+
+#[tokio::test]
+async fn compact_preserves_groups_on_multiple_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let base1_path = format!("file://{}", base1.path().display());
+    let base2_path = format!("file://{}", base2.path().display());
+
+    let (schema, batches) = bench_batches(100, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(10),
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_path, Some("compact-a".into()), false),
+                BasePath::new(2, base2_path, Some("compact-b".into()), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (name, column, base_id) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(vec![(column.into(), "col_0".into())]),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: name.to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec![column.to_string()],
+                    base_id: Some(base_id),
+                },
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index_on_base(
+                &[column],
+                IndexType::BTree,
+                Some(format!("{column}_idx")),
+                &ScalarIndexParams::default(),
+                true,
+                base_id,
+            )
+            .await
+            .unwrap();
+    }
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 2 * ROWS,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (name, column, expected_base) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
+        let reference = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| {
+                reference.field_ids.iter().any(|id| {
+                    dataset
+                        .schema()
+                        .field_by_id(*id)
+                        .is_some_and(|field| field.name == column)
+                })
+            })
+            .unwrap();
+        assert_eq!(reference.base_id, Some(expected_base), "{name} moved base");
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
+            &dataset.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert!(
+            group
+                .fragments
+                .iter()
+                .flat_map(|fragment| fragment.files.iter())
+                .all(|file| file.base_id == Some(expected_base)),
+            "{name} data files left their base"
+        );
+    }
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened
+            .load_indices_by_name("tl_red_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .load_indices_by_name("rain_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+    assert!(filtered_rows(&reopened, "rain = 0").await > 0);
+}
+
+#[tokio::test]
+async fn sharded_schema_named_group_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_grouped(uri, 64, 4).await;
+    let version_before = dataset.version_id();
+
+    dataset
+        .update_config([("lance.column_groups.shard_schema", "true")])
+        .await
+        .unwrap();
+
+    let transforms = NewColumnTransform::SqlExpressions(
+        (0..16)
+            .map(|column| (format!("named_label_{column:02}"), "col_0".to_string()))
+            .collect(),
+    );
+    let columns: Vec<String> = (0..16)
+        .map(|column| format!("named_label_{column:02}"))
+        .collect();
+    dataset
+        .add_columns_with_groups(
+            transforms,
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "sharded_labels".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns,
+                base_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.version_id() > version_before);
+    assert!(reopened.list_column_groups().unwrap().iter().any(|group| {
+        group.name.as_deref() == Some("sharded_labels") && group.version.as_deref() == Some("v1")
+    }));
+    let expected = single_column_values(&reopened, "col_0").await;
+    for name in ["named_label_00", "named_label_15"] {
+        assert_eq!(single_column_values(&reopened, name).await, expected);
+    }
+    assert_eq!(single_column_values(&reopened, "col_0").await, expected);
+}
+
+// ---------------------------------------------------------------------------
+// MB-E15: 100-label historical ETL fixed fixture.
+//
+// The old table has two base columns and 100 label columns. A fixed seed
+// selects 10 labels for base A and 10 for base B; the remaining 80 are kept at
+// the root. To preserve the old schema order, all 100 labels are added in one
+// multi-group call, which requires assigning every new column to a group; the
+// 80 root labels therefore live in a named root group (`etl_unmigrated`). See
+// `design/column-group/historical-etl-fixture.md` for this assumption.
+// ---------------------------------------------------------------------------
+
+const ETL_LABELS: usize = 100;
+const ETL_LABELS_A: usize = 10;
+const ETL_LABELS_B: usize = 10;
+const ETL_FRAGMENTS: usize = 4;
+const ETL_ROWS: usize = 8;
+const ETL_GROUP_SEED: u64 = 2026_12_21;
+
+fn etl_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+    let mut fields = vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("asset_time", DataType::Int32, false),
+    ];
+    fields.extend(
+        (0..ETL_LABELS)
+            .map(|label| ArrowField::new(format!("label_{label:03}"), DataType::Int32, true)),
+    );
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let batches = (0..ETL_FRAGMENTS)
+        .map(|fragment| {
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(ETL_LABELS + 2);
+            let ids: Vec<i32> = (0..ETL_ROWS)
+                .map(|row| (fragment * ETL_ROWS + row) as i32)
+                .collect();
+            let asset_times: Vec<i32> = ids.iter().map(|id| 1_700_000_000 + *id).collect();
+            columns.push(Arc::new(Int32Array::from(ids)) as ArrayRef);
+            columns.push(Arc::new(Int32Array::from(asset_times)) as ArrayRef);
+            for label in 0..ETL_LABELS {
+                let values: Vec<i32> = (0..ETL_ROWS)
+                    .map(|row| (fragment * 10_000 + label * 37 + row * 3) as i32)
+                    .collect();
+                columns.push(Arc::new(Int32Array::from(values)) as ArrayRef);
+            }
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        })
+        .collect();
+    (schema, batches)
+}
+
+fn etl_group_selection() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut indices: Vec<usize> = (0..ETL_LABELS).collect();
+    let mut rng = StdRng::seed_from_u64(ETL_GROUP_SEED);
+    indices.shuffle(&mut rng);
+    let names = |slice: &[usize]| {
+        slice
+            .iter()
+            .map(|index| format!("label_{index:03}"))
+            .collect::<Vec<_>>()
+    };
+    (
+        names(&indices[..ETL_LABELS_A]),
+        names(&indices[ETL_LABELS_A..ETL_LABELS_A + ETL_LABELS_B]),
+        names(&indices[ETL_LABELS_A + ETL_LABELS_B..]),
+    )
+}
+
+#[tokio::test]
+async fn mb_e15_historical_etl_100_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_uri = dir.path().join("source.lance");
+    let target_uri = dir.path().join("target.lance");
+    let source_uri = source_uri.to_str().unwrap();
+    let target_uri = target_uri.to_str().unwrap();
+
+    let (a_names, b_names, control_names) = etl_group_selection();
+    assert_eq!(
+        etl_group_selection(),
+        (a_names.clone(), b_names.clone(), control_names.clone()),
+        "the fixed seed must reproduce the same group mapping"
+    );
+    assert_eq!(a_names.len(), ETL_LABELS_A);
+    assert_eq!(b_names.len(), ETL_LABELS_B);
+    assert_eq!(
+        control_names.len(),
+        ETL_LABELS - ETL_LABELS_A - ETL_LABELS_B
+    );
+    let selected: HashSet<&String> = a_names
+        .iter()
+        .chain(&b_names)
+        .chain(&control_names)
+        .collect();
+    assert_eq!(selected.len(), ETL_LABELS, "group mapping must be disjoint");
+    println!(
+        "MB_E15_MAPPING seed={ETL_GROUP_SEED} bucket_a={a_names:?} bucket_b={b_names:?} \
+         root_control={} columns",
+        control_names.len()
+    );
+
+    let (schema, batches) = etl_batches();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let source = Dataset::write(
+        reader,
+        source_uri,
+        Some(WriteParams {
+            max_rows_per_file: ETL_ROWS,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source_before = source.scan().try_into_batch().await.unwrap();
+    let source_version = source.version_id();
+    assert_eq!(source_before.num_columns(), ETL_LABELS + 2);
+    assert_eq!(source_before.num_rows(), ETL_FRAGMENTS * ETL_ROWS);
+
+    let bases_are_local = std::env::var("LANCE_OSS_BASE_1").is_err();
+    let base_a_env = std::env::var("LANCE_OSS_BASE_1").ok();
+    let base_b_env = std::env::var("LANCE_OSS_BASE_2").ok();
+    let local_base_a = base_a_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let local_base_b = base_b_env.is_none().then(|| tempfile::tempdir().unwrap());
+    let base_a_path = base_a_env
+        .unwrap_or_else(|| format!("file://{}", local_base_a.as_ref().unwrap().path().display()));
+    let base_b_path = base_b_env
+        .unwrap_or_else(|| format!("file://{}", local_base_b.as_ref().unwrap().path().display()));
+
+    let base_names = ["id", "asset_time"];
+    let base_batches = source
+        .scan()
+        .project(&base_names)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let base_schema = base_batches[0].schema();
+    let base_reader = RecordBatchIterator::new(base_batches.into_iter().map(Ok), base_schema);
+    let mut target = Dataset::write(
+        base_reader,
+        target_uri,
+        Some(WriteParams {
+            max_rows_per_file: ETL_ROWS,
+            column_groups: ColumnGroupMode::Fixed(2),
+            initial_bases: Some(vec![
+                BasePath::new(1, base_a_path, Some("etl-a".into()), false),
+                BasePath::new(2, base_b_path, Some("etl-b".into()), false),
+            ]),
+            base_store_params: oss_base_store_params(),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let target_base_version = target.version_id();
+    assert_eq!(target.schema().fields.len(), 2);
+
+    let all_label_names: Vec<String> = (0..ETL_LABELS)
+        .map(|label| format!("label_{label:03}"))
+        .collect();
+    let label_refs: Vec<&str> = all_label_names.iter().map(String::as_str).collect();
+    let label_batches = source
+        .scan()
+        .project(&label_refs)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let label_schema = label_batches[0].schema();
+    let label_reader = RecordBatchIterator::new(label_batches.into_iter().map(Ok), label_schema);
+    target
+        .add_columns_with_group_specs(
+            NewColumnTransform::Reader(Box::new(label_reader)),
+            None,
+            None,
+            vec![
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_bucket_a".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: a_names.clone(),
+                    base_id: Some(1),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_bucket_b".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: b_names.clone(),
+                    base_id: Some(2),
+                },
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "etl_unmigrated".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: control_names.clone(),
+                    base_id: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let target_labels_version = target.version_id();
+
+    let source_arrow = ArrowSchema::from(source.schema());
+    let target_arrow = ArrowSchema::from(target.schema());
+    let schema_shape = |schema: &ArrowSchema| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        schema_shape(&target_arrow),
+        schema_shape(&source_arrow),
+        "the target must keep all 102 columns in source order"
+    );
+
+    let index_a_column = a_names[0].clone();
+    let index_b_column = b_names[0].clone();
+    target
+        .create_index_on_base(
+            &[index_a_column.as_str()],
+            IndexType::BTree,
+            Some("etl_a_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            1,
+        )
+        .await
+        .unwrap();
+    target
+        .create_index_on_base(
+            &[index_b_column.as_str()],
+            IndexType::BTree,
+            Some("etl_b_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
+        .await
+        .unwrap();
+
+    let reopened = open_oss_authorized(target_uri).await.unwrap();
+    let listed = reopened.list_column_groups().unwrap();
+    let find_group = |name: &str| {
+        listed
+            .iter()
+            .find(|group| group.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing group {name}"))
+    };
+    for (name, expected_base, expected_fields) in [
+        ("etl_bucket_a", Some(1u32), &a_names),
+        ("etl_bucket_b", Some(2u32), &b_names),
+        ("etl_unmigrated", None, &control_names),
+    ] {
+        let info = find_group(name);
+        assert_eq!(info.base_id, expected_base, "{name} base_id");
+        let mut actual = info.field_names.clone();
+        let mut expected = expected_fields.clone();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{name} fields");
+        let reference = reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == info.group_id)
+            .unwrap();
+        assert_eq!(reference.base_id, expected_base);
+        let (store, path) = crate::dataset::group_manifest_location(
+            reopened.table_state.object_store.as_ref(),
+            &reopened.table_state.base,
+            &reopened.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        let bases: Vec<Option<u32>> = group
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| file.base_id))
+            .collect();
+        assert!(!bases.is_empty(), "{name} should have data files");
+        assert!(
+            bases.iter().all(|base| *base == expected_base),
+            "{name} files on unexpected bases: {bases:?}"
+        );
+    }
+    assert_eq!(
+        listed.iter().filter(|group| group.name.is_none()).count(),
+        1,
+        "the base table's anonymous column group should remain"
+    );
+
+    for (group_name, index_name, expected_base) in [
+        ("etl_bucket_a", "etl_a_idx", 1u32),
+        ("etl_bucket_b", "etl_b_idx", 2u32),
+    ] {
+        let info = find_group(group_name);
+        let reference = reopened
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == info.group_id)
+            .unwrap();
+        assert_eq!(reference.has_indices, Some(true));
+        let (store, path) = crate::dataset::group_manifest_location(
+            reopened.table_state.object_store.as_ref(),
+            &reopened.table_state.base,
+            &reopened.manifest.base_paths,
+            reference,
+        )
+        .await
+        .unwrap();
+        let group = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert_eq!(group.indices.len(), 1, "{group_name} index count");
+        assert_eq!(group.indices[0].name, index_name);
+        assert_eq!(group.indices[0].base_id, Some(expected_base));
+        let loaded = reopened.load_indices_by_name(index_name).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].base_id, Some(expected_base));
+        assert!(
+            !base_index_dir_entries(&reopened, expected_base)
+                .await
+                .is_empty(),
+            "base {expected_base} should hold index files"
+        );
+    }
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices
+            .iter()
+            .all(|index| index.name != "etl_a_idx" && index.name != "etl_b_idx"),
+        "group-owned indices must not be duplicated in the root index section"
+    );
+    assert_eq!(reopened.describe_indices(None).await.unwrap().len(), 2);
+
+    let target_batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(target_batch.num_columns(), source_before.num_columns());
+    assert_eq!(target_batch.num_rows(), source_before.num_rows());
+    for (column, field) in target_arrow.fields().iter().enumerate() {
+        assert_eq!(
+            target_batch.column(column).as_ref(),
+            source_before.column_by_name(field.name()).unwrap().as_ref(),
+            "column {} must match the old table",
+            field.name()
+        );
+    }
+
+    let projection = [
+        a_names[0].as_str(),
+        b_names[0].as_str(),
+        control_names[0].as_str(),
+    ];
+    let projected = reopened
+        .scan()
+        .project(&projection)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    for (column, name) in projection.iter().enumerate() {
+        assert_eq!(
+            projected.column(column).as_ref(),
+            source_before.column_by_name(name).unwrap().as_ref(),
+            "projection of {name}"
+        );
+    }
+
+    for (index_name, column_name) in [
+        ("etl_a_idx", &index_a_column),
+        ("etl_b_idx", &index_b_column),
+    ] {
+        let first_value = source_before
+            .column_by_name(column_name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0);
+        assert!(
+            filtered_rows(&reopened, &format!("{column_name} = {first_value}")).await > 0,
+            "{index_name} should serve the filter query"
+        );
+    }
+
+    let source_after = Dataset::open(source_uri).await.unwrap();
+    assert_eq!(source_after.version_id(), source_version);
+    let source_after_batch = source_after.scan().try_into_batch().await.unwrap();
+    for (column, field) in source_arrow.fields().iter().enumerate() {
+        assert_eq!(
+            source_after_batch.column(column).as_ref(),
+            source_before.column_by_name(field.name()).unwrap().as_ref(),
+            "old table must stay unchanged"
+        );
+    }
+
+    let base_old = reopened
+        .checkout_version(target_base_version)
+        .await
+        .unwrap();
+    assert_eq!(base_old.schema().fields.len(), 2);
+    assert_eq!(
+        base_old.scan().try_into_batch().await.unwrap().num_rows(),
+        ETL_FRAGMENTS * ETL_ROWS
+    );
+    let labels_old = reopened
+        .checkout_version(target_labels_version)
+        .await
+        .unwrap();
+    assert_eq!(labels_old.schema().fields.len(), ETL_LABELS + 2);
+    assert!(
+        labels_old.describe_indices(None).await.unwrap().is_empty(),
+        "the pre-index version must not have indexes"
+    );
+    assert_eq!(
+        labels_old.scan().try_into_batch().await.unwrap().num_rows(),
+        ETL_FRAGMENTS * ETL_ROWS
+    );
+
+    if bases_are_local {
+        for (local_base, label) in [
+            (local_base_a.as_ref().unwrap(), "base A"),
+            (local_base_b.as_ref().unwrap(), "base B"),
+        ] {
+            let (objects, bytes) = local_object_audit(local_base.path());
+            assert!(
+                objects > 0 && bytes > 0,
+                "{label} must hold physical objects"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_index_builder_base_id_routes_to_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base_dir = tempfile::tempdir().unwrap();
+    let base_path = format!("file://{}", base_dir.path().display());
+    let (schema, batches) = bench_batches(16, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                base_path,
+                Some("builder-base".into()),
+                false,
+            )]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .create_index_builder(&["tl_red"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("tl_red_idx".to_string())
+        .replace(true)
+        .base_id(Some(1))
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(1));
+    assert_eq!(reference.has_indices, Some(true));
+    let (store, path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group.indices.len(), 1);
+    assert_eq!(group.indices[0].name, "tl_red_idx");
+    assert_eq!(group.indices[0].base_id, Some(1));
+    assert!(!base_index_dir_entries(&reopened, 1).await.is_empty());
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(root_indices.iter().all(|index| index.name != "tl_red_idx"));
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+}

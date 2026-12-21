@@ -88,6 +88,8 @@ public class WriteDatasetBuilder {
   private Optional<List<String>> targetBases = Optional.empty();
   private Optional<Boolean> allowExternalBlobOutsideBases = Optional.empty();
   private Optional<Long> blobPackFileSizeThreshold = Optional.empty();
+  private Optional<ColumnGroupMode> columnGroups = Optional.empty();
+  private Optional<Boolean> regroupColumnGroups = Optional.empty();
   private Session session;
 
   /** Creates a new builder instance. Package-private, use Dataset.write() instead. */
@@ -379,6 +381,33 @@ public class WriteDatasetBuilder {
   }
 
   /**
+   * Sets the column-group layout for a CREATE write.
+   *
+   * <p>For example, {@code columnGroups(ColumnGroupMode.fixed(8))} creates a grouped dataset whose
+   * initial write is split into groups of eight top-level columns. The mode is ignored for APPEND
+   * and OVERWRITE; use {@link #regroupColumnGroups(boolean)} to re-apply an existing layout.
+   *
+   * @param columnGroups column-group mode
+   * @return this builder instance
+   */
+  public WriteDatasetBuilder columnGroups(ColumnGroupMode columnGroups) {
+    this.columnGroups =
+        Optional.of(Preconditions.checkNotNull(columnGroups, "columnGroups must not be null"));
+    return this;
+  }
+
+  /**
+   * Sets whether to regroup newly written fragments after an append or overwrite.
+   *
+   * @param regroupColumnGroups whether to run the regroup pass
+   * @return this builder instance
+   */
+  public WriteDatasetBuilder regroupColumnGroups(boolean regroupColumnGroups) {
+    this.regroupColumnGroups = Optional.of(regroupColumnGroups);
+    return this;
+  }
+
+  /**
    * Sets the session to share caches with other datasets.
    *
    * <p>Note: For write operations, the session is currently not used during the write itself, but
@@ -533,6 +562,8 @@ public class WriteDatasetBuilder {
     targetBases.ifPresent(paramsBuilder::withTargetBases);
     allowExternalBlobOutsideBases.ifPresent(paramsBuilder::withAllowExternalBlobOutsideBases);
     blobPackFileSizeThreshold.ifPresent(paramsBuilder::withBlobPackFileSizeThreshold);
+    columnGroups.ifPresent(paramsBuilder::withColumnGroups);
+    regroupColumnGroups.ifPresent(paramsBuilder::withRegroupColumnGroups);
 
     WriteParams params = paramsBuilder.build();
 
@@ -577,6 +608,8 @@ public class WriteDatasetBuilder {
     targetBases.ifPresent(paramsBuilder::withTargetBases);
     allowExternalBlobOutsideBases.ifPresent(paramsBuilder::withAllowExternalBlobOutsideBases);
     blobPackFileSizeThreshold.ifPresent(paramsBuilder::withBlobPackFileSizeThreshold);
+    columnGroups.ifPresent(paramsBuilder::withColumnGroups);
+    regroupColumnGroups.ifPresent(paramsBuilder::withRegroupColumnGroups);
 
     WriteParams params = paramsBuilder.build();
 

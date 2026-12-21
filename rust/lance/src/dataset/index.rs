@@ -389,7 +389,6 @@ pub trait LanceIndexStoreExt {
     where
         Self: Sized;
 
-    /// Open an index store for an existing index (might be relative or absolute)
     async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self>
     where
         Self: Sized;
@@ -406,14 +405,21 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
 #[async_trait]
 impl LanceIndexStoreExt for LanceIndexStore {
     fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let (object_store, index_dir) = if let Some((_, store, dir)) = &dataset.index_write_target {
+            (store.clone(), dir.clone().join(uuid.to_string()))
+        } else {
+            (
+                dataset.table_state.object_store.clone(),
+                dataset.indices_dir().join(uuid.to_string()),
+            )
+        };
         let cache = dataset
             .table_state
             .metadata_cache
             .file_metadata_cache(&index_dir);
         let format_version = dataset_format_version(dataset);
         Ok(Self::with_format_version(
-            dataset.table_state.object_store.clone(),
+            object_store,
             index_dir,
             Arc::new(cache),
             format_version,

@@ -51,8 +51,8 @@ use lance::dataset::scanner::{
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
-    ColumnAlteration, MissingRowPolicy, ProjectionRequest, TakeBuilder,
-    validate_dataset_root_for_drop,
+    ColumnAlteration, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode, MissingRowPolicy,
+    ProjectionRequest, TakeBuilder, validate_dataset_root_for_drop,
 };
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
 use lance::dataset::{
@@ -480,6 +480,7 @@ fn expire_versions_plan(plan: lance::dataset::expire::ExpireVersionsPlan) -> Exp
 fn cleanup_file_kind(kind: CleanupFileKind) -> &'static str {
     match kind {
         CleanupFileKind::Manifest => "manifest",
+        CleanupFileKind::GroupManifest => "column_manifest",
         CleanupFileKind::Data => "data",
         CleanupFileKind::Transaction => "transaction",
         CleanupFileKind::Index => "index",
@@ -1399,7 +1400,12 @@ impl Dataset {
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
-        let manifest_bytes = self.ds.manifest().serialized();
+        // This is the in-memory, fully reassembled manifest. Its group refs are
+        // a storage detail; the receiver rebuilds from bytes and cannot resolve
+        // them, so strip both the refs and the feature flag. The files are all
+        // present in `fragments`, so the round-trip stays complete.
+        let manifest = self.ds.manifest().without_column_groups();
+        let manifest_bytes = manifest.serialized();
         PyBytes::new(py, &manifest_bytes).into()
     }
 
@@ -3135,7 +3141,7 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None, base_id = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -3147,6 +3153,7 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
         commit_message: Option<String>,
+        base_id: Option<u32>,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3360,7 +3367,8 @@ impl Dataset {
         let mut builder = new_self
             .create_index_builder(&columns, idx_type, params.as_ref())
             .replace(replace)
-            .train(train);
+            .train(train)
+            .base_id(base_id);
         if let Some(name) = name {
             builder = builder.name(name);
         }
@@ -4091,6 +4099,211 @@ impl Dataset {
         self.ds = Arc::new(new_self);
 
         Ok(())
+    }
+
+    /// Add new columns read from an Arrow stream and place them in a
+    /// business-named column group.
+    #[pyo3(signature = (reader, group_name, group_version, mode, columns = None, base_id = None, batch_size = None))]
+    fn add_columns_from_reader_with_groups(
+        &mut self,
+        reader: &Bound<'_, PyAny>,
+        group_name: String,
+        group_version: String,
+        mode: &str,
+        columns: Option<Vec<String>>,
+        base_id: Option<u32>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let transforms = NewColumnTransform::Reader(Box::new(batches));
+        let column_group = column_group_spec(group_name, group_version, mode, columns, base_id)?;
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_groups(transforms, None, batch_size, column_group)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
+    /// Add new columns and place them in a business-named column group.
+    #[pyo3(signature = (transforms, group_name, group_version, mode, columns = None, base_id = None, read_columns = None, batch_size = None))]
+    fn add_columns_with_groups(
+        &mut self,
+        py: Python<'_>,
+        transforms: &Bound<'_, PyAny>,
+        group_name: String,
+        group_version: String,
+        mode: &str,
+        columns: Option<Vec<String>>,
+        base_id: Option<u32>,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let transforms = transforms_from_python(py, transforms)?;
+        let column_group = column_group_spec(group_name, group_version, mode, columns, base_id)?;
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_groups(transforms, read_columns, batch_size, column_group)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
+    /// Add new columns read from an Arrow stream into several business-named
+    /// column groups in one commit.
+    #[pyo3(signature = (reader, group_specs, batch_size = None))]
+    fn add_columns_from_reader_with_group_specs(
+        &mut self,
+        reader: &Bound<'_, PyAny>,
+        group_specs: &Bound<'_, PyAny>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let transforms = NewColumnTransform::Reader(Box::new(batches));
+        let group_specs = column_group_specs_from_python(group_specs)?;
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_group_specs(transforms, None, batch_size, group_specs)
+                    .await?;
+                Ok(new_self)
+            })?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
+    /// Add new columns into several business-named column groups in one commit.
+    #[pyo3(signature = (transforms, group_specs, read_columns = None, batch_size = None))]
+    fn add_columns_with_group_specs(
+        &mut self,
+        py: Python<'_>,
+        transforms: &Bound<'_, PyAny>,
+        group_specs: &Bound<'_, PyAny>,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+    ) -> PyResult<()> {
+        let transforms = transforms_from_python(py, transforms)?;
+        let group_specs = column_group_specs_from_python(group_specs)?;
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .add_columns_with_group_specs(transforms, read_columns, batch_size, group_specs)
+                    .await?;
+                Ok(new_self)
+            })?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+
+        Ok(())
+    }
+
+    /// List persisted column groups with their business names when present.
+    fn list_column_groups(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let groups = self
+            .ds
+            .list_column_groups()
+            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+        groups
+            .into_iter()
+            .map(|group| {
+                let dict = PyDict::new(py);
+                dict.set_item("name", group.name)?;
+                dict.set_item("version", group.version)?;
+                dict.set_item("base_id", group.base_id)?;
+                dict.set_item("group_id", group.group_id)?;
+                dict.set_item("field_ids", group.field_ids)?;
+                dict.set_item("field_names", group.field_names)?;
+                dict.set_item("manifest_path", group.manifest_path)?;
+                dict.set_item("manifest_size", group.manifest_size)?;
+                Ok(dict.into_any().unbind())
+            })
+            .collect()
+    }
+
+    /// Drop every field of a business-named column group.
+    fn drop_column_group(&mut self, name: String, version: String) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self.drop_column_group(&name, &version).await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Name an anonymous group without moving its data.
+    fn name_column_group(&mut self, group_id: u32, name: String, version: String) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .name_column_group(group_id, &name, &version)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Copy an existing group's data files to another registered base.
+    fn move_column_group(
+        &mut self,
+        name: String,
+        version: String,
+        target_base: u32,
+    ) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        let new_self = rt()
+            .spawn(None, async move {
+                new_self
+                    .move_column_group(&name, &version, target_base)
+                    .await?;
+                Ok(new_self)
+            })?
+            .io_or_commit_conflict_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Rewrite fragments that span column groups into one file per group.
+    ///
+    /// Returns `None` when the layout is already group-aligned, otherwise the
+    /// fragment and file counts of the rewrite.
+    fn regroup_column_groups(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let mut new_self = self.ds.as_ref().clone();
+        let metrics = rt()
+            .block_on(None, new_self.regroup_column_groups())?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        match metrics {
+            Some(metrics) => {
+                let dict = PyDict::new(py);
+                dict.set_item("fragments", metrics.fragments)?;
+                dict.set_item("files_added", metrics.files_added)?;
+                dict.set_item("files_removed", metrics.files_removed)?;
+                Ok(Some(dict.into_any().unbind()))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Add NULL columns with only ArrowSchema.
@@ -5820,6 +6033,17 @@ fn parse_missing_row_policy(missing_row_policy: &str) -> PyResult<MissingRowPoli
     }
 }
 
+fn parse_column_group_write_mode(mode: &str) -> PyResult<ColumnGroupWriteMode> {
+    match mode {
+        "new_generation" | "new" => Ok(ColumnGroupWriteMode::NewGeneration),
+        "append" => Ok(ColumnGroupWriteMode::Append),
+        "ensure" => Ok(ColumnGroupWriteMode::Ensure),
+        other => Err(PyValueError::new_err(format!(
+            "unknown column group mode `{other}`; expected new_generation, append, or ensure"
+        ))),
+    }
+}
+
 fn build_take_projection(
     schema: &lance_core::datatypes::Schema,
     columns: Option<Vec<String>>,
@@ -5859,6 +6083,51 @@ fn execute_take_builder<'py>(
     };
 
     batch.to_pyarrow(py)
+}
+
+fn column_group_spec(
+    group_name: String,
+    group_version: String,
+    mode: &str,
+    columns: Option<Vec<String>>,
+    base_id: Option<u32>,
+) -> PyResult<ColumnGroupSpec> {
+    Ok(ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: group_name,
+            version: group_version,
+        },
+        mode: parse_column_group_write_mode(mode)?,
+        columns: columns.unwrap_or_default(),
+        base_id,
+    })
+}
+
+fn column_group_specs_from_python(specs: &Bound<'_, PyAny>) -> PyResult<Vec<ColumnGroupSpec>> {
+    let mut result = Vec::new();
+    for item in specs.try_iter()? {
+        let item = item?;
+        let dict = item.cast::<PyDict>().map_err(|_| {
+            PyTypeError::new_err("group_specs entries must be ColumnGroupSpec objects or mappings")
+        })?;
+        let name = get_dict_opt::<String>(dict, "name")?
+            .ok_or_else(|| PyValueError::new_err("each column group spec must include `name`"))?;
+        let version = get_dict_opt::<String>(dict, "version")?.ok_or_else(|| {
+            PyValueError::new_err("each column group spec must include `version`")
+        })?;
+        let mode = get_dict_opt::<String>(dict, "mode")?.unwrap_or_else(|| "ensure".to_string());
+        let columns = get_dict_opt::<Vec<String>>(dict, "columns")?.ok_or_else(|| {
+            PyValueError::new_err("each column group spec must include `columns`")
+        })?;
+        let base_id = get_dict_opt::<u32>(dict, "base_id")?;
+        result.push(ColumnGroupSpec {
+            key: ColumnGroupKey { name, version },
+            mode: parse_column_group_write_mode(&mode)?,
+            columns,
+            base_id,
+        });
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

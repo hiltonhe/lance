@@ -42,7 +42,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_root;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
@@ -75,12 +75,14 @@ mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
+pub mod lazy;
 pub mod mem_wal;
 mod merge_join;
 mod metadata;
 pub mod optimize;
 pub(crate) mod overlay;
 pub mod progress;
+pub mod projected;
 pub use lance_table_runtime::refs;
 pub mod retrieval;
 pub mod rowids;
@@ -163,9 +165,12 @@ use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 pub use lance_table_runtime::MissingRowPolicy;
+pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
+pub use projected::ProjectedDataset;
 pub use schema_evolution::{
-    BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
+    BatchInfo, BatchUDF, ColumnAlteration, ColumnGroupInfo, ColumnGroupKey, ColumnGroupSpec,
+    ColumnGroupWriteMode, NewColumnTransform, UDFCheckpointStore,
 };
 pub use take::TakeBuilder;
 pub use update_join_options::{UpdateJoinOptions, UpdateJoinStrategy};
@@ -180,9 +185,9 @@ pub use write::merge_insert::{
 pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
 #[allow(deprecated)]
 pub use write::{
-    AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    AutoCleanupParams, ColumnGroupMode, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder,
+    DeleteResult, ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -291,6 +296,10 @@ pub struct Dataset {
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
     pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
+    /// When set, index builders write their files to this base instead of the
+    /// primary `_indices` directory. Used by the direct `create_index_on_base`
+    /// path; data reads still use the dataset's normal stores.
+    pub(crate) index_write_target: Option<(u32, Arc<ObjectStore>, Path)>,
 }
 
 impl<'a> From<&'a Dataset> for TableView<'a> {
@@ -600,6 +609,7 @@ impl Dataset {
             fts_coverage_withdrawals: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
+            index_write_target: None,
         }
     }
 
@@ -707,6 +717,22 @@ impl Dataset {
     /// # Ok(())
     /// # }
     /// ```
+    /// Branch and shallow-clone create a new dataset base; the immutable group
+    /// objects live under the source base, so copying the refs would leave the
+    /// new dataset pointing at objects outside its own root. Refuse for now
+    /// rather than create a dataset that fails on open.
+    fn refuse_column_group_copy(&self, operation: &str) -> Result<()> {
+        if !self.manifest.column_manifests.is_empty() {
+            return Err(Error::not_supported_source(
+                format!(
+                    "{operation} of a dataset with column-group manifests is not supported yet"
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn create_branch(
         &mut self,
         branch: &str,
@@ -726,6 +752,7 @@ impl Dataset {
         store_params: Option<ObjectStoreParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("branch")?;
         let reservation = self
             .table_view()
             .reserve_branch_with_metadata(branch, version, metadata)
@@ -764,6 +791,7 @@ impl Dataset {
         branch: &str,
         version: impl Into<refs::Ref>,
     ) -> Result<BranchReservation> {
+        self.refuse_column_group_copy("branch")?;
         self.table_view().reserve_branch(branch, version).await
     }
 
@@ -786,6 +814,7 @@ impl Dataset {
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("branch")?;
         let branch_location = self
             .branch_location()
             .find_branch(Some(reservation.branch()))?;
@@ -843,10 +872,29 @@ impl Dataset {
     pub(crate) async fn load_manifest(
         object_store: &ObjectStore,
         manifest_location: &ManifestLocation,
+        base: &Path,
         uri: &str,
         session: &Session,
     ) -> Result<Manifest> {
-        Table::load_manifest(object_store, manifest_location, uri, &session.table_session).await
+        Table::load_manifest(
+            object_store,
+            manifest_location,
+            base,
+            uri,
+            &session.table_session,
+        )
+        .await
+    }
+
+    /// Reassemble a projection from this root-only manifest.
+    ///
+    /// Used by [`crate::LazyDataset`]: the root is already in memory, so this
+    /// loads only the groups that intersect `columns`.
+    pub(crate) async fn load_projected_manifest(&self, columns: &[String]) -> Result<Manifest> {
+        self.table_view()
+            .to_table()
+            .load_projected_manifest(columns)
+            .await
     }
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
@@ -865,8 +913,26 @@ impl Dataset {
         if let Some(params) = &params {
             builder = builder.with_params(params);
         }
-        Box::pin(builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>))
-            .await
+        let mut dataset = Box::pin(
+            builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
+        )
+        .await?;
+        // Asking for column groups at creation also applies the width to the
+        // initial all-column files, so the table starts with real per-group
+        // files instead of one anchored group. The explicit
+        // `regroup_column_groups` flag still works on its own.
+        let apply_column_groups = params.as_ref().is_some_and(|params| {
+            params.regroup_column_groups
+                || (matches!(params.mode, WriteMode::Create)
+                    && !matches!(
+                        params.column_groups,
+                        crate::dataset::ColumnGroupMode::Disabled
+                    ))
+        });
+        if apply_column_groups {
+            crate::dataset::optimize::regroup_columns(&mut dataset).await?;
+        }
+        Ok(dataset)
     }
 
     /// Write into a namespace client-managed table with automatic credential vending.
@@ -1096,7 +1162,35 @@ impl Dataset {
 
         *self = new_dataset;
 
+        if write_params.regroup_column_groups {
+            crate::dataset::optimize::regroup_columns(self).await?;
+        }
+
         Ok(())
+    }
+
+    /// Rewrite this dataset's cross-group data files into per-column-group
+    /// files.
+    ///
+    /// This is a no-op for a dataset without column groups, or when every
+    /// fragment already has per-group files. It uses the repack task, so rows
+    /// do not move and fragment ids, row addresses, deletions, overlays and
+    /// index coverage are preserved. See
+    /// [`crate::dataset::optimize::regroup_columns`] for the standalone form.
+    pub async fn regroup_column_groups(
+        &mut self,
+    ) -> Result<Option<crate::dataset::optimize::RegroupMetrics>> {
+        crate::dataset::optimize::regroup_columns(self).await
+    }
+
+    /// Open a lazy, read-only view of a dataset.
+    ///
+    /// Unlike [`Dataset::open`], this reads only the root manifest; each scan
+    /// loads the column groups its projection needs. Use it for wide tables
+    /// where a process opens more tables than it scans, or where only a few
+    /// columns are read per scan.
+    pub async fn open_lazy(uri: &str) -> Result<crate::dataset::LazyDataset> {
+        crate::dataset::LazyDataset::open(uri).await
     }
 
     /// Get the fully qualified URI of this dataset.
@@ -2476,6 +2570,30 @@ impl Dataset {
         self.table_state.indices_dir()
     }
 
+    /// Resolve the object store and directory for a newly built index.
+    ///
+    /// `create_index_on_base` temporarily installs an index write target so all
+    /// index formats, including vector indexes, can write directly to the
+    /// target base instead of staging under the dataset root.
+    pub(crate) fn new_index_location(
+        &self,
+        uuid: impl std::borrow::Borrow<Uuid>,
+    ) -> (Arc<ObjectStore>, Path) {
+        let uuid = uuid.borrow();
+        match self.index_write_target.as_ref() {
+            Some((_, store, dir)) => (store.clone(), dir.clone().join(uuid.to_string())),
+            None => (
+                self.table_state.object_store.clone(),
+                self.indices_dir().join(uuid.to_string()),
+            ),
+        }
+    }
+
+    /// Directory for a newly built index, honoring the temporary write target.
+    pub(crate) fn new_index_dir(&self, uuid: impl std::borrow::Borrow<Uuid>) -> Path {
+        self.new_index_location(uuid).1
+    }
+
     pub fn transactions_dir(&self) -> Path {
         self.table_state.transactions_dir()
     }
@@ -2814,9 +2932,29 @@ impl Dataset {
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
     }
 
+    /// Get the indices directory for a registered base.
+    pub(crate) fn index_dir_for_base(&self, base_id: Option<u32>) -> Result<Path> {
+        match base_id {
+            Some(base_id) => {
+                let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
+                    Error::invalid_input(format!("base_path id {base_id} not found for index"))
+                })?;
+                let path = base_path.extract_path(self.session.store_registry())?;
+                if base_path.is_dataset_root {
+                    Ok(path.join(INDICES_DIR))
+                } else {
+                    // For non-dataset-root base paths, the path already points
+                    // to the directory that holds index files.
+                    Ok(path)
+                }
+            }
+            None => Ok(self.indices_dir()),
+        }
+    }
+
     /// Get the indices directory for a specific index, considering its base_id
     pub(crate) fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        self.table_view().indice_files_dir(index)
+        self.index_dir_for_base(index.base_id)
     }
 
     pub fn session(&self) -> Arc<Session> {
@@ -3616,10 +3754,10 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.refuse_column_group_copy("shallow clone")?;
         let source = self.checkout_version(version).await?;
         let version_number = source.manifest.version;
         refs::ensure_clone_source_attached(version_number)?;
-
         let store_params = match store_params {
             Some(params) => params,
             None => {
@@ -4064,6 +4202,12 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// New columns keep the legacy placement: on a table with persisted
+    /// column groups they are packed into groups with room, otherwise they
+    /// share the fragment's single file. Use
+    /// [`Self::add_columns_with_groups`] to place a batch into a
+    /// business-named group.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
@@ -4088,8 +4232,93 @@ impl Dataset {
             read_columns,
             batch_size,
             transaction_properties,
+            &[],
         )
         .await
+    }
+
+    /// Append new columns and place them in a business-named column group.
+    ///
+    /// The group key is persisted in the new fields' metadata; a
+    /// `NewGeneration` creates a new group, `Append` grows an existing one, and
+    /// `Ensure` does either. This convenience method accepts one group per
+    /// call; use [`Self::add_columns_with_group_specs`] to place one batch in
+    /// multiple groups atomically.
+    ///
+    /// The group's fields are not auto-filled with later columns; callers
+    /// choose the group for every batch explicitly.
+    pub async fn add_columns_with_groups(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        column_group: ColumnGroupSpec,
+    ) -> Result<()> {
+        self.add_columns_with_group_specs(transforms, read_columns, batch_size, vec![column_group])
+            .await
+    }
+
+    /// Append new columns and place them in several business-named column
+    /// groups in one atomic commit.
+    ///
+    /// Every spec must list its new top-level columns explicitly, and together
+    /// the specs must cover each new top-level column exactly once. The writer
+    /// emits one file per group per fragment and can place each group's file on
+    /// its own registered base. Existing groups and data files are never
+    /// rewritten unless named by an `Append` or `Ensure` spec.
+    pub async fn add_columns_with_group_specs(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        column_groups: Vec<ColumnGroupSpec>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None, &column_groups)
+            .await
+    }
+
+    /// List the persisted column groups, including their business names when
+    /// they have one.
+    pub fn list_column_groups(&self) -> Result<Vec<ColumnGroupInfo>> {
+        schema_evolution::list_column_groups(self)
+    }
+
+    /// Drop every field of a business column group.
+    ///
+    /// This is a metadata-only drop; data files become unreachable and are
+    /// removed by the normal cleanup path. Other groups are untouched.
+    pub async fn drop_column_group(&mut self, name: &str, version: &str) -> Result<()> {
+        schema_evolution::drop_column_group(self, name, version).await
+    }
+
+    /// Move an existing group's data files and co-located indices to another
+    /// registered base.
+    ///
+    /// This copies the group's files (not just metadata), then commits the new
+    /// paths/base ids with a no-value-change merge. The group manifest and any
+    /// indices owned by the group follow the data to the target base; rows and
+    /// field ids do not change and root/global indices are left in place.
+    ///
+    /// Data relocation and index relocation are separate commits. The operation
+    /// is idempotent, so calling it again completes a move that was interrupted
+    /// after the data commit.
+    pub async fn move_column_group(
+        &mut self,
+        name: &str,
+        version: &str,
+        target_base: u32,
+    ) -> Result<()> {
+        schema_evolution::move_column_group(self, name, version, target_base).await
+    }
+
+    /// Give an anonymous group a business name/version without moving data.
+    pub async fn name_column_group(
+        &mut self,
+        group_id: u32,
+        name: &str,
+        version: &str,
+    ) -> Result<()> {
+        schema_evolution::name_column_group(self, group_id, name, version).await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.
@@ -4464,6 +4693,33 @@ impl DatasetTakeRows for Dataset {
     }
 }
 
+/// Resolve a column-group manifest reference, including groups stored on a
+/// registered base.
+pub(crate) async fn group_manifest_location(
+    object_store: &ObjectStore,
+    base: &Path,
+    base_paths: &HashMap<u32, lance_table::format::BasePath>,
+    reference: &lance_table::format::ColumnManifestRef,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    lance_table_runtime::group_manifest_location(object_store, base, base_paths, reference).await
+}
+
+#[cfg(test)]
+pub(crate) async fn read_group_indices_for_commit(
+    object_store: &ObjectStore,
+    base: &Path,
+    manifest: &Manifest,
+    group_manifest_cache: Option<&lance_table_runtime::caches::DSMetadataCache>,
+) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
+    lance_table_runtime::commit::read_group_indices_for_commit(
+        object_store,
+        base,
+        manifest,
+        group_manifest_cache,
+    )
+    .await
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
@@ -4587,7 +4843,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
             continue;
         }
 
-        match read_manifest(object_store, &meta.location, Some(meta.size)).await {
+        match read_manifest_root(object_store, &meta.location, Some(meta.size)).await {
             Ok(_) => return Ok(true),
             // A file that only looks like a manifest proves nothing, so keep looking
             // rather than authorizing the delete. The reason is logged because a read

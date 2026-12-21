@@ -214,6 +214,19 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // nullable merge over-conflicts, which only retries.
                 preserves_nullability,
             },
+            Some(pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments,
+                schema,
+                schema_metadata: _schema_metadata,
+                preserves_nullability,
+            })) => Operation::MergeDelta {
+                fragments: fragments
+                    .into_iter()
+                    .map(Fragment::try_from)
+                    .collect::<Result<Vec<_>>>()?,
+                schema: Schema::try_from(&Fields(schema))?,
+                preserves_nullability,
+            },
             Some(pb::transaction::Operation::Restore(pb::transaction::Restore { version })) => {
                 Operation::Restore { version }
             }
@@ -636,6 +649,16 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 schema_metadata: Default::default(), // TODO: handle metadata
                 preserves_nullability: *preserves_nullability,
             }),
+            Operation::MergeDelta {
+                fragments,
+                schema,
+                preserves_nullability,
+            } => pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                schema: Fields::from(schema).0,
+                schema_metadata: Default::default(),
+                preserves_nullability: *preserves_nullability,
+            }),
             Operation::Restore { version } => {
                 pb::transaction::Operation::Restore(pb::transaction::Restore { version: *version })
             }
@@ -890,6 +913,42 @@ mod tests {
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
     use rstest::rstest;
+
+    #[test]
+    fn merge_delta_roundtrips_through_pb() {
+        let mut fragment = Fragment::new(0);
+        fragment.files.push(DataFile::new(
+            "a.lance".to_string(),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_1,
+            None,
+            None,
+        ));
+        let transaction = Transaction::new(
+            1,
+            Operation::MergeDelta {
+                fragments: vec![fragment],
+                schema: Schema::default(),
+                preserves_nullability: true,
+            },
+            None,
+        );
+        let encoded = pb::Transaction::try_from(&transaction).unwrap();
+        let decoded = Transaction::try_from(encoded).unwrap();
+        match decoded.operation {
+            Operation::MergeDelta {
+                fragments,
+                preserves_nullability,
+                ..
+            } => {
+                assert_eq!(fragments.len(), 1);
+                assert_eq!(fragments[0].files[0].path, "a.lance");
+                assert!(preserves_nullability);
+            }
+            other => panic!("expected MergeDelta, got {other:?}"),
+        }
+    }
 
     #[rstest::rstest]
     #[case::suffix(CoveringContract::Suffix, vec![7, 11], vec![11], vec![7])]

@@ -48,6 +48,8 @@ public class WriteParams {
   private final Optional<List<String>> targetBases;
   private final Optional<Boolean> allowExternalBlobOutsideBases;
   private final Optional<Long> blobPackFileSizeThreshold;
+  private final Optional<ColumnGroupMode> columnGroups;
+  private final Optional<Boolean> regroupColumnGroups;
 
   private WriteParams(
       Optional<Integer> maxRowsPerFile,
@@ -64,7 +66,9 @@ public class WriteParams {
       Optional<List<BasePath>> initialBases,
       Optional<List<String>> targetBases,
       Optional<Boolean> allowExternalBlobOutsideBases,
-      Optional<Long> blobPackFileSizeThreshold) {
+      Optional<Long> blobPackFileSizeThreshold,
+      Optional<ColumnGroupMode> columnGroups,
+      Optional<Boolean> regroupColumnGroups) {
     this.maxRowsPerFile = maxRowsPerFile;
     this.maxRowsPerGroup = maxRowsPerGroup;
     this.maxBytesPerFile = maxBytesPerFile;
@@ -80,6 +84,8 @@ public class WriteParams {
     this.targetBases = targetBases;
     this.allowExternalBlobOutsideBases = allowExternalBlobOutsideBases;
     this.blobPackFileSizeThreshold = blobPackFileSizeThreshold;
+    this.columnGroups = columnGroups;
+    this.regroupColumnGroups = regroupColumnGroups;
   }
 
   public Optional<Integer> getMaxRowsPerFile() {
@@ -163,6 +169,24 @@ public class WriteParams {
     return blobPackFileSizeThreshold;
   }
 
+  /**
+   * Column-group layout to apply when creating a dataset.
+   *
+   * @return configured mode, or empty to keep the legacy ungrouped layout
+   */
+  public Optional<ColumnGroupMode> getColumnGroups() {
+    return columnGroups;
+  }
+
+  /**
+   * Whether to regroup newly written fragments after an append or overwrite.
+   *
+   * @return configured flag, or empty for the Rust default
+   */
+  public Optional<Boolean> getRegroupColumnGroups() {
+    return regroupColumnGroups;
+  }
+
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
@@ -173,6 +197,8 @@ public class WriteParams {
         .add("maxPageBytes", fileWriteOptions.getMaxPageBytes().orElse(null))
         .add("mode", mode.orElse(null))
         .add("dataStorageVersion", dataStorageVersion.orElse(null))
+        .add("columnGroups", columnGroups.orElse(null))
+        .add("regroupColumnGroups", regroupColumnGroups.orElse(null))
         .toString();
   }
 
@@ -193,6 +219,8 @@ public class WriteParams {
     private Optional<List<String>> targetBases = Optional.empty();
     private Optional<Boolean> allowExternalBlobOutsideBases = Optional.empty();
     private Optional<Long> blobPackFileSizeThreshold = Optional.empty();
+    private Optional<ColumnGroupMode> columnGroups = Optional.empty();
+    private Optional<Boolean> regroupColumnGroups = Optional.empty();
 
     public Builder withMaxRowsPerFile(int maxRowsPerFile) {
       this.maxRowsPerFile = Optional.of(maxRowsPerFile);
@@ -335,6 +363,32 @@ public class WriteParams {
       return this;
     }
 
+    /**
+     * Set the column-group layout for a CREATE write.
+     *
+     * <p>The mode is ignored for APPEND/OVERWRITE; see {@link #withRegroupColumnGroups(boolean)} to
+     * re-apply an existing layout after an overwrite.
+     *
+     * @param columnGroups column-group mode
+     * @return this builder
+     */
+    public Builder withColumnGroups(ColumnGroupMode columnGroups) {
+      this.columnGroups =
+          Optional.of(Preconditions.checkNotNull(columnGroups, "columnGroups must not be null"));
+      return this;
+    }
+
+    /**
+     * Rewrite newly written fragments into the dataset's persisted column-group layout.
+     *
+     * @param regroupColumnGroups whether to regroup after the write
+     * @return this builder
+     */
+    public Builder withRegroupColumnGroups(boolean regroupColumnGroups) {
+      this.regroupColumnGroups = Optional.of(regroupColumnGroups);
+      return this;
+    }
+
     public WriteParams build() {
       return new WriteParams(
           maxRowsPerFile,
@@ -351,7 +405,9 @@ public class WriteParams {
           initialBases,
           targetBases,
           allowExternalBlobOutsideBases,
-          blobPackFileSizeThreshold);
+          blobPackFileSizeThreshold,
+          columnGroups,
+          regroupColumnGroups);
     }
   }
 }

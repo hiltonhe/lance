@@ -389,6 +389,25 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
 }
 
 impl IndexMetadata {
+    /// Whether this entry is the same index segment as `previous`, moved to a
+    /// different base.
+    ///
+    /// A relocation may materialize `files` when the previous entry did not
+    /// record them. Everything else, including coverage and build version, must
+    /// be unchanged; coverage validation must not treat such a move as a new
+    /// index build.
+    pub fn is_relocated_from(&self, previous: &Self) -> bool {
+        if self.uuid != previous.uuid || self.base_id == previous.base_id {
+            return false;
+        }
+        let mut expected = previous.clone();
+        expected.base_id = self.base_id;
+        if expected.files.is_none() {
+            expected.files = self.files.clone();
+        }
+        expected == *self
+    }
+
     /// Returns the run-optimized serialized size of this fragment bitmap.
     ///
     /// Fragment bitmaps are run-optimized before they are persisted. This method
@@ -2043,5 +2062,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn relocation_requires_only_a_base_or_file_list_change() {
+        let previous = index_metadata_with(vec![0], vec![]);
+        let file = |path: &str| IndexFile {
+            path: path.to_string(),
+            size_bytes: 8,
+            file_metadata_size_bytes: None,
+        };
+
+        let mut moved = previous.clone();
+        moved.base_id = Some(2);
+        assert!(moved.is_relocated_from(&previous));
+        moved.files = Some(vec![file("index.idx")]);
+        assert!(
+            moved.is_relocated_from(&previous),
+            "relocation may materialize the file list"
+        );
+
+        let mut changed_version = moved.clone();
+        changed_version.dataset_version += 1;
+        assert!(!changed_version.is_relocated_from(&previous));
+
+        let mut same_base = moved.clone();
+        same_base.base_id = previous.base_id;
+        assert!(!same_base.is_relocated_from(&previous));
+
+        let mut changed_coverage = moved.clone();
+        changed_coverage.fragment_bitmap = Some(RoaringBitmap::from_iter([0]));
+        assert!(!changed_coverage.is_relocated_from(&previous));
+
+        let mut with_files = previous.clone();
+        with_files.files = Some(vec![file("index.idx")]);
+        let mut moved_with_files = with_files.clone();
+        moved_with_files.base_id = Some(2);
+        assert!(moved_with_files.is_relocated_from(&with_files));
+        moved_with_files.files = Some(vec![file("replacement.idx")]);
+        assert!(
+            !moved_with_files.is_relocated_from(&with_files),
+            "a recorded file list may only be materialized, not replaced"
+        );
     }
 }

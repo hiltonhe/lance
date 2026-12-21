@@ -20,10 +20,17 @@ impl<'a> TransactionRebase<'a> {
         // Merge and Project carry complete schemas from their read versions.
         // In either commit order, rebasing them with a metadata update can keep
         // one side's schema while discarding metadata from the other side.
-        if (matches!(ours, Operation::Merge { .. } | Operation::Project { .. })
-            && updates_schema_or_field_metadata(theirs))
+        if (matches!(
+            ours,
+            Operation::Merge { .. } | Operation::MergeDelta { .. } | Operation::Project { .. }
+        ) && updates_schema_or_field_metadata(theirs))
             || (updates_schema_or_field_metadata(ours)
-                && matches!(theirs, Operation::Merge { .. } | Operation::Project { .. }))
+                && matches!(
+                    theirs,
+                    Operation::Merge { .. }
+                        | Operation::MergeDelta { .. }
+                        | Operation::Project { .. }
+                ))
         {
             return Err(self.retryable_conflict_err(other_transaction, other_version));
         }
@@ -64,7 +71,9 @@ impl<'a> TransactionRebase<'a> {
             Operation::DataOverlay { .. } => {
                 self.check_data_overlay_txn(other_transaction, other_version)
             }
-            Operation::Merge { .. } => self.check_merge_txn(other_transaction, other_version),
+            Operation::Merge { .. } | Operation::MergeDelta { .. } => {
+                self.check_merge_txn(other_transaction, other_version)
+            }
             Operation::Restore { .. } => self.check_restore_txn(other_transaction, other_version),
             Operation::ReserveFragments { .. } => {
                 self.check_reserve_fragments_txn(other_transaction, other_version)
@@ -314,7 +323,7 @@ impl<'a> TransactionRebase<'a> {
                     other_transaction,
                     other_version,
                 ),
-                Operation::Merge { .. } => {
+                Operation::Merge { .. } | Operation::MergeDelta { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
                 Operation::Overwrite { .. }
@@ -633,7 +642,7 @@ impl<'a> TransactionRebase<'a> {
                     other_transaction,
                     other_version,
                 ),
-                Operation::Merge { .. } => {
+                Operation::Merge { .. } | Operation::MergeDelta { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
                 Operation::Overwrite { .. } | Operation::Restore { .. } => {
@@ -703,6 +712,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. }
             | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::Restore { .. }
             | Operation::ReserveFragments { .. }
             | Operation::Update { .. }
@@ -735,7 +745,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::UpdateMemWalState { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
-            Operation::Merge { schema, .. } => {
+            Operation::Merge { schema, .. } | Operation::MergeDelta { schema, .. } => {
                 // Casts and dropped-and-readded columns replace field ids. Files
                 // staged with the old ids would silently read back as null.
                 // Negative ids are tombstones or internal fields outside the schema.
@@ -806,7 +816,7 @@ impl<'a> TransactionRebase<'a> {
                     }
                     Ok(())
                 }
-                Operation::Merge { .. } => {
+                Operation::Merge { .. } | Operation::MergeDelta { .. } => {
                     // Merge rewrites the whole fragment list; always conflict
                     // (symmetric with check_merge_txn).
                     Err(self.retryable_conflict_err(other_transaction, other_version))
@@ -1071,7 +1081,7 @@ impl<'a> TransactionRebase<'a> {
                     Ok(())
                 }
             }
-            Operation::Merge { .. } => {
+            Operation::Merge { .. } | Operation::MergeDelta { .. } => {
                 // Merge rewrites the whole fragment list; always conflict.
                 Err(self.retryable_conflict_err(other_transaction, other_version))
             }
@@ -1118,6 +1128,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Delete { .. }
             | Operation::Rewrite { .. }
             | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. } => {
                 Err(self.retryable_conflict_err(other_transaction, other_version))
@@ -1153,6 +1164,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. }
             | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::Restore { .. }
             | Operation::ReserveFragments { .. }
             | Operation::UpdateBases { .. }
@@ -1190,6 +1202,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. }
             | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::ReserveFragments { .. }
             | Operation::Update { .. }
             | Operation::Project { .. }
@@ -1226,7 +1239,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::ReserveFragments { .. }
             | Operation::UpdateBases { .. } => Ok(()),
-            Operation::Merge { .. } | Operation::Project { .. } => {
+            Operation::Merge { .. } | Operation::MergeDelta { .. } | Operation::Project { .. } => {
                 // Need to recompute the schema
                 Err(self.retryable_conflict_err(other_transaction, other_version))
             }
@@ -1296,6 +1309,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::DataReplacement { .. }
                 | Operation::DataOverlay { .. }
                 | Operation::Merge { .. }
+                | Operation::MergeDelta { .. }
                 | Operation::Restore { .. }
                 | Operation::ReserveFragments { .. }
                 | Operation::Update { .. }
@@ -1381,6 +1395,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::DataReplacement { .. }
                 | Operation::DataOverlay { .. }
                 | Operation::Merge { .. }
+                | Operation::MergeDelta { .. }
                 | Operation::Restore { .. }
                 | Operation::Clone { .. }
                 | Operation::Project { .. } => {
@@ -1444,6 +1459,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::DataReplacement { .. }
                 | Operation::DataOverlay { .. }
                 | Operation::Merge { .. }
+                | Operation::MergeDelta { .. }
                 | Operation::Restore { .. }
                 | Operation::ReserveFragments { .. }
                 | Operation::Update { .. }

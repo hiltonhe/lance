@@ -16,11 +16,12 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{Manifest, is_detached_version};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::{
-    IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
-    read_manifest_indexes_selective,
+    IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest_indexes_selective,
+    read_manifest_root,
 };
 use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
@@ -131,6 +132,23 @@ fn manifest_references(
         let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
         files.shard(&path).tx_paths.push(path);
     }
+    for reference in &manifest.column_manifests {
+        let group_path = Path::from(reference.manifest_path.as_str());
+        if let Some(base_id) = reference.base_id {
+            let data_only = manifest
+                .base_paths
+                .get(&base_id)
+                .is_some_and(|base| !base.is_dataset_root);
+            if data_only {
+                files
+                    .shard(&group_path)
+                    .group_paths_by_base
+                    .push((base_id, group_path));
+                continue;
+            }
+        }
+        files.shard(&group_path).group_paths.push(group_path);
+    }
     Ok(files.shards)
 }
 
@@ -141,6 +159,8 @@ struct ShardFiles {
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
+    group_paths: Vec<Path>,
+    group_paths_by_base: Vec<(u32, Path)>,
 }
 
 impl ShardFiles {
@@ -149,6 +169,8 @@ impl ShardFiles {
             + self.sidecar_owners.len()
             + self.delete_paths.len()
             + self.tx_paths.len()
+            + self.group_paths.len()
+            + self.group_paths_by_base.len()
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
@@ -159,6 +181,14 @@ impl ShardFiles {
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
+        files.group_paths.extend(self.group_paths);
+        for (base_id, path) in self.group_paths_by_base {
+            files
+                .group_paths_by_base
+                .entry(base_id)
+                .or_default()
+                .insert(path);
+        }
     }
 }
 
@@ -299,6 +329,9 @@ impl ReferencedFiles {
             delete_paths,
             tx_paths,
             index_uuids,
+            group_index_uuids,
+            group_paths_by_base,
+            group_paths,
             frag_reuse_map_ids,
         } = other;
         union_max(&mut self.data_paths, data_paths);
@@ -306,6 +339,13 @@ impl ReferencedFiles {
         union(&mut self.delete_paths, delete_paths);
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
+        union(&mut self.group_paths, group_paths);
+        for (base_id, paths) in group_paths_by_base {
+            union(self.group_paths_by_base.entry(base_id).or_default(), paths);
+        }
+        for (base_id, uuids) in group_index_uuids {
+            union(self.group_index_uuids.entry(base_id).or_default(), uuids);
+        }
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
     }
 }
@@ -325,9 +365,54 @@ pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
 /// was requested.
 pub(super) type CleanupManifest<'p> = (Manifest, Vec<ManifestIndex>, Option<SemaphorePermit<'p>>);
 
+/// Read a root manifest and reassemble its groups, resolving group objects on
+/// their registered bases. Cleanup walks historical manifests, so it cannot use
+/// the root-only helper from lance-table.
+pub(super) async fn read_manifest_with_groups_on_bases(
+    object_store: &ObjectStore,
+    path: &Path,
+    base: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    reassemble_cleanup_groups(object_store, base, manifest).await
+}
+
+/// Reassemble `manifest`'s column-group references on their registered bases.
+async fn reassemble_cleanup_groups(
+    object_store: &ObjectStore,
+    base: &Path,
+    manifest: Manifest,
+) -> Result<Manifest> {
+    if manifest.column_manifests.is_empty() {
+        return Ok(manifest);
+    }
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let (store, group_path) = crate::dataset::group_manifest_location(
+            object_store,
+            base,
+            &manifest.base_paths,
+            reference,
+        )
+        .await?;
+        groups.push(
+            read_column_manifest_checked(
+                store.as_ref(),
+                &group_path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    manifest.reassemble_column_groups(&groups)
+}
+
 async fn read_cleanup_manifest<'p>(
     object_store: &ObjectStore,
     location: &ManifestLocation,
+    base: &Path,
     include_indexes: bool,
     budget: Option<&'p ManifestBudget>,
 ) -> Result<CleanupManifest<'p>> {
@@ -345,6 +430,7 @@ async fn read_cleanup_manifest<'p>(
         }
         None => (encoded.decode()?, None),
     };
+    let manifest = reassemble_cleanup_groups(object_store, base, manifest).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
@@ -376,7 +462,7 @@ pub(super) async fn read_listed_manifest<'p>(
     budget: Option<&'p ManifestBudget>,
 ) -> (ManifestLocation, Result<CleanupManifest<'p>>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(object_store, &location, include_indexes, budget).await {
+    match read_cleanup_manifest(object_store, &location, base, include_indexes, budget).await {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -389,7 +475,8 @@ pub(super) async fn read_listed_manifest<'p>(
                 ..location
             };
             let read =
-                read_cleanup_manifest(object_store, &location, include_indexes, budget).await;
+                read_cleanup_manifest(object_store, &location, base, include_indexes, budget)
+                    .await;
             (location, read)
         }
         read => (location, read),
@@ -427,9 +514,10 @@ impl<'a> CleanupTask<'a> {
                     )
                     .await?;
                 telemetry::record_manifest_open();
-                let manifest = read_manifest(
+                let manifest = read_manifest_with_groups_on_bases(
                     &self.dataset.table_state.object_store,
                     &location.path,
+                    &self.dataset.table_state.base,
                     location.size,
                 )
                 .await?;
@@ -738,6 +826,11 @@ impl<'a> CleanupTask<'a> {
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
+        let group_index_uuids = if in_working_set {
+            self.load_group_index_uuids(&manifest).await?
+        } else {
+            HashMap::new()
+        };
         let base = self.dataset.table_state.base.clone();
         let store = Arc::clone(&self.dataset.table_state.object_store);
         // The closure holds the last reference, so the CPU pool also pays for
@@ -769,6 +862,7 @@ impl<'a> CleanupTask<'a> {
         Self::process_manifest(
             version,
             &indexes,
+            &group_index_uuids,
             in_working_set,
             check_mem_wal,
             &mut inspection,
@@ -810,9 +904,49 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    async fn load_group_index_uuids(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<HashMap<u32, HashSet<String>>> {
+        let mut by_base: HashMap<u32, HashSet<String>> = HashMap::new();
+        for reference in &manifest.column_manifests {
+            let (store, path) = crate::dataset::group_manifest_location(
+                &self.dataset.table_state.object_store,
+                &self.dataset.table_state.base,
+                &manifest.base_paths,
+                reference,
+            )
+            .await?;
+            let group = match read_column_manifest_checked(
+                store.as_ref(),
+                &path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await
+            {
+                Ok(group) => group,
+                // A damaged/missing old group object cannot contribute
+                // retained index UUIDs; do not fail the whole cleanup.
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            for index in group.indices {
+                if let Some(base_id) = index.base_id {
+                    by_base
+                        .entry(base_id)
+                        .or_default()
+                        .insert(index.uuid.to_string());
+                }
+            }
+        }
+        Ok(by_base)
+    }
+
     fn process_manifest(
         version: u64,
         indexes: &[ManifestIndex],
+        group_index_uuids: &HashMap<u32, HashSet<String>>,
         in_working_set: bool,
         check_mem_wal: bool,
         inspection: &mut CleanupInspection,
@@ -825,9 +959,26 @@ impl<'a> CleanupTask<'a> {
             &mut inspection.verified_files
         };
 
+        if in_working_set {
+            for (base_id, uuids) in group_index_uuids {
+                referenced_files
+                    .group_index_uuids
+                    .entry(*base_id)
+                    .or_default()
+                    .extend(uuids.iter().cloned());
+            }
+        }
+
         for index in indexes {
             let uuid_str = index.summary.uuid.to_string();
-            referenced_files.index_uuids.insert(uuid_str);
+            referenced_files.index_uuids.insert(uuid_str.clone());
+            if let Some(base_id) = index.summary.base_id {
+                referenced_files
+                    .group_index_uuids
+                    .entry(base_id)
+                    .or_default()
+                    .insert(uuid_str);
+            }
         }
 
         // Tagged FRI entries are recorded for row-map reference resolution

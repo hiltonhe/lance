@@ -44,7 +44,7 @@ pub use insert::{InsertBuilder, WrittenFragments};
 pub use lance_table::transaction::FragmentColumnRewrite;
 #[doc(hidden)]
 pub use params::WriteParams as WriteParamsWithSession;
-pub use params::{AutoCleanupParams, ExternalBlobMode, WriteMode};
+pub use params::{AutoCleanupParams, ColumnGroupMode, ExternalBlobMode, WriteMode};
 
 /// Options for writing a table with a [`crate::TableSession`].
 pub type WriteParams = WriteParamsWithSession<crate::TableSession>;

@@ -13,8 +13,9 @@ use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
-    AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
+    AutoCleanupParams, BatchInfo, BatchUDF, ColumnGroupMode, Dataset as LanceDataset,
+    ExternalBlobMode, InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination,
+    WriteMode,
     WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -166,6 +167,23 @@ fn parse_write_mode(mode: &str) -> PyResult<WriteMode> {
         "append" => Ok(WriteMode::Append),
         "overwrite" => Ok(WriteMode::Overwrite),
         _ => Err(PyValueError::new_err(format!("Invalid mode {mode}"))),
+    }
+}
+
+fn parse_column_group_mode(mode: &str) -> PyResult<ColumnGroupMode> {
+    match mode {
+        "disabled" => Ok(ColumnGroupMode::Disabled),
+        "auto" => Ok(ColumnGroupMode::Auto),
+        _ => mode
+            .strip_prefix("fixed:")
+            .and_then(|width| width.parse::<usize>().ok())
+            .filter(|width| *width > 0)
+            .map(ColumnGroupMode::Fixed)
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "column_groups must be 'auto', 'disabled', or 'fixed:<positive width>'",
+                )
+            }),
     }
 }
 
@@ -362,6 +380,14 @@ pub fn get_write_params(
             if !new_bases.is_empty() {
                 p = p.with_initial_bases(new_bases);
             }
+        }
+
+        if let Some(column_groups) = get_dict_opt::<String>(options, "column_groups")? {
+            p.column_groups = parse_column_group_mode(&column_groups)?;
+        }
+        if let Some(regroup_column_groups) = get_dict_opt::<bool>(options, "regroup_column_groups")?
+        {
+            p.regroup_column_groups = regroup_column_groups;
         }
 
         // Handle target_bases parameter (list of strings - base names or paths)

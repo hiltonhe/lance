@@ -148,6 +148,91 @@ pub(super) struct DeleteState {
 }
 
 impl<'a> CleanupTask<'a> {
+    /// Remove old group-manifest objects from data-only bases.
+    async fn cleanup_unreferenced_group_manifests(
+        &self,
+        retained: &HashMap<u32, HashSet<Path>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            if base.is_dataset_root {
+                continue;
+            }
+            let store = self.dataset.object_store(Some(*base_id)).await?;
+            let base_path = base.extract_path(self.dataset.session().store_registry())?;
+            let root = base_path.clone().join("_column_manifests");
+            let mut stream = store.read_dir_all(&root, None);
+            while let Some(entry) = stream.next().await {
+                let entry = entry?;
+                let relative = entry
+                    .location
+                    .as_ref()
+                    .strip_prefix(base_path.as_ref())
+                    .map(|path| path.trim_start_matches('/'))
+                    .unwrap_or_else(|| entry.location.filename().unwrap_or(""));
+                if retained
+                    .get(base_id)
+                    .is_some_and(|paths| paths.iter().any(|path| path.as_ref() == relative))
+                {
+                    continue;
+                }
+                store.delete(&entry.location).await?;
+                cleanup_result
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .column_manifests_removed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove index UUID directories on registered bases that no retained
+    /// manifest references. This covers both group-owned indices and root
+    /// indices whose files were placed on a base.
+    async fn cleanup_unreferenced_group_indexes(
+        &self,
+        retained: &HashMap<u32, HashSet<String>>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            // A dataset-root base belongs to another dataset (shallow clone /
+            // branch source); its index directories are not ours to reap.
+            if base.is_dataset_root {
+                continue;
+            }
+            let base_id = *base_id;
+            let store = self.dataset.object_store(Some(base_id)).await?;
+            let root = self.dataset.index_dir_for_base(Some(base_id))?;
+            let entries = match store.read_dir(root.clone()).await {
+                Ok(entries) => entries,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            for name in entries {
+                if uuid::Uuid::parse_str(&name).is_err() {
+                    continue;
+                }
+                if retained
+                    .get(&base_id)
+                    .is_some_and(|uuids| uuids.contains(&name))
+                {
+                    continue;
+                }
+                let prefix = root.clone().join(name);
+                let mut count = 0u64;
+                let mut stream = store.read_dir_all(&prefix, None);
+                while let Some(entry) = stream.next().await {
+                    entry?;
+                    count += 1;
+                }
+                store.remove_dir_all(prefix).await?;
+                cleanup_result.lock().unwrap().stats.index_files_removed += count;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn delete_state(
         &self,
         inspection: &CleanupInspection,
@@ -223,6 +308,14 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
             (self.dataset.indices_dir(), CleanupFileKind::Index),
+            (
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                CleanupFileKind::GroupManifest,
+            ),
             (self.dataset.deletions_dir(), CleanupFileKind::Deletion),
             (
                 self.dataset.table_state.base.clone().join("_fri"),
@@ -483,6 +576,14 @@ impl<'a> CleanupTask<'a> {
             // a retained-manifest cutoff can otherwise skip newer artifacts and lose
             // the proof when the old manifests are removed by this cleanup pass.
             build_listing_stream(self.dataset.indices_dir(), None),
+            build_listing_stream(
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                None,
+            ),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
         ];
         if collect_frag_reuse_maps {
@@ -745,7 +846,7 @@ impl<'a> CleanupTask<'a> {
                     };
                     let path_str = file.path.as_ref();
                     match file.kind {
-                        CleanupFileKind::Manifest => {
+                        CleanupFileKind::Manifest | CleanupFileKind::GroupManifest => {
                             info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_MANIFEST, path = path_str);
                         }
                         CleanupFileKind::Data => {
@@ -850,6 +951,19 @@ impl<'a> CleanupTask<'a> {
                         warn!(target: "lance::dataset::cleanup", %error, "Failed to prune empty sidecar directories");
                     }
                 }
+            }
+
+            if matches!(step, DeleteStep::Manifests) {
+                self.cleanup_unreferenced_group_indexes(
+                    &inspection.referenced_files.group_index_uuids,
+                    cleanup_result,
+                )
+                .await?;
+                self.cleanup_unreferenced_group_manifests(
+                    &inspection.referenced_files.group_paths_by_base,
+                    cleanup_result,
+                )
+                .await?;
             }
 
             debug!(target: "lance::dataset::cleanup", step = step.name(), deleted = cleanup_result.lock().unwrap().deleted_files - before, duration_ms = started.elapsed().as_millis(), "cleanup delete step");

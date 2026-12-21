@@ -18,7 +18,6 @@ use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_mani
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -26,6 +25,8 @@ use std::future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+use super::inspection::read_manifest_with_groups_on_bases;
 
 pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
     let table = dataset
@@ -107,9 +108,14 @@ impl<'a> CleanupTask<'a> {
                         return Ok(Some(version));
                     };
                     super::telemetry::record_manifest_open();
-                    read_manifest(&state.object_store, &location.path, location.size)
-                        .await
-                        .map(Arc::new)
+                    read_manifest_with_groups_on_bases(
+                        &state.object_store,
+                        &location.path,
+                        &state.base,
+                        location.size,
+                    )
+                    .await
+                    .map(Arc::new)
                 } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
@@ -123,9 +129,14 @@ impl<'a> CleanupTask<'a> {
                             )
                             .await?;
                         super::telemetry::record_manifest_open();
-                        read_manifest(&state.object_store, &location.path, location.size)
-                            .await
-                            .map(Arc::new)
+                        read_manifest_with_groups_on_bases(
+                            &state.object_store,
+                            &location.path,
+                            &state.base,
+                            location.size,
+                        )
+                        .await
+                        .map(Arc::new)
                     }
                     .await
                 };

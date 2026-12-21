@@ -46,6 +46,7 @@ pub use fragment::{
 };
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
+pub use manifest::{group_base_location, group_manifest_location};
 pub use session::TableSession;
 pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};

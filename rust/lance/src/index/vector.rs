@@ -1317,7 +1317,7 @@ pub(crate) async fn build_distributed_vector_index(
     let filtered_dataset = dataset.clone();
 
     let segment_uuid = uuid;
-    let index_dir = dataset.indices_dir().join(segment_uuid.to_string());
+    let index_dir = dataset.new_index_dir(segment_uuid);
 
     let fragment_filter = fragment_ids.to_vec();
 
@@ -1905,7 +1905,7 @@ async fn build_vector_index_impl(
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
-                            dataset.indices_dir().clone().join(uuid.to_string()),
+                            dataset.new_index_dir(uuid),
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
@@ -1940,7 +1940,7 @@ async fn build_vector_index_impl(
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
-                            dataset.indices_dir().clone().join(uuid.to_string()),
+                            dataset.new_index_dir(uuid),
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
@@ -2023,7 +2023,7 @@ async fn build_vector_index_impl(
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
-                                dataset.indices_dir().join(uuid.to_string()),
+                                dataset.new_index_dir(uuid),
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
@@ -2067,7 +2067,7 @@ async fn build_vector_index_impl(
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        dataset.new_index_dir(uuid),
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
@@ -2110,7 +2110,7 @@ async fn build_vector_index_impl(
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
-                        dataset.indices_dir().join(uuid.to_string()),
+                        dataset.new_index_dir(uuid),
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
@@ -2153,7 +2153,7 @@ async fn build_vector_index_impl(
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
-                                dataset.indices_dir().clone().join(uuid.to_string()),
+                                dataset.new_index_dir(uuid),
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
@@ -2188,7 +2188,7 @@ async fn build_vector_index_impl(
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
-                                dataset.indices_dir().clone().join(uuid.to_string()),
+                                dataset.new_index_dir(uuid),
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
@@ -2237,7 +2237,7 @@ async fn build_vector_index_impl(
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        dataset.new_index_dir(uuid),
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
@@ -2284,7 +2284,7 @@ async fn build_vector_index_impl(
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        dataset.new_index_dir(uuid),
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
@@ -2329,7 +2329,7 @@ async fn build_vector_index_impl(
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        dataset.new_index_dir(uuid),
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
@@ -2449,7 +2449,7 @@ pub(crate) async fn build_vector_index_incremental(
         Some(progress.clone()),
     )?;
 
-    let index_dir = dataset.indices_dir().join(uuid.to_string());
+    let index_dir = dataset.new_index_dir(uuid);
 
     // Determine the index type and build incrementally
     let (sub_index_type, quantization_type) = existing_index.sub_index_type();
@@ -5012,7 +5012,7 @@ mod tests {
 
         // Pre-create a malformed global training file that is missing the
         // `lance:global_ivf_centroids` metadata key.
-        let out_base = dataset.indices_dir().join(uuid.to_string());
+        let out_base = dataset.new_index_dir(uuid);
         let training_path = out_base.clone().join("global_training.idx");
 
         let writer = dataset

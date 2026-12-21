@@ -1079,6 +1079,7 @@ impl FileFragment {
                 read_columns,
                 std::slice::from_ref(self),
                 batch_size,
+                &[],
             )
             .await?;
         let fragment_count = fragments.len();

@@ -11285,6 +11285,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
     let manifest = Dataset::load_manifest(
         dataset.table_state.object_store.as_ref(),
         &stale_location,
+        &dataset.table_state.base,
         test_uri.as_ref(),
         &session,
     )
@@ -11310,6 +11311,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
     let manifest = Dataset::load_manifest(
         dataset.table_state.object_store.as_ref(),
         &short_location,
+        &dataset.table_state.base,
         test_uri.as_ref(),
         &session,
     )

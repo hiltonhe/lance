@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -17,12 +17,14 @@ use lance_core::{
     datatypes::{Field, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_file::writer::FileWriterOptions;
 use lance_io::object_store::ObjectStore;
 use lance_io::object_writer::PendingSinglePutCollector;
 use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
+use lance_table::format::column_manifest::{default_column_group_pack_size, field_contains_blob};
 use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
@@ -36,7 +38,9 @@ use super::schema::{
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
-use super::{PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats};
+use super::{
+    ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
+};
 use crate::Table;
 use crate::blob::{
     BlobPayloadInventory, ExternalBaseResolver, SidecarRewrite, prepared_to_logical_blob_schema,
@@ -97,6 +101,129 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
         .collect()
 }
 
+/// The column groups a write should produce, one file per group.
+///
+/// A grouped write emits one data file per group instead of one all-column
+/// file, so the commit can place every file in its group without a regrouping
+/// rewrite. Only new tables are handled for now: an existing table keeps its
+/// layout through `add_columns` and `regroup`, and enabling the grouped writer
+/// there needs the seed and lineage paths exercised first.
+///
+/// Returns `None` when the write must use the single-file path: V1 files,
+/// a fixed output name, target bases, dictionary-typed columns, or fewer than
+/// two groups.
+fn planned_write_groups(
+    version: ConcreteFileVersion,
+    dataset: Option<&Table>,
+    schema: &Schema,
+    params: &WriteParams,
+    has_preassigned_name: bool,
+    has_target_bases: bool,
+) -> Result<Option<Vec<Vec<i32>>>> {
+    if has_preassigned_name
+        || has_target_bases
+        || matches!(version, ConcreteFileVersion::V1)
+        || schema.has_dictionary_types()
+        // Overwrite may change the schema, so it does not reuse the persisted
+        // groups and keeps the single-file path.
+        || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite))
+    {
+        return Ok(None);
+    }
+    // Blob files carry sidecars and spilled lineage must stay in the root, so
+    // neither can share a group file.
+    let groupable = |field: &Field| {
+        !field_contains_blob(field)
+            && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
+    };
+    let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
+        if dataset.manifest.column_manifests.is_empty() {
+            // A table that has never held data has no refs yet: derive the
+            // layout from the width it was configured with.
+            if !dataset.manifest.fragments.is_empty() {
+                return Ok(None);
+            }
+            let Some(pack_size) = dataset.manifest.column_groups_pack_size()? else {
+                return Ok(None);
+            };
+            if pack_size == 0 {
+                return Ok(None);
+            }
+            let fields: Vec<i32> = schema
+                .fields
+                .iter()
+                .filter(|field| groupable(field))
+                .map(|field| field.id)
+                .collect();
+            (
+                fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
+                false,
+            )
+        } else {
+            // Keep the persisted layout: appends and rewrites add files to the
+            // groups the table already has.
+            let groups = dataset
+                .manifest
+                .column_manifests
+                .iter()
+                .map(|reference| {
+                    reference
+                        .field_ids
+                        .iter()
+                        .copied()
+                        .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|group| !group.is_empty())
+                .collect();
+            (groups, true)
+        }
+    } else {
+        let pack_size = match params.column_groups {
+            ColumnGroupMode::Disabled => return Ok(None),
+            ColumnGroupMode::Fixed(pack_size) => pack_size,
+            ColumnGroupMode::Auto => default_column_group_pack_size(schema),
+        };
+        if pack_size == 0 {
+            return Ok(None);
+        }
+        let fields: Vec<i32> = schema
+            .fields
+            .iter()
+            .filter(|field| groupable(field))
+            .map(|field| field.id)
+            .collect();
+        (
+            fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
+            false,
+        )
+    };
+    if groups.len() <= 1 {
+        return Ok(None);
+    }
+    let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+    let root_bucket = usize::from(
+        schema
+            .fields
+            .iter()
+            .any(|field| !grouped.contains(&field.id)),
+    );
+    let files_per_fragment = groups.len() + root_bucket;
+    if files_per_fragment > lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
+        if persisted {
+            // A persisted layout is always honored; only a derived layout can
+            // be too wide to write.
+            return Ok(Some(groups));
+        }
+        return Err(Error::invalid_input(format!(
+            "column group layout needs {files_per_fragment} files per fragment, \
+             exceeds the limit of {}",
+            lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT
+        )));
+    }
+    Ok(Some(groups))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     version: ConcreteFileVersion,
@@ -115,6 +242,8 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
     pending_single_puts: Option<PendingSinglePutCollector>,
+    write_groups: Option<Vec<Vec<i32>>>,
+    group_base_ids: Option<Vec<Option<u32>>>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -139,6 +268,19 @@ where
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
+    let group_targets = if let (Some(dataset), Some(group_base_ids)) = (dataset, group_base_ids) {
+        let mut targets = Vec::with_capacity(group_base_ids.len());
+        for base_id in group_base_ids {
+            targets.push(GroupWriterTarget {
+                object_store: dataset.object_store(base_id).await?,
+                data_dir: dataset.view().data_file_dir_for_base(base_id)?,
+                base_id,
+            });
+        }
+        Some(targets)
+    } else {
+        None
+    };
     let writer_generator = WriterGenerator::new(
         object_store.clone(),
         base_dir,
@@ -146,8 +288,10 @@ where
         open_writer,
         target_bases_info,
         options,
+        write_groups,
+        group_targets,
     );
-    let mut writer: Option<Box<dyn GenericWriter>> = None;
+    let mut writer: Option<Box<dyn FragmentWriter>> = None;
     let mut num_rows_in_current_file = 0;
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut bytes_completed: u64 = 0;
@@ -298,10 +442,8 @@ where
                         false
                     };
 
-                    let written_bytes = active_writer.tell().await?;
-                    current_encoded_bytes = written_bytes
-                        .checked_add(active_writer.pending_encoded_bytes(written_bytes))
-                        .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
+                    let (written_bytes, largest_encoded_bytes) = active_writer.sizes().await?;
+                    current_encoded_bytes = largest_encoded_bytes;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
                             bytes_written: bytes_completed + written_bytes,
@@ -349,16 +491,20 @@ where
                     let w = writer.as_mut().ok_or_else(|| {
                         Error::internal("Writer disappeared before completing a file")
                     })?;
-                    seeds.flush(w.as_mut()).await?;
-                    let (num_rows, data_file) = w.finish().await?;
+                    w.flush_seeds(&mut seeds).await?;
+                    let (num_rows, data_files) = w.finish().await?;
                     writer = None;
-                    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                    let mut file_bytes = 0u64;
+                    for data_file in &data_files {
+                        info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                        file_bytes += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                    }
                     debug_assert_eq!(num_rows as usize, num_rows_in_current_file);
-                    bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                    bytes_completed += file_bytes;
                     rows_completed += num_rows as u64;
-                    files_written += 1;
+                    files_written += data_files.len() as u32;
                     last_fragment.physical_rows = Some(num_rows as usize);
-                    last_fragment.files.push(data_file);
+                    last_fragment.files.extend(data_files);
                     // Notify after pushing the data file so it's tracked for cleanup
                     // if the callback fails.
                     params.progress.complete(last_fragment).await?;
@@ -387,15 +533,19 @@ where
             let last_fragment = fragments.last_mut().ok_or_else(|| {
                 Error::internal("Writer completed a file without a pending fragment")
             })?;
-            seeds.flush(w.as_mut()).await?;
-            let (num_rows, data_file) = w.finish().await?;
+            w.flush_seeds(&mut seeds).await?;
+            let (num_rows, data_files) = w.finish().await?;
             writer = None;
-            info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
-            bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+            let mut file_bytes = 0u64;
+            for data_file in &data_files {
+                info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                file_bytes += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+            }
+            bytes_completed += file_bytes;
             rows_completed += num_rows as u64;
-            files_written += 1;
+            files_written += data_files.len() as u32;
             last_fragment.physical_rows = Some(num_rows as usize);
-            last_fragment.files.push(data_file);
+            last_fragment.files.extend(data_files);
             // Notify after pushing the data file so it's tracked for cleanup
             // if the callback fails.
             params.progress.complete(last_fragment).await?;
@@ -425,26 +575,21 @@ where
         // A retry can reuse a preassigned file and its sidecars. Their paths
         // alone do not establish that this attempt owns them.
         if !has_preassigned_file_name {
-            let unfinished_file = writer
-                .filter(|_| schema.fields_pre_order().any(Field::is_blob_v2))
-                .and_then(|writer| {
-                    let (name, base_id) = writer.data_file_path();
-                    (!name.is_empty()).then(|| (name.to_owned(), base_id))
-                });
-            // The writer has been dropped before deleting published objects.
-            cleanup_fragment_files(
+            let cleanup_blob_sidecars = schema.fields_pre_order().any(Field::is_blob_v2);
+            cleanup_failed_write(
                 &object_store,
                 base_dir,
                 cleanup_bases.as_deref(),
                 &fragments,
-                unfinished_file
-                    .as_ref()
-                    .map(|(name, id)| (name.as_str(), *id)),
+                &mut writer,
+                cleanup_blob_sidecars,
             )
             .await;
             if let Some(local_blob_payloads) = local_blob_payloads {
                 local_blob_payloads.delete_all().await;
             }
+        } else {
+            drop(writer.take());
         }
         return Err(error);
     }
@@ -475,7 +620,7 @@ pub async fn cleanup_data_fragments(
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
 ) {
-    cleanup_fragment_files(object_store, base_dir, target_bases, fragments, None).await;
+    cleanup_fragment_files(object_store, base_dir, target_bases, fragments, &[]).await;
 }
 
 /// Remove uncommitted data files (for example column-patch files) and their
@@ -500,7 +645,7 @@ async fn cleanup_fragment_files(
     base_dir: &Path,
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
-    unfinished_file: Option<(&str, Option<u32>)>,
+    unfinished_files: &[(String, Option<u32>)],
 ) {
     // Deliberately not `referenced_lance_files()`: callers decide which
     // files belong to the failed write. `schema_evolution` passes a live
@@ -511,7 +656,11 @@ async fn cleanup_fragment_files(
         .iter()
         .flat_map(|fragment| &fragment.files)
         .map(|file| (file.path.as_str(), file.base_id))
-        .chain(unfinished_file)
+        .chain(
+            unfinished_files
+                .iter()
+                .map(|(name, base_id)| (name.as_str(), *base_id)),
+        )
         .collect();
     cleanup_written_file_entries(object_store, base_dir, target_bases, &entries).await;
 }
@@ -578,6 +727,228 @@ async fn cleanup_written_file_entries(
     }
 }
 
+/// Writer for one fragment: a single file, or one file per column group.
+///
+/// The outer loop in [`do_write_fragments_impl`] owns fragmentation: it decides
+/// when a fragment ends (row or byte limits) and hands every batch to this
+/// writer. A grouped write only fans each batch out to its per-group writers, so
+/// every file of a fragment shares the same rows.
+#[lance_derive::async_trait]
+trait FragmentWriter: Send {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()>;
+    fn prepare_for_flush(&mut self);
+    /// Bytes written across the fragment (progress) and the largest single
+    /// file's encoded size, including pending encoded buffers (what
+    /// `max_bytes_per_file` bounds).
+    async fn sizes(&mut self) -> Result<(u64, u64)>;
+    /// Embed the pending index seeds in the file(s) that own their columns.
+    async fn flush_seeds(&mut self, seeds: &mut SeedCollector) -> Result<()>;
+    /// Finish every file of the fragment; all report the same row count.
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)>;
+    /// Files finished before a later one failed, so the caller can clean them up.
+    fn take_finished(&mut self) -> Vec<DataFile>;
+    /// Paths of files still open, so the caller can clean up sidecars they
+    /// already published (blob v2).
+    fn unfinished_data_file_paths(&self) -> Vec<(String, Option<u32>)>;
+}
+
+/// [`FragmentWriter`] for a write that produces one file per fragment.
+struct SingleFragmentWriter {
+    inner: Box<dyn GenericWriter>,
+}
+
+#[lance_derive::async_trait]
+impl FragmentWriter for SingleFragmentWriter {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        self.inner.write(batches).await
+    }
+    fn prepare_for_flush(&mut self) {
+        self.inner.prepare_for_flush();
+    }
+    async fn sizes(&mut self) -> Result<(u64, u64)> {
+        let written = self.inner.tell().await?;
+        let encoded = written
+            .checked_add(self.inner.pending_encoded_bytes(written))
+            .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
+        Ok((written, encoded))
+    }
+    async fn flush_seeds(&mut self, seeds: &mut SeedCollector) -> Result<()> {
+        seeds.flush(self.inner.as_mut()).await
+    }
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)> {
+        let (num_rows, data_file) = self.inner.finish().await?;
+        Ok((num_rows, vec![data_file]))
+    }
+    fn take_finished(&mut self) -> Vec<DataFile> {
+        Vec::new()
+    }
+    fn unfinished_data_file_paths(&self) -> Vec<(String, Option<u32>)> {
+        let (name, base_id) = self.inner.data_file_path();
+        (!name.is_empty())
+            .then(|| (name.to_owned(), base_id))
+            .into_iter()
+            .collect()
+    }
+}
+
+/// One file of a grouped fragment.
+struct GroupFileWriter {
+    /// Positions of this group's top-level fields in the batch handed to the
+    /// fragment writer.
+    column_indices: Vec<usize>,
+    /// Their names, used to route index seeds to the file that stores them.
+    column_names: HashSet<String>,
+    writer: Box<dyn GenericWriter>,
+}
+
+/// [`FragmentWriter`] that writes one file per column group.
+struct GroupedFragmentWriter {
+    files: Vec<GroupFileWriter>,
+    /// Files finished before a later group failed, for the caller to delete.
+    finished: Vec<DataFile>,
+}
+
+fn project_batch(batch: &RecordBatch, column_indices: &[usize]) -> Result<RecordBatch> {
+    if column_indices.len() == batch.num_columns() {
+        return Ok(batch.clone());
+    }
+    batch
+        .project(column_indices)
+        .map_err(|error| Error::internal(format!("projecting a column group: {error}")))
+}
+
+#[lance_derive::async_trait]
+impl FragmentWriter for GroupedFragmentWriter {
+    async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        for file in self.files.iter_mut() {
+            let projected = batches
+                .iter()
+                .map(|batch| project_batch(batch, &file.column_indices))
+                .collect::<Result<Vec<_>>>()?;
+            file.writer.write(&projected).await?;
+        }
+        Ok(())
+    }
+    fn prepare_for_flush(&mut self) {
+        for file in self.files.iter_mut() {
+            file.writer.prepare_for_flush();
+        }
+    }
+    async fn sizes(&mut self) -> Result<(u64, u64)> {
+        let mut total = 0u64;
+        let mut largest_encoded = 0u64;
+        for file in self.files.iter_mut() {
+            let written = file.writer.tell().await?;
+            let encoded = written
+                .checked_add(file.writer.pending_encoded_bytes(written))
+                .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
+            total = total
+                .checked_add(written)
+                .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
+            largest_encoded = largest_encoded.max(encoded);
+        }
+        Ok((total, largest_encoded))
+    }
+    async fn flush_seeds(&mut self, seeds: &mut SeedCollector) -> Result<()> {
+        for file in self.files.iter_mut() {
+            seeds
+                .flush_columns(file.writer.as_mut(), &file.column_names)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn finish(&mut self) -> Result<(u32, Vec<DataFile>)> {
+        let mut data_files = Vec::with_capacity(self.files.len());
+        let mut num_rows: Option<u32> = None;
+        for file in self.files.iter_mut() {
+            match file.writer.finish().await {
+                Ok((file_rows, data_file)) => {
+                    if let Some(rows) = num_rows {
+                        if rows != file_rows {
+                            data_files.push(data_file);
+                            self.finished = data_files;
+                            return Err(Error::internal(format!(
+                                "column-group files of one fragment disagree on row count: \
+                                 {rows} vs {file_rows}"
+                            )));
+                        }
+                    } else {
+                        num_rows = Some(file_rows);
+                    }
+                    data_files.push(data_file);
+                }
+                Err(error) => {
+                    // Keep the files that did finish so the caller can delete
+                    // them; the rest abort when the writer is dropped.
+                    self.finished = data_files;
+                    return Err(error);
+                }
+            }
+        }
+        Ok((num_rows.unwrap_or_default(), data_files))
+    }
+    fn take_finished(&mut self) -> Vec<DataFile> {
+        std::mem::take(&mut self.finished)
+    }
+    fn unfinished_data_file_paths(&self) -> Vec<(String, Option<u32>)> {
+        self.files
+            .iter()
+            .filter_map(|file| {
+                let (name, base_id) = file.writer.data_file_path();
+                (!name.is_empty()).then(|| (name.to_owned(), base_id))
+            })
+            .collect()
+    }
+}
+
+/// Clean up a failed write, including files a grouped writer finished before a
+/// later group failed and, when `cleanup_blob_sidecars` is set, the sidecars of
+/// files still open.
+///
+/// The writer is dropped before anything is deleted, so its in-progress files
+/// abort first (LocalWriter removes its temp file; ObjectWriter aborts the
+/// multipart upload).
+async fn cleanup_failed_write(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    cleanup_bases: Option<&[TargetBaseInfo]>,
+    fragments: &[Fragment],
+    writer: &mut Option<Box<dyn FragmentWriter>>,
+    cleanup_blob_sidecars: bool,
+) {
+    let mut owned: Vec<Fragment> = fragments.to_vec();
+    let mut unfinished_files: Vec<(String, Option<u32>)> = Vec::new();
+    if let Some(active) = writer.as_mut() {
+        let finished = active.take_finished();
+        if !finished.is_empty() {
+            let mut fragment = Fragment::new(0);
+            fragment.files = finished;
+            owned.push(fragment);
+        }
+        if cleanup_blob_sidecars {
+            unfinished_files = active.unfinished_data_file_paths();
+        }
+    }
+    drop(writer.take());
+    cleanup_fragment_files(
+        object_store,
+        base_dir,
+        cleanup_bases,
+        &owned,
+        &unfinished_files,
+    )
+    .await;
+}
+
+/// Resolved destination for one output file of a grouped write.
+struct GroupWriterTarget {
+    object_store: Arc<ObjectStore>,
+    /// Directory that directly contains data files (`.../data` for dataset
+    /// roots, or the data-only base root).
+    data_dir: Path,
+    base_id: Option<u32>,
+}
+
 struct WriterGenerator<OpenWriter> {
     /// Default object store (used when no target bases specified)
     object_store: Arc<ObjectStore>,
@@ -590,6 +961,12 @@ struct WriterGenerator<OpenWriter> {
     /// Options every writer starts from; `add_data_dir` and `base_id` follow
     /// the selected base.
     options: WriterOptions,
+    /// Column groups to write as separate files, one per group.
+    write_groups: Option<Vec<Vec<i32>>>,
+    /// Resolved per-group data destinations, aligned with `write_groups`.
+    /// Missing entries (including the synthetic root bucket) use the primary
+    /// dataset base.
+    group_targets: Option<Vec<GroupWriterTarget>>,
     writers_created: AtomicUsize,
     /// Counter for round-robin selection
     next_base_index: AtomicUsize,
@@ -600,6 +977,7 @@ where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         object_store: Arc<ObjectStore>,
         base_dir: &Path,
@@ -607,6 +985,8 @@ where
         open_writer: OpenWriter,
         target_bases_info: Option<Vec<TargetBaseInfo>>,
         options: WriterOptions,
+        write_groups: Option<Vec<Vec<i32>>>,
+        group_targets: Option<Vec<GroupWriterTarget>>,
     ) -> Self {
         Self {
             object_store,
@@ -615,6 +995,8 @@ where
             open_writer,
             target_bases_info,
             options,
+            write_groups,
+            group_targets,
             writers_created: AtomicUsize::new(0),
             next_base_index: AtomicUsize::new(0),
         }
@@ -631,7 +1013,34 @@ where
         })
     }
 
-    pub async fn new_writer(&self) -> Result<(Box<dyn GenericWriter>, Fragment)> {
+    /// Resolve the base and writer options for the next fragment.
+    fn writer_target(&self) -> (Arc<ObjectStore>, Path, WriterOptions) {
+        if let Some(base_info) = self.select_target_base() {
+            (
+                base_info.object_store.clone(),
+                base_info.base_dir.clone(),
+                WriterOptions {
+                    add_data_dir: base_info.is_dataset_root,
+                    // Primary-storage slots stamp no base id, like a write
+                    // without target bases.
+                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
+                    ..self.options.clone()
+                },
+            )
+        } else {
+            (
+                self.object_store.clone(),
+                self.base_dir.clone(),
+                WriterOptions {
+                    add_data_dir: true,
+                    base_id: None,
+                    ..self.options.clone()
+                },
+            )
+        }
+    }
+
+    pub async fn new_writer(&self) -> Result<(Box<dyn FragmentWriter>, Fragment)> {
         let writer_index = self
             .writers_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -642,36 +1051,97 @@ where
         }
         // Use temporary ID 0; will assign ID later.
         let fragment = Fragment::new(0);
+        let (object_store, base_dir, options) = self.writer_target();
 
-        let writer = if let Some(base_info) = self.select_target_base() {
-            (self.open_writer)(
-                base_info.object_store.clone(),
-                self.schema.clone(),
-                base_info.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: base_info.is_dataset_root,
-                    // Primary-storage slots stamp no base id, like a write
-                    // without target bases.
-                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
-                    ..self.options.clone()
-                },
-            )
-            .await?
-        } else {
-            (self.open_writer)(
-                self.object_store.clone(),
-                self.schema.clone(),
-                self.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: true,
-                    base_id: None,
-                    ..self.options.clone()
-                },
-            )
-            .await?
+        let Some(groups) = self.write_groups.as_ref() else {
+            let writer =
+                (self.open_writer)(object_store, self.schema.clone(), base_dir, options).await?;
+            return Ok((Box::new(SingleFragmentWriter { inner: writer }), fragment));
         };
 
-        Ok((writer, fragment))
+        // One file per group, plus a root bucket for the fields that cannot
+        // live in a group (blob, spilled lineage).
+        let mut buckets = groups.clone();
+        let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let root_fields: Vec<i32> = self
+            .schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .filter(|field| !grouped.contains(field))
+            .collect();
+        if !root_fields.is_empty() {
+            buckets.push(root_fields);
+        }
+        let bucket_count = buckets.len().max(1) as u64;
+        // Every file keeps its own cache; share the fixed budget across them.
+        let data_cache_bytes = options
+            .file_writer_options
+            .data_cache_bytes
+            .unwrap_or(8 * 1024 * 1024)
+            .checked_div(bucket_count)
+            .unwrap_or(0)
+            .max(1024 * 1024);
+
+        let positions: HashMap<i32, usize> = self
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.id, index))
+            .collect();
+
+        let mut files = Vec::with_capacity(buckets.len());
+        for (bucket_index, fields) in buckets.iter().enumerate() {
+            let projected = self.schema.project_by_ids(fields, true);
+            let group_target = self
+                .group_targets
+                .as_ref()
+                .and_then(|targets| targets.get(bucket_index));
+            let (target_store, target_dir, target_base_id, add_data_dir) =
+                if let Some(target) = group_target {
+                    (
+                        target.object_store.clone(),
+                        target.data_dir.clone(),
+                        target.base_id,
+                        false,
+                    )
+                } else {
+                    (object_store.clone(), base_dir.clone(), None, true)
+                };
+            let options = WriterOptions {
+                add_data_dir,
+                base_id: target_base_id,
+                file_writer_options: FileWriterOptions {
+                    data_cache_bytes: Some(data_cache_bytes),
+                    ..options.file_writer_options.clone()
+                },
+                ..options.clone()
+            };
+            let writer = (self.open_writer)(target_store, projected, target_dir, options).await?;
+            let mut column_indices = Vec::with_capacity(fields.len());
+            let mut column_names = HashSet::with_capacity(fields.len());
+            for field in self.schema.fields.iter() {
+                if fields.contains(&field.id) {
+                    if let Some(index) = positions.get(&field.id) {
+                        column_indices.push(*index);
+                    }
+                    column_names.insert(field.name.clone());
+                }
+            }
+            files.push(GroupFileWriter {
+                column_indices,
+                column_names,
+                writer,
+            });
+        }
+        Ok((
+            Box::new(GroupedFragmentWriter {
+                files,
+                finished: Vec::new(),
+            }),
+            fragment,
+        ))
     }
 }
 
@@ -753,6 +1223,14 @@ pub async fn write_fragments_with_v1_buffer_accounting(
     } else {
         SeedCollector::disabled()
     };
+    let write_groups = planned_write_groups(
+        version,
+        dataset,
+        &schema,
+        &params,
+        preassigned_data_file_name.is_some(),
+        target_bases_info.is_some(),
+    )?;
     let fragments = Box::pin(write_fragments_direct_with_v1_buffer_accounting(
         version,
         dataset,
@@ -770,6 +1248,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         sidecar_rewrite,
         v1_buffer_accounting,
         pending_single_puts,
+        write_groups,
     ))
     .await?;
     Ok((fragments, schema))
@@ -809,6 +1288,9 @@ pub async fn write_fragments_direct(
         sidecar_rewrite,
         None,
         None,
+        // This builder writes ad-hoc fragments; grouped output is only produced
+        // by the dataset write path.
+        None,
     )
     .await
 }
@@ -831,6 +1313,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
     pending_single_puts: Option<PendingSinglePutCollector>,
+    write_groups: Option<Vec<Vec<i32>>>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -912,6 +1395,31 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
     let pending_for_open = pending_single_puts.clone();
+    // Persisted groups may live on different registered bases. Keep each
+    // group's output file on its owning base while the writer emits the
+    // per-group files for this fragment.
+    let group_base_ids = match (dataset, write_groups.as_ref()) {
+        (Some(dataset), Some(groups)) => Some(
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .first()
+                        .and_then(|first| {
+                            dataset
+                                .manifest()
+                                .column_manifests
+                                .iter()
+                                .find(|reference| reference.field_ids.contains(first))
+                                .map(|reference| reference.base_id)
+                        })
+                        .unwrap_or(None)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (None, Some(groups)) => Some(vec![None; groups.len()]),
+        _ => None,
+    };
     do_write_fragments_impl(
         version,
         dataset,
@@ -938,6 +1446,8 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         created_blob_payloads,
         dictionary_budget,
         pending_single_puts,
+        write_groups,
+        group_base_ids,
     )
     .await
 }
@@ -1021,6 +1531,445 @@ mod tests {
             .try_collect()
             .await
             .unwrap()
+    }
+
+    fn assigned_schema(arrow_schema: &ArrowSchema) -> Schema {
+        let mut schema = Schema::try_from(arrow_schema).unwrap();
+        schema.try_assign_new_table_field_ids().unwrap();
+        schema
+    }
+
+    #[test]
+    fn planned_write_groups_covers_new_table_groups_and_fallbacks() {
+        fn planned_write_groups_unwrap(
+            version: ConcreteFileVersion,
+            dataset: Option<&Table>,
+            schema: &Schema,
+            params: &WriteParams,
+            has_preassigned_name: bool,
+            has_target_bases: bool,
+        ) -> Option<Vec<Vec<i32>>> {
+            planned_write_groups(
+                version,
+                dataset,
+                schema,
+                params,
+                has_preassigned_name,
+                has_target_bases,
+            )
+            .unwrap()
+        }
+
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        let wide_arrow_schema = Arc::new(ArrowSchema::new(
+            (0..64)
+                .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = assigned_schema(wide_arrow_schema.as_ref());
+        let expected: Vec<Vec<i32>> = schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .collect::<Vec<_>>()
+            .chunks(8)
+            .map(<[i32]>::to_vec)
+            .collect();
+        assert_eq!(expected.len(), 8);
+
+        let fixed = WriteParams {
+            column_groups: ColumnGroupMode::Fixed(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &schema,
+                &fixed,
+                false,
+                false
+            ),
+            Some(expected.clone())
+        );
+        let auto = WriteParams {
+            column_groups: ColumnGroupMode::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &schema,
+                &auto,
+                false,
+                false
+            ),
+            Some(expected)
+        );
+
+        // Paths that must keep the single-file writer.
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V1,
+                None,
+                &schema,
+                &fixed,
+                false,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &schema,
+                &fixed,
+                true,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &schema,
+                &fixed,
+                false,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &schema,
+                &WriteParams::default(),
+                false,
+                false
+            )
+            .is_none()
+        );
+
+        // A single group stays on the single-file path.
+        let narrow_arrow_schema = Arc::new(ArrowSchema::new(
+            (0..8)
+                .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let narrow_schema = assigned_schema(narrow_arrow_schema.as_ref());
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &narrow_schema,
+                &fixed,
+                false,
+                false
+            )
+            .is_none()
+        );
+
+        // Dictionary-typed schemas are not grouped.
+        let mut dict_fields = (0..8)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        dict_fields.push(ArrowField::new(
+            "dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ));
+        let dict_schema = Schema::try_from(&ArrowSchema::new(dict_fields)).unwrap();
+        assert!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &dict_schema,
+                &fixed,
+                false,
+                false
+            )
+            .is_none()
+        );
+
+        // Blob and spilled-lineage fields stay in the root bucket and are not
+        // part of the planned groups.
+        let expected_16: Vec<Vec<i32>> = schema
+            .fields
+            .iter()
+            .take(16)
+            .map(|field| field.id)
+            .collect::<Vec<_>>()
+            .chunks(8)
+            .map(<[i32]>::to_vec)
+            .collect();
+        let mut blob_fields = (0..16)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        blob_fields.push(blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default(),
+        ));
+        let blob_schema = assigned_schema(&ArrowSchema::new(blob_fields));
+        assert_eq!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &blob_schema,
+                &fixed,
+                false,
+                false
+            ),
+            Some(expected_16.clone())
+        );
+
+        let lineage_arrow_schema = ArrowSchema::new(
+            (0..16)
+                .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let mut lineage_schema = assigned_schema(&lineage_arrow_schema);
+        let mut lineage = Field::try_from(&ArrowField::new(
+            lance_core::ROW_ID,
+            DataType::UInt64,
+            false,
+        ))
+        .unwrap();
+        lineage.id = lance_core::ROW_ID_FIELD_ID;
+        lineage_schema.fields.push(lineage);
+        assert_eq!(
+            planned_write_groups_unwrap(
+                ConcreteFileVersion::V2_3,
+                None,
+                &lineage_schema,
+                &fixed,
+                false,
+                false
+            ),
+            Some(expected_16)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_writes_one_file_per_column_group() {
+        use arrow_array::{ArrayRef, Int32Array};
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        const COLUMNS: usize = 64;
+        const ROWS: usize = 12;
+        let fields = (0..COLUMNS)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let arrow_schema = Arc::new(ArrowSchema::new(fields));
+        let columns = (0..COLUMNS)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+        let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            arrow_schema,
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("grouped-create");
+        let (fragments, written_schema) = write_fragments(
+            ConcreteFileVersion::V2_3,
+            None,
+            store.clone(),
+            &base,
+            schema,
+            stream,
+            WriteParams {
+                max_rows_per_file: 4,
+                column_groups: ColumnGroupMode::Fixed(8),
+                ..Default::default()
+            },
+            FragmentWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fragments.len(), 3);
+        let groups: Vec<Vec<i32>> = written_schema
+            .fields
+            .chunks(8)
+            .map(|chunk| chunk.iter().map(|field| field.id).collect())
+            .collect();
+        assert_eq!(groups.len(), 8);
+        for fragment in &fragments {
+            assert_eq!(fragment.physical_rows, Some(4));
+            assert_eq!(fragment.files.len(), 8);
+            let mut covered = Vec::new();
+            for file in &fragment.files {
+                let mut fields = file.fields.to_vec();
+                fields.sort_unstable();
+                let matched = groups
+                    .iter()
+                    .position(|group| {
+                        let mut expected = group.clone();
+                        expected.sort_unstable();
+                        expected == fields
+                    })
+                    .expect("each file must hold exactly one column group");
+                covered.push(matched);
+            }
+            covered.sort_unstable();
+            assert_eq!(covered, (0..8).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn create_commit_places_grouped_files_in_column_groups() {
+        use arrow_array::{ArrayRef, Int32Array};
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        const COLUMNS: usize = 64;
+        let fields = (0..COLUMNS)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let arrow_schema = Arc::new(ArrowSchema::new(fields));
+        let columns = (0..COLUMNS)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..4).map(|row| (column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(arrow_schema, columns).unwrap();
+        let table = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                column_groups: ColumnGroupMode::Fixed(8),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let manifest = table.manifest();
+        assert_eq!(manifest.column_groups_pack_size().unwrap(), Some(8));
+        assert_eq!(manifest.column_manifests.len(), 8);
+        assert_eq!(table.count_fragments(), 1);
+        let owners = lance_table::format::top_level_owner_map(&table.schema().fields);
+        for fragment in table.fragments().iter() {
+            assert_eq!(fragment.files.len(), 8);
+            for file in &fragment.files {
+                let tops = lance_table::format::file_top_level_fields(file, &owners)
+                    .expect("files only cover schema fields");
+                let matching_groups = manifest
+                    .column_manifests
+                    .iter()
+                    .filter(|reference| {
+                        tops.iter().all(|field| reference.field_ids.contains(field))
+                    })
+                    .count();
+                assert_eq!(matching_groups, 1, "file {} spans groups", file.path);
+            }
+        }
+    }
+
+    struct FailingFinishWriter {
+        writer: Box<dyn GenericWriter>,
+    }
+
+    #[lance_derive::async_trait]
+    impl GenericWriter for FailingFinishWriter {
+        async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+            self.writer.write(batches).await
+        }
+        fn prepare_for_flush(&mut self) {
+            self.writer.prepare_for_flush();
+        }
+        fn data_file_path(&self) -> (&str, Option<u32>) {
+            self.writer.data_file_path()
+        }
+        async fn tell(&mut self) -> Result<u64> {
+            self.writer.tell().await
+        }
+        fn pending_encoded_bytes(&self, position: u64) -> u64 {
+            self.writer.pending_encoded_bytes(position)
+        }
+        async fn finish(&mut self) -> Result<(u32, DataFile)> {
+            Err(Error::io("group finish failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_finish_error_cleans_up_finished_group_files() {
+        use arrow_array::{ArrayRef, Int32Array};
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![3, 4])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        schema.try_assign_new_table_field_ids().unwrap();
+        let ids: Vec<i32> = schema.fields.iter().map(|field| field.id).collect();
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("grouped-failure");
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opened_for_writer = opened.clone();
+        let error = do_write_fragments_impl(
+            ConcreteFileVersion::V2_3,
+            None,
+            store.clone(),
+            &base,
+            &schema,
+            futures::stream::iter([Ok(vec![batch])]).boxed(),
+            WriteParams {
+                max_rows_per_file: 8,
+                ..Default::default()
+            },
+            move |store, schema, base, options| {
+                let opened = opened_for_writer.clone();
+                async move {
+                    let writer =
+                        open_writer(ConcreteFileVersion::V2_3, &store, &schema, &base, options)
+                            .await?;
+                    if opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                        Ok(Box::new(FailingFinishWriter { writer }) as Box<dyn GenericWriter>)
+                    } else {
+                        Ok(writer)
+                    }
+                }
+            },
+            None,
+            None,
+            SeedCollector::disabled(),
+            None,
+            None,
+            None,
+            None,
+            Some(vec![vec![ids[0]], vec![ids[1]]]),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(error.to_string().contains("group finish failed"), "{error}");
+        assert!(
+            data_file_paths(&store, &base.join(DATA_DIR))
+                .await
+                .is_empty()
+        );
     }
 
     #[rstest::rstest]
@@ -1392,6 +2341,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1625,6 +2575,8 @@ mod tests {
             open_v2_1_test_writer,
             Some(target_bases),
             WriterOptions::default(),
+            None,
+            None,
         );
 
         // Create a writer
@@ -1738,6 +2690,8 @@ mod tests {
             open_v2_1_test_writer,
             Some(target_bases),
             WriterOptions::default(),
+            None,
+            None,
         );
 
         // Create test batch
@@ -1752,8 +2706,8 @@ mod tests {
         for _ in 0..6 {
             let (mut writer, _fragment) = writer_generator.new_writer().await.unwrap();
             writer.write(std::slice::from_ref(&batch)).await.unwrap();
-            let (_num_rows, data_file) = writer.finish().await.unwrap();
-            base_ids.push(data_file.base_id.unwrap());
+            let (_num_rows, data_files) = writer.finish().await.unwrap();
+            base_ids.push(data_files[0].base_id.unwrap());
         }
 
         // Verify round-robin pattern: 1, 2, 3, 1, 2, 3

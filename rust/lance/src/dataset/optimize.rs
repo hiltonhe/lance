@@ -94,6 +94,7 @@ use crate::{Dataset, Result};
 
 mod hooks;
 mod planner;
+mod regroup;
 pub mod remapping;
 
 pub use lance_table_runtime::blob::evacuation::{PackEvacuationMetrics, PackEvacuationOptions};
@@ -101,6 +102,7 @@ pub use planner::{
     CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
     CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
+pub use regroup::{RegroupMetrics, regroup_columns};
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
     COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
@@ -110,6 +112,17 @@ pub use runtime::{
 };
 
 use hooks::LanceCompactionHooks;
+
+/// Restore per-group files without changing the group width.
+///
+/// Compaction and update repair use this so routine maintenance does not split
+/// an anchored group; the explicit [`regroup_columns`] keeps that freedom.
+pub(crate) async fn regroup_columns_preserving_groups(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    regroup::regroup_columns_preserving_groups(dataset, options).await
+}
 
 /// Compacts the files in the dataset.
 ///
@@ -157,6 +170,7 @@ pub async fn compact_files_with_planner(
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let plan = planner.plan(dataset).await?;
+    let regroup_options = plan.options().clone();
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
     let result = runtime::execute_compaction_plan_with_stages(
@@ -167,8 +181,25 @@ pub async fn compact_files_with_planner(
     )
     .await;
     (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
-    let metrics = result?;
+    let mut metrics = result?;
     scope.finish();
+
+    // A fragment rewrite writes one all-column file per output fragment. That
+    // file spans every column group, so without this pass a routine compaction
+    // would either leave the file in the root or drop the column-group layout.
+    // Repacking the rewritten fragments restores per-group files without moving
+    // rows. This is a no-op for datasets without column groups.
+    if let Some(regroup) =
+        regroup::regroup_columns_preserving_groups(dataset, &regroup_options).await?
+    {
+        info!(
+            "Regrouped {} fragments into per-column-group files: +{} / -{} files",
+            regroup.fragments, regroup.files_added, regroup.files_removed
+        );
+        metrics.files_added += regroup.files_added;
+        metrics.files_removed += regroup.files_removed;
+    }
+
     Ok(metrics)
 }
 

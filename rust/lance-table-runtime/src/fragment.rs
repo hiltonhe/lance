@@ -44,7 +44,7 @@ pub use read_context::{FragmentReadContext, ScanOptions, scan_fragments};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
 #[doc(hidden)]
-pub use updater::Updater;
+pub use updater::{ColumnGroupWriteTarget, Updater};
 pub use write::FragmentCreateBuilder;
 #[doc(hidden)]
 pub use write::generate_random_filename;

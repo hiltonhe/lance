@@ -7,6 +7,7 @@ mod data_file_part;
 mod dataset_aggregate;
 mod dataset_blob;
 mod dataset_clustering_metadata;
+mod dataset_column_groups;
 mod dataset_common;
 mod dataset_concurrency_store;
 mod dataset_extension_types;

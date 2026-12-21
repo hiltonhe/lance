@@ -40,8 +40,14 @@ use lance_index::{
         inverted::tokenizer::InvertedIndexParams,
     },
 };
+use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
-use std::{collections::HashMap, future::IntoFuture, sync::Arc};
+use object_store::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    future::IntoFuture,
+    sync::Arc,
+};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
@@ -457,7 +463,7 @@ fn execute_segment<'a>(
         )?;
 
         let index_id = options.index_uuid.unwrap_or_else(Uuid::new_v4);
-        let index_dir = dataset.indices_dir().join(index_id.to_string());
+        let index_dir = dataset.new_index_dir(index_id);
         if options.index_uuid.is_none() {
             artifacts.push_minted_index_dir(index_dir);
         } else if dataset
@@ -684,10 +690,8 @@ fn execute_segment<'a>(
                     ext.create_index(dataset, column, &index_id, options.params)
                         .await?;
                 }
-                let index_dir = dataset.indices_dir().join(index_id.to_string());
-                let files =
-                    list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir)
-                        .await?;
+                let (index_store, index_dir) = dataset.new_index_location(index_id);
+                let files = list_index_files_with_sizes(index_store.as_ref(), &index_dir).await?;
                 (
                     vector_index_details_default(),
                     // An extension writes its own files and this build cannot
@@ -763,6 +767,8 @@ pub struct CreateIndexBuilder<'a> {
     replace: bool,
     /// Transaction properties to store with this commit.
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+    /// Target base for index files; metadata gets the same `base_id`.
+    index_base: Option<u32>,
 }
 
 impl<'a> CreateIndexBuilder<'a> {
@@ -778,6 +784,7 @@ impl<'a> CreateIndexBuilder<'a> {
             name: None,
             replace: false,
             transaction_properties: None,
+            index_base: None,
         }
     }
 
@@ -796,6 +803,59 @@ impl<'a> CreateIndexBuilder<'a> {
     pub fn replace(mut self, replace: bool) -> Self {
         self.replace = replace;
         self
+    }
+
+    /// Store the index files on a registered base and stamp `base_id` into the
+    /// index metadata. The build routes its writers to that base and validates
+    /// that it matches the owning column group's base when the indexed fields
+    /// belong to a group.
+    pub fn base_id(mut self, base_id: Option<u32>) -> Self {
+        self.index_base = base_id;
+        self
+    }
+
+    /// Install the temporary index write target for a base-local build.
+    ///
+    /// Returns the previous target to restore after the build. When the target
+    /// is already installed for the same base (for example, from
+    /// `Dataset::create_index_on_base`), leaves it in place.
+    async fn install_base_write_target(
+        &mut self,
+    ) -> Result<Option<Option<(u32, Arc<ObjectStore>, Path)>>> {
+        let Some(base_id) = self.index_base else {
+            return Ok(None);
+        };
+        if !self.dataset.manifest.base_paths.contains_key(&base_id) {
+            return Err(Error::invalid_input(format!(
+                "index base id {base_id} is not registered on this dataset"
+            )));
+        }
+        let field_ids = self
+            .options
+            .columns
+            .iter()
+            .map(|column| {
+                self.dataset
+                    .schema()
+                    .field(column.as_str())
+                    .map(|field| field.id)
+                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure_index_base_matches_group(self.dataset, &field_ids, base_id)?;
+        if self
+            .dataset
+            .index_write_target
+            .as_ref()
+            .is_some_and(|(current, _, _)| *current == base_id)
+        {
+            return Ok(None);
+        }
+        let store = self.dataset.object_store(Some(base_id)).await?;
+        let dir = self.dataset.index_dir_for_base(Some(base_id))?;
+        let previous = self.dataset.index_write_target.take();
+        self.dataset.index_write_target = Some((base_id, store, dir));
+        Ok(Some(previous))
     }
 
     pub fn train(mut self, train: bool) -> Self {
@@ -864,10 +924,12 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
-            let (index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
+            let (mut index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
+            index.base_id = self.index_base;
             if can_record_build {
                 super::provenance::record_built_coverage(self.dataset, &index).await?;
             }
@@ -881,6 +943,9 @@ impl<'a> CreateIndexBuilder<'a> {
                     &self.dataset.table_state.base,
                 )
                 .await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         let (index_metadata, observed) = result?;
         observed.finish();
@@ -989,6 +1054,7 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
         self.dataset.ensure_published()?;
+        let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
@@ -998,6 +1064,9 @@ impl<'a> CreateIndexBuilder<'a> {
                     &self.dataset.table_state.base,
                 )
                 .await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         result
     }
@@ -1194,8 +1263,7 @@ impl<'a> CreateIndexBuilder<'a> {
             .collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
-            artifacts
-                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1217,7 +1285,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
@@ -1227,9 +1295,12 @@ impl<'a> CreateIndexBuilder<'a> {
             metadata.minor_version = written_minor_version(&metadata);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
             let segments = vec![metadata.into_index_segment()?];
-            let new_indices =
+            let mut new_indices =
                 build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                     .await?;
+            for index in &mut new_indices {
+                index.base_id = self.index_base;
+            }
 
             // Collect all same-name indices for removal when replace is set
             let removed_indices = if self.replace {
@@ -1268,8 +1339,7 @@ impl<'a> CreateIndexBuilder<'a> {
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
             let segment_uuid = Uuid::new_v4();
-            artifacts
-                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1292,7 +1362,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
@@ -1309,9 +1379,12 @@ impl<'a> CreateIndexBuilder<'a> {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
-        let new_indices =
+        let mut new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
+        for index in &mut new_indices {
+            index.base_id = self.index_base;
+        }
         let built_indices = new_indices.clone();
 
         let removed_indices = if self.replace {
@@ -1522,6 +1595,166 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.execute())
+    }
+}
+
+fn ensure_index_base_matches_group(
+    dataset: &Dataset,
+    field_ids: &[i32],
+    target_base: u32,
+) -> Result<()> {
+    for reference in &dataset.manifest.column_manifests {
+        if field_ids
+            .iter()
+            .all(|field| reference.field_ids.contains(field))
+        {
+            if let Some(group_base) = reference.base_id
+                && group_base != target_base
+            {
+                return Err(Error::invalid_input(format!(
+                    "index target base {target_base} does not match column group {} base {group_base};                      a group-owned index must live on the group's base",
+                    reference.group_id
+                )));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+impl Dataset {
+    /// Build an index directly on a registered base.
+    ///
+    /// All index formats route their writers to the target base. When the
+    /// indexed fields belong to a co-located column group, the index metadata
+    /// is owned by that group's manifest; otherwise it remains a root/global
+    /// index with `IndexMetadata::base_id` set.
+    pub async fn create_index_on_base(
+        &mut self,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        replace: bool,
+        target_base: u32,
+    ) -> Result<IndexMetadata> {
+        let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        let field_ids: Vec<i32> = columns
+            .iter()
+            .map(|column| {
+                self.schema()
+                    .field(column)
+                    .map(|field| field.id)
+                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure_index_base_matches_group(self, &field_ids, target_base)?;
+        // Route all index writers through the target base. Scalar builds have
+        // used this path directly; vector builds use the same LanceIndexStore
+        // and no longer need a build-at-root-then-copy fallback.
+        let store = self.object_store(Some(target_base)).await?;
+        let dir = self.index_dir_for_base(Some(target_base))?;
+        let previous = self.index_write_target.take();
+        self.index_write_target = Some((target_base, store, dir));
+        let result = CreateIndexBuilder::new(self, columns, index_type, params)
+            .name(index_name)
+            .replace(replace)
+            .base_id(Some(target_base))
+            .execute()
+            .await;
+        self.index_write_target = previous;
+        result
+    }
+
+    /// Copy an existing index's files to a registered base and update
+    /// `IndexMetadata::base_id`. The old files stay for old versions and GC.
+    pub async fn move_index_to_base(&mut self, name: &str, target_base: u32) -> Result<()> {
+        let names = [name.to_string()];
+        self.move_indices_to_base(&names, target_base).await
+    }
+
+    /// Copy the files of one or more logical indices to `target_base` and
+    /// replace their metadata in a single commit.
+    ///
+    /// This is the bulk form of [`Self::move_index_to_base`], used when a
+    /// column group and all of its co-located indices move together.
+    pub(crate) async fn move_indices_to_base(
+        &mut self,
+        names: &[String],
+        target_base: u32,
+    ) -> Result<()> {
+        if !self.manifest.base_paths.contains_key(&target_base) {
+            return Err(Error::invalid_input(format!(
+                "index base id {target_base} is not registered on this dataset"
+            )));
+        }
+        let mut indices = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            let found = self.load_indices_by_name(name).await?;
+            if found.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "index `{name}` does not exist"
+                )));
+            }
+            for index in found {
+                if seen.insert(index.uuid) {
+                    indices.push(index);
+                }
+            }
+        }
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let field_ids: Vec<i32> = indices
+            .iter()
+            .flat_map(|index| index.fields.iter().copied())
+            .collect();
+        ensure_index_base_matches_group(self, &field_ids, target_base)?;
+        let target_root = self.index_dir_for_base(Some(target_base))?;
+        let target_store = self.object_store(Some(target_base)).await?;
+        let mut updated = Vec::with_capacity(indices.len());
+        let mut changed = false;
+        for index in &indices {
+            if index.base_id == Some(target_base) {
+                updated.push(index.clone());
+                continue;
+            }
+            let source_root = self.indice_files_dir(index)?;
+            let source_store = self.object_store(index.base_id).await?;
+            let source_dir = source_root.join(index.uuid.to_string());
+            let target_dir = target_root.clone().join(index.uuid.to_string());
+            let files = if let Some(files) = &index.files {
+                files.clone()
+            } else {
+                list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
+            };
+            for file in &files {
+                let source_path = source_dir.clone().join(file.path.as_str());
+                let target_path = target_dir.clone().join(file.path.as_str());
+                let bytes = source_store.read_one_all(&source_path).await?;
+                target_store.put(&target_path, &bytes).await?;
+            }
+            let mut moved = index.clone();
+            moved.base_id = Some(target_base);
+            moved.files = Some(files);
+            updated.push(moved);
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        let transaction = TransactionBuilder::new(
+            self.manifest.version,
+            Operation::CreateIndex {
+                new_indices: updated,
+                removed_indices: indices,
+            },
+        )
+        .build();
+        self.apply_commit(transaction, &Default::default(), &Default::default())
+            .await?;
+        Ok(())
     }
 }
 

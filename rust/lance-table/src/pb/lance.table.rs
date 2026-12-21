@@ -1047,6 +1047,30 @@ pub struct Manifest {
     /// This field must be present if and only if writer bit 26 is set.
     #[prost(message, optional, tag = "27")]
     pub table_uuid: ::core::option::Option<Uuid>,
+    /// References to per-group manifests (unstable column-group manifests).
+    ///
+    /// When non-empty, a data file whose fields are all inside one group may be
+    /// omitted from `DataFragment.files` and described by the referenced group
+    /// manifest instead. Files that span groups stay in the root manifest. A
+    /// reader must load every referenced group and merge its files back into the
+    /// fragments before using the manifest; a reader that does not understand
+    /// this field would silently miss data, so it must refuse the dataset
+    /// (feature flag 1 << 27; provisional bit, pending maintainer confirmation).
+    #[prost(message, repeated, tag = "28")]
+    pub column_manifests: ::prost::alloc::vec::Vec<ColumnManifestRef>,
+    /// Ordered top-level field directory used when the root manifest omits
+    /// `fields` (schema sharding; see feature flag 1 << 28; provisional bit,
+    /// pending maintainer confirmation).
+    ///
+    /// Each entry names one top-level field and its id. The field definition
+    /// (type, nullability, children, metadata) lives in the column-group manifest
+    /// whose `field_ids` contains that id. A reader that understands this field
+    /// loads the referenced group manifests, assembles the full schema, and only
+    /// then uses the dataset. A reader that does not understand the flag must
+    /// refuse the dataset: an empty `fields` list would otherwise look like a
+    /// table with no columns.
+    #[prost(message, repeated, tag = "29")]
+    pub schema_directory: ::prost::alloc::vec::Vec<SchemaFieldDirectory>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1136,6 +1160,112 @@ impl ::prost::Name for Manifest {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.Manifest".into()
+    }
+}
+/// One top-level field of a sharded root manifest. (Unstable.)
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SchemaFieldDirectory {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub id: i32,
+}
+impl ::prost::Name for SchemaFieldDirectory {
+    const NAME: &'static str = "SchemaFieldDirectory";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.SchemaFieldDirectory".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.SchemaFieldDirectory".into()
+    }
+}
+/// Reference from the root manifest to one column-group manifest.
+/// (Unstable; see the Column-Group Manifest specification.)
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ColumnManifestRef {
+    /// Identifier of the group, unique within the dataset. The smallest
+    /// top-level field id in the group.
+    #[prost(uint32, tag = "1")]
+    pub group_id: u32,
+    /// Top-level field ids owned by this group.
+    #[prost(int32, repeated, tag = "2")]
+    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// Path of the group manifest relative to the dataset root, for example
+    /// "_column_manifests/ab/abcdef....manifest".
+    #[prost(string, tag = "3")]
+    pub manifest_path: ::prost::alloc::string::String,
+    /// If set, the group's manifest lives on this base path (see base_paths).
+    #[prost(uint32, optional, tag = "4")]
+    pub base_id: ::core::option::Option<u32>,
+    /// Size of the group manifest object in bytes, when known.
+    #[prost(uint64, optional, tag = "5")]
+    pub manifest_size: ::core::option::Option<u64>,
+    /// Whether this group manifest currently owns index metadata.
+    /// `None` means the writer predates this hint.
+    #[prost(bool, optional, tag = "6")]
+    pub has_indices: ::core::option::Option<bool>,
+}
+impl ::prost::Name for ColumnManifestRef {
+    const NAME: &'static str = "ColumnManifestRef";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnManifestRef".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnManifestRef".into()
+    }
+}
+/// Immutable manifest for one column group. (Unstable.)
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ColumnManifest {
+    #[prost(uint32, tag = "1")]
+    pub group_id: u32,
+    #[prost(int32, repeated, tag = "2")]
+    pub field_ids: ::prost::alloc::vec::Vec<i32>,
+    /// One entry per table fragment that has files for this group, ordered by
+    /// fragment id.
+    #[prost(message, repeated, tag = "3")]
+    pub fragments: ::prost::alloc::vec::Vec<ColumnFragmentData>,
+    /// Definitions of this group's top-level fields and their descendants, when
+    /// the root omits `fields` (schema sharding, feature flag 1 << 28; provisional
+    /// bit). Empty for the legacy layout, where the root carries the full schema.
+    #[prost(message, repeated, tag = "4")]
+    pub fields: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
+    /// Index segments owned by this group. Index files live on the group's base
+    /// (or root for legacy groups); root `Manifest.indices` only carries global
+    /// indices.
+    #[prost(message, repeated, tag = "5")]
+    pub indices: ::prost::alloc::vec::Vec<IndexMetadata>,
+}
+impl ::prost::Name for ColumnManifest {
+    const NAME: &'static str = "ColumnManifest";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnManifest".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnManifest".into()
+    }
+}
+/// The files of one column group within one table fragment. The fragment
+/// itself (row count, deletion file, row ids) is described by the root
+/// manifest's DataFragment with the same fragment id. (Unstable.)
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ColumnFragmentData {
+    #[prost(uint64, tag = "1")]
+    pub fragment_id: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub files: ::prost::alloc::vec::Vec<DataFile>,
+}
+impl ::prost::Name for ColumnFragmentData {
+    const NAME: &'static str = "ColumnFragmentData";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.ColumnFragmentData".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.ColumnFragmentData".into()
     }
 }
 /// external dataset base path
@@ -2032,7 +2162,7 @@ pub struct Transaction {
     /// a newer writer, and must treat it as unknown rather than fail.
     #[prost(
         oneof = "transaction::Operation",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117"
     )]
     pub operation: ::core::option::Option<transaction::Operation>,
 }
@@ -2281,6 +2411,38 @@ pub mod transaction {
         }
         fn type_url() -> ::prost::alloc::string::String {
             "/lance.table.Transaction.Merge".into()
+        }
+    }
+    /// Add columns to existing fragments without carrying the full fragment list.
+    ///
+    /// Every entry names an existing fragment and lists only the data files added
+    /// to it; the builder merges those files into the fragment from the manifest
+    /// it builds on. New fragments must use Merge or Append. Requires the
+    /// column-group manifest capability; it is written only when the dataset
+    /// already uses column-group manifests. Writers that do not understand this
+    /// arm must refuse to write the dataset.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct MergeDelta {
+        #[prost(message, repeated, tag = "1")]
+        pub fragments: ::prost::alloc::vec::Vec<super::DataFragment>,
+        #[prost(message, repeated, tag = "2")]
+        pub schema: ::prost::alloc::vec::Vec<::lance_file::format::pb::Field>,
+        #[prost(map = "string, bytes", tag = "3")]
+        pub schema_metadata: ::std::collections::HashMap<
+            ::prost::alloc::string::String,
+            ::prost::alloc::vec::Vec<u8>,
+        >,
+        #[prost(bool, tag = "4")]
+        pub preserves_nullability: bool,
+    }
+    impl ::prost::Name for MergeDelta {
+        const NAME: &'static str = "MergeDelta";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.Transaction.MergeDelta".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.Transaction.MergeDelta".into()
         }
     }
     /// An operation that projects a subset of columns, altering the schema.
@@ -2708,6 +2870,8 @@ pub mod transaction {
         /// manifest field it ignores (#9482).
         #[prost(message, tag = "116")]
         CompositeOperation(crate::format::pb_actions::CompositeOperation),
+        #[prost(message, tag = "117")]
+        MergeDelta(MergeDelta),
     }
 }
 impl ::prost::Name for Transaction {

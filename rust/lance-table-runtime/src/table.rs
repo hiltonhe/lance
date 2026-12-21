@@ -21,10 +21,7 @@ use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
 use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
-use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VersionTagResolver},
-    manifest::read_manifest,
-};
+use lance_table::io::commit::{CommitHandler, ManifestLocation, VersionTagResolver};
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
 use prost::Message;
@@ -34,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
-use crate::manifest::TaggedManifest;
+use crate::manifest::{TaggedManifest, load_manifest_for_read};
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -491,6 +488,7 @@ impl<'a> TableView<'a> {
             Table::load_tagged_manifest(
                 &self.state.object_store,
                 &mut manifest_location,
+                &new_location.path,
                 &new_location.uri,
                 &self.state.session,
             )
@@ -499,6 +497,7 @@ impl<'a> TableView<'a> {
             let (manifest, _) = Table::get_manifest_with_tail(
                 &self.state.object_store,
                 &mut manifest_location.clone(),
+                &new_location.path,
                 &new_location.uri,
                 &self.state.session,
                 None,
@@ -651,6 +650,7 @@ impl<'a> TableView<'a> {
         let manifest = Table::get_manifest(
             &self.state.object_store,
             &location,
+            &self.state.base,
             &self.state.uri,
             &self.state.session,
         )
@@ -983,7 +983,15 @@ impl TableState {
             {
                 return Ok(None);
             }
-            match read_manifest(&self.object_store, &location.path, location.size).await {
+            match load_manifest_for_read(
+                &self.object_store,
+                &self.base,
+                &location,
+                &self.uri,
+                &self.session,
+            )
+            .await
+            {
                 Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
                     Err(Error::corrupt_file(
                         location.path,
@@ -1141,8 +1149,14 @@ impl TableState {
         stream::iter(locations)
             .map(|location| async move {
                 let manifest_size = location.size;
-                let manifest =
-                    read_manifest(&self.object_store, &location.path, manifest_size).await?;
+                let manifest = load_manifest_for_read(
+                    &self.object_store,
+                    &self.base,
+                    &location,
+                    &self.uri,
+                    &self.session,
+                )
+                .await?;
                 let mut version = Version::from(&manifest);
                 version.manifest_size = manifest_size;
                 Ok::<_, Error>(version)

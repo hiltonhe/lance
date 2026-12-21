@@ -1,0 +1,1864 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Column-group manifests (unstable).
+//!
+//! The data files of a group of columns can live in a separate, immutable
+//! [`ColumnManifest`] referenced from the root [`Manifest`] through a
+//! [`ColumnManifestRef`]. The root manifest keeps the row dimension (fragment
+//! ids, row counts, deletion files, row-id metadata, schema, indexes), while
+//! the group manifests keep only the data files of their columns.
+//!
+//! This module is format + in-memory transformation only. Persisting the group
+//! objects and reassembling them on open is the IO layer's job.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use lance_core::datatypes::{Field, Schema};
+use lance_core::deepsize::DeepSizeOf;
+use lance_core::{Error, Result};
+
+use super::pb;
+use super::{DataFile, Fragment, IndexMetadata, Manifest};
+
+/// Directory under the dataset root that holds column-group manifests.
+pub const COLUMN_MANIFESTS_DIR: &str = "_column_manifests";
+
+/// Manifest-config key that enables column groups and sets the target number of
+/// top-level fields per packed group.
+pub const COLUMN_GROUPS_PACK_SIZE_KEY: &str = "lance.column_groups.pack_size";
+
+/// Field metadata key naming the business column group (a label family).
+pub const COLUMN_GROUP_NAME_KEY: &str = "lance.column_group";
+/// Field metadata key naming the version/generation of a business column group.
+pub const COLUMN_GROUP_VERSION_KEY: &str = "lance.column_group_version";
+
+/// The business column group a field declares, if any.
+pub fn field_column_group(field: &Field) -> Option<(String, String)> {
+    let name = field.metadata.get(COLUMN_GROUP_NAME_KEY)?.clone();
+    let version = field
+        .metadata
+        .get(COLUMN_GROUP_VERSION_KEY)
+        .cloned()
+        .unwrap_or_default();
+    Some((name, version))
+}
+
+/// Target number of groups for a table created without an explicit width.
+pub const DEFAULT_COLUMN_GROUPS_TARGET: usize = 16;
+/// Smallest width the default derivation will pick.
+pub const MIN_DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 8;
+/// Largest width the default derivation will pick.
+pub const MAX_DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 128;
+/// Physical-column budget used to narrow wide nested groups.
+pub const DEFAULT_COLUMN_GROUP_LEAF_BUDGET: usize = 256;
+
+/// Largest number of data files the writer opens for one fragment.
+///
+/// A grouped fragment holds one file per group plus at most one root file for
+/// blob and spilled-lineage columns. The limit applies when a layout is
+/// derived or changed (a new table, the first write into an empty table, or an
+/// explicit regroup); a persisted layout is always honored, so maintenance
+/// never silently stops writing the groups it was given. 256 covers every
+/// default width (8 through 128) for tables up to 2,048 columns.
+///
+/// Schema evolution through `add_columns` adds groups through the commit split
+/// rather than the writer and can exceed this; such a layout is honored by
+/// later writes, but an explicit regroup cannot shrink it (it only splits).
+pub const MAX_COLUMN_GROUP_FILES_PER_FRAGMENT: usize = 256;
+
+/// Pick a starting `pack_size` for a newly created table.
+///
+/// The width is a power of two that targets about
+/// [`DEFAULT_COLUMN_GROUPS_TARGET`] groups, narrowed when the average
+/// top-level column expands to many physical columns (structs/lists) so a
+/// group stays near [`DEFAULT_COLUMN_GROUP_LEAF_BUDGET`] leaves. This is a
+/// heuristic: the actual groups are defined by the `field_ids` of the
+/// committed column manifests and do not change when this value is changed.
+pub fn default_column_group_pack_size(schema: &Schema) -> usize {
+    let top_level = schema.fields.len().max(1);
+    let leaves = schema
+        .fields
+        .iter()
+        .map(leaf_column_count)
+        .sum::<usize>()
+        .max(1);
+    let raw = top_level.div_ceil(DEFAULT_COLUMN_GROUPS_TARGET).max(1);
+    let target = nearest_power_of_two(raw);
+    let average_leaves = leaves.div_ceil(top_level);
+    let leaf_bound = (DEFAULT_COLUMN_GROUP_LEAF_BUDGET / average_leaves).max(1);
+    target.min(leaf_bound).clamp(
+        MIN_DEFAULT_COLUMN_GROUP_PACK_SIZE,
+        MAX_DEFAULT_COLUMN_GROUP_PACK_SIZE,
+    )
+}
+
+fn leaf_column_count(field: &Field) -> usize {
+    if field.children.is_empty() {
+        1
+    } else {
+        field.children.iter().map(leaf_column_count).sum()
+    }
+}
+
+fn nearest_power_of_two(value: usize) -> usize {
+    if value <= 1 {
+        return 1;
+    }
+    let upper = value.next_power_of_two();
+    let lower = upper / 2;
+    if value - lower <= upper - value {
+        lower
+    } else {
+        upper
+    }
+}
+
+/// Manifest-config key that moves field definitions out of the root manifest
+/// and into the column-group objects, leaving an ordered top-level field
+/// directory in the root. Only meaningful with column groups enabled.
+pub const COLUMN_GROUPS_SHARD_SCHEMA_KEY: &str = "lance.column_groups.shard_schema";
+
+/// Default packing when a dataset already has group refs but the config key is
+/// absent (for example a dataset written by a newer client that later removed
+/// the key).
+pub const DEFAULT_COLUMN_GROUP_PACK_SIZE: usize = 8;
+
+/// Reference from the root manifest to one column-group manifest.
+#[derive(Debug, Clone, PartialEq, DeepSizeOf)]
+pub struct ColumnManifestRef {
+    /// Identifier of the group, unique within the dataset. We use the smallest
+    /// top-level field id in the group so that adding a new group never
+    /// renumbers existing groups.
+    pub group_id: u32,
+    /// Top-level field ids owned by this group.
+    pub field_ids: Vec<i32>,
+    /// Path of the group manifest relative to the dataset root, for example
+    /// `_column_manifests/ab/abcdef....manifest`.
+    pub manifest_path: String,
+    /// Base path of the group, if its files live outside the dataset root.
+    pub base_id: Option<u32>,
+    /// Size of the group manifest object, when known. Storing it here avoids a
+    /// HEAD request before every read.
+    pub manifest_size: Option<u64>,
+    /// Whether this group manifest currently owns index metadata.
+    ///
+    /// `None` is the compatibility state for manifests written before this
+    /// hint existed; commit bookkeeping then has to inspect the group.
+    pub has_indices: Option<bool>,
+}
+
+impl From<&ColumnManifestRef> for pb::ColumnManifestRef {
+    fn from(r: &ColumnManifestRef) -> Self {
+        Self {
+            group_id: r.group_id,
+            field_ids: r.field_ids.clone(),
+            manifest_path: r.manifest_path.clone(),
+            base_id: r.base_id,
+            manifest_size: r.manifest_size,
+            has_indices: r.has_indices,
+        }
+    }
+}
+
+impl TryFrom<pb::ColumnManifestRef> for ColumnManifestRef {
+    type Error = Error;
+
+    fn try_from(p: pb::ColumnManifestRef) -> Result<Self> {
+        if p.field_ids.is_empty() {
+            return Err(Error::invalid_input(
+                "column manifest ref must list at least one field id",
+            ));
+        }
+        Ok(Self {
+            group_id: p.group_id,
+            field_ids: p.field_ids,
+            manifest_path: p.manifest_path,
+            base_id: p.base_id,
+            manifest_size: p.manifest_size,
+            has_indices: p.has_indices,
+        })
+    }
+}
+
+/// The files of one column group within one table fragment. The fragment
+/// itself (row count, deletion file, row ids) stays in the root manifest.
+#[derive(Debug, Clone, PartialEq, DeepSizeOf)]
+pub struct ColumnFragmentData {
+    pub fragment_id: u64,
+    pub files: Vec<DataFile>,
+}
+
+impl From<&ColumnFragmentData> for pb::ColumnFragmentData {
+    fn from(c: &ColumnFragmentData) -> Self {
+        Self {
+            fragment_id: c.fragment_id,
+            files: c.files.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl TryFrom<pb::ColumnFragmentData> for ColumnFragmentData {
+    type Error = Error;
+
+    fn try_from(p: pb::ColumnFragmentData) -> Result<Self> {
+        Ok(Self {
+            fragment_id: p.fragment_id,
+            files: p
+                .files
+                .into_iter()
+                .map(DataFile::try_from)
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
+}
+
+/// One immutable column-group manifest.
+#[derive(Debug, Clone, PartialEq, DeepSizeOf)]
+pub struct ColumnManifest {
+    pub group_id: u32,
+    pub field_ids: Vec<i32>,
+    /// One entry per fragment that has files for this group, ordered by
+    /// fragment id.
+    pub fragments: Vec<ColumnFragmentData>,
+    /// Definitions of this group's top-level fields and their descendants.
+    ///
+    /// Present when the root omits the schema (schema sharding) or when the
+    /// group owns a struct or list, whose files store leaf column ids that
+    /// cannot be resolved to the group without the definitions. Empty for a
+    /// flat group in the legacy layout, where the root carries the schema.
+    pub fields: Vec<Field>,
+    /// Index segments owned by this group. Their files live on the group's
+    /// base; the root manifest only carries global indices.
+    pub indices: Vec<IndexMetadata>,
+}
+
+impl ColumnManifest {
+    /// Structural validation: field ids present, fragments strictly ordered by
+    /// id, and every file covers only this group's fields.
+    ///
+    /// A file records physical column ids, so when the group carries its field
+    /// definitions they are resolved to the owning top-level field first. The
+    /// legacy layout (definitions in the root) only groups flat columns, whose
+    /// ids are already top-level.
+    pub fn validate(&self) -> Result<()> {
+        if self.field_ids.is_empty() {
+            return Err(Error::invalid_input(
+                "column manifest must list at least one field id",
+            ));
+        }
+        if self.group_id != min_field_id(&self.field_ids).unwrap_or(self.group_id) {
+            return Err(Error::invalid_input(format!(
+                "column manifest group id {} does not match its smallest field id",
+                self.group_id
+            )));
+        }
+        for pair in self.fragments.windows(2) {
+            if pair[0].fragment_id >= pair[1].fragment_id {
+                return Err(Error::invalid_input(format!(
+                    "column manifest fragments must be sorted by fragment id ({} >= {})",
+                    pair[0].fragment_id, pair[1].fragment_id
+                )));
+            }
+        }
+        let fields: HashSet<i32> = self.field_ids.iter().copied().collect();
+        let owners = (!self.fields.is_empty()).then(|| top_level_owner_map(&self.fields));
+        for fragment in &self.fragments {
+            for file in &fragment.files {
+                for field in file.fields.iter() {
+                    let owner = match &owners {
+                        Some(owners) => *owners.get(field).ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "file '{}' covers field {field}, which is not defined in column \
+                                 group {}",
+                                file.path, self.group_id
+                            ))
+                        })?,
+                        None => *field,
+                    };
+                    if !fields.contains(&owner) {
+                        return Err(Error::invalid_input(format!(
+                            "file '{}' covers fields {:?} outside column group {}",
+                            file.path, file.fields, self.group_id
+                        )));
+                    }
+                }
+            }
+        }
+        if !self.fields.is_empty() {
+            let top_level: HashSet<i32> = self.fields.iter().map(|field| field.id).collect();
+            if top_level != fields {
+                return Err(Error::invalid_input(format!(
+                    "column manifest {} carries field definitions {:?} that do not match its field ids {:?}",
+                    self.group_id, top_level, self.field_ids
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<&ColumnManifest> for pb::ColumnManifest {
+    fn from(m: &ColumnManifest) -> Self {
+        Self {
+            group_id: m.group_id,
+            field_ids: m.field_ids.clone(),
+            fragments: m.fragments.iter().map(Into::into).collect(),
+            // `fields` is a flat, pre-order protobuf list: a top-level field is
+            // followed by its descendants. Flatten each subtree, not just the
+            // top-level node.
+            fields: m
+                .fields
+                .iter()
+                .flat_map(|field| lance_file::datatypes::Fields::from(field).0)
+                .collect(),
+            indices: m.indices.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl TryFrom<pb::ColumnManifest> for ColumnManifest {
+    type Error = Error;
+
+    fn try_from(p: pb::ColumnManifest) -> Result<Self> {
+        let fields = if p.fields.is_empty() {
+            Vec::new()
+        } else {
+            let schema = Schema::try_from(lance_file::datatypes::FieldsWithMeta {
+                fields: lance_file::datatypes::Fields(p.fields),
+                metadata: Default::default(),
+            })?;
+            schema.fields
+        };
+        let manifest = Self {
+            group_id: p.group_id,
+            field_ids: p.field_ids,
+            fragments: p
+                .fragments
+                .into_iter()
+                .map(ColumnFragmentData::try_from)
+                .collect::<Result<Vec<_>>>()?,
+            fields,
+            indices: p
+                .indices
+                .into_iter()
+                .map(IndexMetadata::try_from)
+                .collect::<Result<Vec<_>>>()?,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+}
+
+/// The result of splitting a full manifest for persistence.
+///
+/// `root` is a copy of the input manifest with the grouped data files removed
+/// and the group refs attached (with empty paths for the caller to fill in
+/// after writing each group object). `groups` are the group manifests, in the
+/// same order as `root.column_manifests`.
+#[derive(Debug, Clone)]
+pub struct ColumnGroupSplit {
+    pub root: Manifest,
+    pub groups: Vec<ColumnManifest>,
+}
+
+impl Manifest {
+    /// The configured packing size, if column groups are enabled.
+    pub fn column_groups_pack_size(&self) -> Result<Option<usize>> {
+        let Some(raw) = self.config.get(COLUMN_GROUPS_PACK_SIZE_KEY) else {
+            return Ok(None);
+        };
+        let pack_size: usize = raw.parse().map_err(|_| {
+            Error::invalid_input(format!(
+                "invalid {COLUMN_GROUPS_PACK_SIZE_KEY} value '{raw}': expected a positive integer"
+            ))
+        })?;
+        if pack_size == 0 {
+            return Err(Error::invalid_input(format!(
+                "invalid {COLUMN_GROUPS_PACK_SIZE_KEY} value '0': expected a positive integer"
+            )));
+        }
+        Ok(Some(pack_size))
+    }
+
+    /// Whether the root manifest omits `fields` and carries only the top-level
+    /// field directory, with field definitions in the column-group objects.
+    pub fn column_groups_shard_schema(&self) -> bool {
+        self.config
+            .get(COLUMN_GROUPS_SHARD_SCHEMA_KEY)
+            .is_some_and(|value| value == "true")
+            // Dictionary-encoded fields need their dictionaries populated from
+            // the manifest object; that happens before groups are assembled, so
+            // keep the full schema when any are present.
+            && !self.schema.has_dictionary_types()
+    }
+
+    /// Look up a top-level field id by name in a sharded root's directory.
+    ///
+    /// Returns `None` on the legacy layout, where `schema` is authoritative.
+    pub fn directory_field_id(&self, name: &str) -> Option<i32> {
+        self.schema_directory
+            .iter()
+            .find(|(entry_name, _)| entry_name == name)
+            .map(|(_, id)| *id)
+    }
+
+    /// Validate the group refs against the schema: every field id belongs to at
+    /// most one group, exists as a top-level schema field, and no two refs
+    /// share a path.
+    pub fn validate_column_group_refs(&self) -> Result<()> {
+        validate_refs(&self.schema, &self.column_manifests)
+    }
+
+    /// The field sets a rewrite/regroup should produce.
+    ///
+    /// With refs, existing groups are kept and fields added since the last
+    /// commit are packed into them. Without refs, the schema's top-level fields
+    /// are chunked by `pack_size`; unlike the initial split policy this does
+    /// not follow existing physical files, because a maintenance rewrite is
+    /// allowed to rewrite them into per-group files.
+    pub fn column_group_field_sets_for_regroup(&self, pack_size: usize) -> Result<Vec<Vec<i32>>> {
+        if pack_size == 0 {
+            return Err(Error::invalid_input(
+                "column group pack size must be at least 1",
+            ));
+        }
+        let groups = if !self.column_manifests.is_empty() {
+            groups_from_refs(self, pack_size)?
+        } else {
+            let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
+            fields.sort_unstable();
+            fields.chunks(pack_size).map(<[i32]>::to_vec).collect()
+        };
+        // A base group can be larger than the target because the initial split
+        // cannot break an existing data file. A regroup pass can, so split
+        // oversized groups here.
+        let mut result = Vec::with_capacity(groups.len());
+        for group in groups {
+            for chunk in group.chunks(pack_size) {
+                result.push(chunk.to_vec());
+            }
+        }
+        Ok(result)
+    }
+
+    /// The existing groups, extended with fields added since the last commit
+    /// but not split down to `pack_size`.
+    ///
+    /// Maintenance passes that run on their own (compaction, update) must not
+    /// reshuffle the layout: splitting an anchored base group would multiply
+    /// the group objects and undo the consolidation they just performed. An
+    /// explicit [`Self::column_group_field_sets_for_regroup`] stays free to
+    /// split.
+    pub fn column_group_field_sets_preserving_groups(
+        &self,
+        pack_size: usize,
+    ) -> Result<Vec<Vec<i32>>> {
+        if pack_size == 0 {
+            return Err(Error::invalid_input(
+                "column group pack size must be at least 1",
+            ));
+        }
+        if !self.column_manifests.is_empty() {
+            return groups_from_refs(self, pack_size);
+        }
+        let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
+        fields.sort_unstable();
+        Ok(fields.chunks(pack_size).map(<[i32]>::to_vec).collect())
+    }
+
+    /// The groups a commit that adds `new_top_level_field_ids` will use.
+    ///
+    /// A writer that splits a multi-column backfill into one file per group
+    /// needs the same field -> group assignment the storage split derives at
+    /// commit time. Returns an empty vector when no groups are persisted yet:
+    /// the first split derives groups from the files themselves, and a file
+    /// whose fields form one component already lands in a single group.
+    pub fn planned_column_groups(
+        &self,
+        pack_size: usize,
+        new_top_level_field_ids: &[i32],
+    ) -> Result<Vec<Vec<i32>>> {
+        if self.column_manifests.is_empty() {
+            return Ok(Vec::new());
+        }
+        groups_from_refs_with(self, pack_size, new_top_level_field_ids)
+    }
+
+    /// Split this manifest into a persistable root plus per-group manifests.
+    ///
+    /// Files whose fields are all inside one group move into that group. A file
+    /// that spans groups (the common case for the initial base file) stays in
+    /// the root; this keeps the transformation correct without rewriting data.
+    ///
+    /// Returns `None` when no file can be moved, so an all-spanning dataset
+    /// keeps the plain manifest format.
+    pub fn split_for_storage(&self, pack_size: usize) -> Result<Option<ColumnGroupSplit>> {
+        if pack_size == 0 {
+            return Err(Error::invalid_input(
+                "column group pack size must be at least 1",
+            ));
+        }
+        let mut groups = if self.column_manifests.is_empty() {
+            initial_groups(self, pack_size)?
+        } else {
+            groups_from_refs(self, pack_size)?
+        };
+        // A top-level field with no data file (an all-null column added as
+        // metadata) has no anchor and no single file to pack, but a sharded
+        // root still lists it in `schema_directory` and needs a group that
+        // carries its definition. Give every uncovered field a slot.
+        let covered: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let mut missing: Vec<i32> = self
+            .schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .filter(|field| !covered.contains(field))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            pack_fields_into_groups(&mut groups, &missing, pack_size);
+            groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+        }
+        if groups.is_empty() {
+            return Ok(None);
+        }
+        self.split_with_groups(groups)
+    }
+
+    fn split_with_groups(&self, groups: Vec<Vec<i32>>) -> Result<Option<ColumnGroupSplit>> {
+        let schema_ids = top_level_field_ids(&self.schema);
+        let mut seen = HashSet::new();
+        for group in &groups {
+            if group.is_empty() {
+                return Err(Error::invalid_input("column group must not be empty"));
+            }
+            for field in group {
+                if !schema_ids.contains(field) {
+                    return Err(Error::invalid_input(format!(
+                        "column group lists field {field} which is not a top-level schema field"
+                    )));
+                }
+                if !seen.insert(*field) {
+                    return Err(Error::invalid_input(format!(
+                        "field {field} is listed in more than one column group"
+                    )));
+                }
+            }
+        }
+
+        let mut field_to_group: HashMap<i32, usize> = HashMap::new();
+        for (group_idx, group) in groups.iter().enumerate() {
+            for field in group {
+                field_to_group.insert(*field, group_idx);
+            }
+        }
+        // Blob files carry sidecars and are not repackable yet. Leave them in
+        // the root rather than moving them into a group the reader cannot
+        // reconstruct from the same layout.
+        let blob_fields = self
+            .schema
+            .fields
+            .iter()
+            .filter(|field| field_contains_blob(field))
+            .map(|field| field.id)
+            .collect::<HashSet<_>>();
+
+        let owners = top_level_owner_map(&self.schema.fields);
+
+        let shard_schema = self.column_groups_shard_schema();
+        // A group that owns a struct or list stores leaf column ids in its
+        // files. Carry its field definitions either way so the group manifest
+        // can resolve those ids without the root schema.
+        let nested_top_level: HashSet<i32> = self
+            .schema
+            .fields
+            .iter()
+            .filter(|field| !field.children.is_empty())
+            .map(|field| field.id)
+            .collect();
+        let carry_definitions =
+            |group: &Vec<i32>| shard_schema || group.iter().any(|id| nested_top_level.contains(id));
+        let mut models: Vec<ColumnManifest> = groups
+            .iter()
+            .map(|group| ColumnManifest {
+                group_id: min_field_id(group).unwrap_or(0),
+                field_ids: group.clone(),
+                fragments: Vec::new(),
+                fields: if carry_definitions(group) {
+                    self.schema
+                        .fields
+                        .iter()
+                        .filter(|field| group.contains(&field.id))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                indices: Vec::new(),
+            })
+            .collect();
+
+        let mut new_fragments = Vec::with_capacity(self.fragments.len());
+        let mut moved_files = 0usize;
+        for fragment in self.fragments.iter() {
+            let mut per_group: HashMap<usize, Vec<DataFile>> = HashMap::new();
+            let mut root_files = Vec::with_capacity(fragment.files.len());
+            for file in &fragment.files {
+                // Blob sidecars are not repackable, and a file covering a
+                // top-level nested field inherits that field's blob status.
+                let Some(tops) = file_top_level_fields(file, &owners) else {
+                    root_files.push(file.clone());
+                    continue;
+                };
+                if tops.iter().any(|field| blob_fields.contains(field)) {
+                    root_files.push(file.clone());
+                    continue;
+                }
+                match group_of_file(file, &field_to_group, &owners) {
+                    Some(group_idx) => {
+                        per_group.entry(group_idx).or_default().push(file.clone());
+                        moved_files += 1;
+                    }
+                    None => root_files.push(file.clone()),
+                }
+            }
+            for (group_idx, files) in per_group {
+                models[group_idx].fragments.push(ColumnFragmentData {
+                    fragment_id: fragment.id,
+                    files,
+                });
+            }
+            let mut root_fragment = fragment.clone();
+            root_fragment.files = root_files;
+            new_fragments.push(root_fragment);
+        }
+
+        if moved_files == 0 {
+            if self.column_manifests.is_empty() {
+                return Ok(None);
+            }
+            // Every file now spans groups (for example after a compaction
+            // rewrote the table into all-column files). The old group objects
+            // no longer describe the live files; fall back to a plain root.
+            let mut root = self.clone();
+            root.column_manifests.clear();
+            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
+            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
+            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+            return Ok(Some(ColumnGroupSplit {
+                root,
+                groups: Vec::new(),
+            }));
+        }
+
+        for model in &mut models {
+            model.fragments.sort_by_key(|f| f.fragment_id);
+            model.validate()?;
+        }
+
+        let mut root = self.clone();
+        root.fragments = Arc::new(new_fragments);
+        root.column_manifests = models
+            .iter()
+            .map(|model| {
+                // A group whose files all live on one registered base stores
+                // its manifest there too. Mixed-base or root-only groups keep
+                // the manifest at the dataset root.
+                let mut bases = HashSet::new();
+                for fragment in &model.fragments {
+                    for file in &fragment.files {
+                        bases.insert(file.base_id);
+                    }
+                }
+                let base_id = if bases.len() == 1 {
+                    bases.into_iter().next().flatten()
+                } else {
+                    None
+                };
+                ColumnManifestRef {
+                    group_id: model.group_id,
+                    field_ids: model.field_ids.clone(),
+                    // The caller writes the object and fills the path.
+                    manifest_path: String::new(),
+                    base_id,
+                    manifest_size: None,
+                    has_indices: None,
+                }
+            })
+            .collect();
+        Ok(Some(ColumnGroupSplit {
+            root,
+            groups: models,
+        }))
+    }
+
+    /// Build a partial manifest holding only the files that serve `field_ids`.
+    ///
+    /// Used by projection-scoped readers: the root keeps its fragments and
+    /// overlays, but `Fragment::files` is narrowed to root files that intersect
+    /// the projection plus the selected groups' files. The manifest is only
+    /// valid for reading those fields; write paths must not use it.
+    pub fn assemble_projected(
+        &self,
+        groups: &[ColumnManifest],
+        field_ids: &HashSet<i32>,
+    ) -> Result<Self> {
+        // Resolve physical column ids to their top-level owner: a struct or
+        // list file carries leaf ids, not the projected field id. A sharded
+        // root has no schema of its own, so the loaded groups supply it.
+        let owners = if self.schema.fields.is_empty() {
+            let mut owners = HashMap::new();
+            for group in groups {
+                owners.extend(top_level_owner_map(&group.fields));
+            }
+            owners
+        } else {
+            top_level_owner_map(&self.schema.fields)
+        };
+        let serves_projection = |file: &DataFile| {
+            file_known_top_level_fields(file, &owners)
+                .iter()
+                .any(|field| field_ids.contains(field))
+        };
+        let mut fragments: Vec<Fragment> = Vec::with_capacity(self.fragments.len());
+        for previous in self.fragments.iter() {
+            let mut fragment = previous.clone();
+            let mut files = Vec::new();
+            for file in &previous.files {
+                if serves_projection(file) {
+                    files.push(file.clone());
+                }
+            }
+            for group in groups {
+                for data in &group.fragments {
+                    if data.fragment_id != fragment.id {
+                        continue;
+                    }
+                    for file in &data.files {
+                        if serves_projection(file) {
+                            files.push(file.clone());
+                        }
+                    }
+                }
+            }
+            files.sort_by(|left, right| left.path.cmp(&right.path));
+            files.dedup_by(|left, right| left.path == right.path);
+            fragment.files = files;
+            fragments.push(fragment);
+        }
+        let mut partial = self.clone();
+        partial.fragments = Arc::new(fragments);
+        if partial.schema.fields.is_empty() && !partial.schema_directory.is_empty() {
+            partial.schema = partial.assemble_projected_schema(groups, field_ids)?;
+        }
+        Ok(partial)
+    }
+
+    /// Build the schema of a projection from the loaded group manifests.
+    fn assemble_projected_schema(
+        &self,
+        groups: &[ColumnManifest],
+        field_ids: &HashSet<i32>,
+    ) -> Result<Schema> {
+        let mut fields = Vec::new();
+        for (name, id) in &self.schema_directory {
+            if !field_ids.contains(id) {
+                continue;
+            }
+            let field = Self::group_field(groups, *id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "projected field '{name}' ({id}) has no definition in the loaded column groups"
+                ))
+            })?;
+            if &field.name != name {
+                return Err(Error::invalid_input(format!(
+                    "schema directory name '{name}' does not match field {id} ('{}')",
+                    field.name
+                )));
+            }
+            fields.push(field.clone());
+        }
+        let schema = Schema {
+            fields,
+            metadata: self.schema.metadata.clone(),
+        };
+        schema.validate()?;
+        Ok(schema)
+    }
+
+    /// Rebuild the full in-memory manifest by merging the group files back into
+    /// the root fragments.
+    ///
+    /// The result keeps the root's group refs (so a later commit can reuse
+    /// unchanged group objects) and is byte-for-byte equivalent, in file
+    /// content, to the manifest that was split.
+    pub fn reassemble_column_groups(&self, groups: &[ColumnManifest]) -> Result<Self> {
+        let mut root = self.clone();
+        // A sharded root carries only the top-level directory; rebuild the full
+        // schema from the group definitions before any validation touches it.
+        if root.schema.fields.is_empty() && !root.schema_directory.is_empty() {
+            root.schema = root.assemble_schema_from_groups(groups)?;
+        }
+        root.validate_column_group_refs()?;
+        if groups.len() != root.column_manifests.len() {
+            return Err(Error::invalid_input(format!(
+                "expected {} column-group manifests, got {}",
+                root.column_manifests.len(),
+                groups.len()
+            )));
+        }
+
+        let mut fragments: Vec<Fragment> = root.fragments.as_ref().clone();
+        let fragment_index: HashMap<u64, usize> = fragments
+            .iter()
+            .enumerate()
+            .map(|(idx, fragment)| (fragment.id, idx))
+            .collect();
+        let mut seen_paths: HashSet<String> = fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .map(|file| file.path.clone())
+            .collect();
+
+        for group in groups {
+            let Some(reference) = root
+                .column_manifests
+                .iter()
+                .find(|r| r.group_id == group.group_id)
+            else {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} has no reference in the root manifest",
+                    group.group_id
+                )));
+            };
+            if reference.field_ids != group.field_ids {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} field ids do not match the root reference",
+                    group.group_id
+                )));
+            }
+            for fragment_data in &group.fragments {
+                let Some(idx) = fragment_index.get(&fragment_data.fragment_id).copied() else {
+                    return Err(Error::invalid_input(format!(
+                        "column-group manifest {} references unknown fragment {}",
+                        group.group_id, fragment_data.fragment_id
+                    )));
+                };
+                for file in &fragment_data.files {
+                    if !seen_paths.insert(file.path.clone()) {
+                        return Err(Error::invalid_input(format!(
+                            "data file '{}' appears more than once across the root and column groups",
+                            file.path
+                        )));
+                    }
+                    fragments[idx].files.push(file.clone());
+                }
+            }
+        }
+
+        let mut full = root;
+        full.fragments = Arc::new(fragments);
+        Ok(full)
+    }
+
+    /// Definitions of `id` from the loaded group manifests.
+    fn group_field(groups: &[ColumnManifest], id: i32) -> Option<&Field> {
+        groups
+            .iter()
+            .flat_map(|group| group.fields.iter())
+            .find(|field| field.id == id)
+    }
+
+    /// Rebuild the full schema from the group manifests and the root directory.
+    fn assemble_schema_from_groups(&self, groups: &[ColumnManifest]) -> Result<Schema> {
+        let mut fields = Vec::with_capacity(self.schema_directory.len());
+        for (name, id) in &self.schema_directory {
+            let field = Self::group_field(groups, *id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "schema directory field '{name}' ({id}) has no definition in any column-group manifest"
+                ))
+            })?;
+            if &field.name != name {
+                return Err(Error::invalid_input(format!(
+                    "schema directory name '{name}' does not match field {id} ('{}')",
+                    field.name
+                )));
+            }
+            fields.push(field.clone());
+        }
+        let schema = Schema {
+            fields,
+            metadata: self.schema.metadata.clone(),
+        };
+        schema.validate()?;
+        Ok(schema)
+    }
+}
+
+/// Validate a set of refs against the schema. Paths may be empty here: this is
+/// also used for the in-memory split before the objects are written.
+pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> {
+    let schema_ids = top_level_field_ids(schema);
+    let mut group_ids = HashSet::new();
+    let mut field_ids = HashSet::new();
+    let mut paths = HashSet::new();
+    for reference in refs {
+        if reference.field_ids.is_empty() {
+            return Err(Error::invalid_input(
+                "column manifest ref must list at least one field id",
+            ));
+        }
+        if !group_ids.insert(reference.group_id) {
+            return Err(Error::invalid_input(format!(
+                "duplicate column group id {}",
+                reference.group_id
+            )));
+        }
+        for field_id in &reference.field_ids {
+            if !schema_ids.contains(field_id) {
+                return Err(Error::invalid_input(format!(
+                    "column group {} lists field {field_id} which is not a top-level schema field",
+                    reference.group_id
+                )));
+            }
+            if !field_ids.insert(*field_id) {
+                return Err(Error::invalid_input(format!(
+                    "field {field_id} is listed in more than one column group"
+                )));
+            }
+        }
+        if !reference.manifest_path.is_empty() {
+            if !is_safe_group_path(&reference.manifest_path) {
+                return Err(Error::invalid_input(format!(
+                    "invalid column-group manifest path '{}': expected a relative path under {COLUMN_MANIFESTS_DIR}/",
+                    reference.manifest_path
+                )));
+            }
+            if !paths.insert(reference.manifest_path.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "duplicate column-group manifest path '{}'",
+                    reference.manifest_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A group path comes from an untrusted manifest. Keep it relative and under
+/// the managed directory so `..` or an absolute path cannot escape the dataset.
+fn is_safe_group_path(path: &str) -> bool {
+    if path.starts_with('/') || path.contains('\\') {
+        return false;
+    }
+    let mut parts = path.split('/');
+    if parts.next() != Some(COLUMN_MANIFESTS_DIR) {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Blob columns can be nested inside structs; their sidecars are still not
+/// group-safe, so a top-level field containing one stays in the root.
+pub fn field_contains_blob(field: &lance_core::datatypes::Field) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
+}
+
+fn top_level_field_ids(schema: &Schema) -> HashSet<i32> {
+    schema.fields.iter().map(|field| field.id).collect()
+}
+
+/// Map every field id in `fields` to the id of the top-level field that owns it.
+///
+/// A data file records the ids of the physical columns it stores. A flat column
+/// uses its own id, but a struct or list is stored as its leaf columns, so the
+/// ids in `DataFile::fields` are descendants of the top-level field a reader
+/// projects. Column-group membership is decided on top-level fields, so every
+/// check that reads a file's field ids translates them through this map first.
+pub fn top_level_owner_map(fields: &[Field]) -> HashMap<i32, i32> {
+    fn walk(field: &Field, top: i32, owners: &mut HashMap<i32, i32>) {
+        owners.insert(field.id, top);
+        for child in &field.children {
+            walk(child, top, owners);
+        }
+    }
+    let mut owners = HashMap::new();
+    for field in fields {
+        walk(field, field.id, &mut owners);
+    }
+    owners
+}
+
+/// The distinct top-level fields a data file covers.
+///
+/// Returns `None` when the file names a field id the schema does not contain: a
+/// dropped column or spilled row lineage, both of which keep the file in the
+/// root manifest.
+pub fn file_top_level_fields(file: &DataFile, owners: &HashMap<i32, i32>) -> Option<Vec<i32>> {
+    if file.fields.iter().any(|field| !owners.contains_key(field)) {
+        return None;
+    }
+    Some(file_known_top_level_fields(file, owners))
+}
+
+/// The top-level fields a file covers, ignoring ids the schema does not know.
+///
+/// Projection filtering uses this variant: a file that mixes projected columns
+/// with a dropped column or spilled lineage must still be readable.
+fn file_known_top_level_fields(file: &DataFile, owners: &HashMap<i32, i32>) -> Vec<i32> {
+    let mut tops = HashSet::with_capacity(file.fields.len());
+    for field in file.fields.iter() {
+        if let Some(top) = owners.get(field) {
+            tops.insert(*top);
+        }
+    }
+    let mut tops = tops.into_iter().collect::<Vec<_>>();
+    // Sorted so the union-find in `initial_groups` is deterministic.
+    tops.sort_unstable();
+    tops
+}
+
+fn min_field_id(fields: &[i32]) -> Option<u32> {
+    fields
+        .iter()
+        .copied()
+        .min()
+        .and_then(|field| u32::try_from(field).ok())
+}
+
+fn group_of_file(
+    file: &DataFile,
+    field_to_group: &HashMap<i32, usize>,
+    owners: &HashMap<i32, i32>,
+) -> Option<usize> {
+    let tops = file_top_level_fields(file, owners)?;
+    let mut tops = tops.iter();
+    let first = *tops.next()?;
+    let group = *field_to_group.get(&first)?;
+    if tops.all(|field| field_to_group.get(field) == Some(&group)) {
+        Some(group)
+    } else {
+        None
+    }
+}
+
+/// Derive groups for a dataset that does not have refs yet.
+///
+/// The physical layout decides the anchor groups: fields that appear together
+/// in one file stay together, because moving that file into a group is only
+/// valid when all of its fields belong to that group. Remaining single-column
+/// files are packed by field id.
+fn initial_groups(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>> {
+    let owners = top_level_owner_map(&manifest.schema.fields);
+    let mut union_find = UnionFind::default();
+    let mut singles: HashSet<i32> = HashSet::new();
+
+    for fragment in manifest.fragments.iter() {
+        for file in &fragment.files {
+            // Unknown field ids (dropped columns, spilled lineage) stay in the
+            // root; they cannot be assigned to a schema group.
+            let Some(fields) = file_top_level_fields(file, &owners) else {
+                continue;
+            };
+            if fields.len() == 1 {
+                singles.insert(fields[0]);
+            } else {
+                for field in &fields {
+                    union_find.add(*field);
+                }
+                for pair in fields.windows(2) {
+                    union_find.union(pair[0], pair[1]);
+                }
+            }
+        }
+    }
+
+    let mut components: HashMap<i32, Vec<i32>> = HashMap::new();
+    for field in union_find.fields() {
+        let root = union_find.find(field);
+        components.entry(root).or_default().push(field);
+    }
+    let mut groups: Vec<Vec<i32>> = components
+        .into_values()
+        .map(|mut fields| {
+            fields.sort_unstable();
+            fields
+        })
+        .collect();
+
+    let anchored: HashSet<i32> = groups.iter().flatten().copied().collect();
+    let mut solo: Vec<i32> = singles
+        .into_iter()
+        .filter(|field| !anchored.contains(field))
+        .collect();
+    solo.sort_unstable();
+    for chunk in solo.chunks(pack_size) {
+        groups.push(chunk.to_vec());
+    }
+
+    groups.retain(|group| !group.is_empty());
+    groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+    Ok(groups)
+}
+
+/// Extend persisted groups with fields added since the last commit.
+fn groups_from_refs(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>> {
+    groups_from_refs_with(manifest, pack_size, &[])
+}
+
+/// Fill groups that have room with `fields`, then open new groups for the rest.
+fn pack_fields_into_groups(groups: &mut Vec<Vec<i32>>, fields: &[i32], pack_size: usize) {
+    let mut cursor = 0usize;
+    while cursor < fields.len() {
+        let candidate = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.len() < pack_size)
+            .max_by_key(|(_, group)| min_field_id(group).unwrap_or(u32::MIN))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = candidate {
+            let room = pack_size - groups[idx].len();
+            let take = room.min(fields.len() - cursor);
+            groups[idx].extend_from_slice(&fields[cursor..cursor + take]);
+            cursor += take;
+        } else {
+            let take = pack_size.min(fields.len() - cursor);
+            groups.push(fields[cursor..cursor + take].to_vec());
+            cursor += take;
+        }
+    }
+}
+
+/// Like [`groups_from_refs`], but `extra_top_level_field_ids` count as part of
+/// the schema. Writers use this to reserve the group a new column will land in
+/// before the field is committed.
+fn groups_from_refs_with(
+    manifest: &Manifest,
+    pack_size: usize,
+    extra_top_level_field_ids: &[i32],
+) -> Result<Vec<Vec<i32>>> {
+    let mut schema_ids = top_level_field_ids(&manifest.schema);
+    schema_ids.extend(extra_top_level_field_ids.iter().copied());
+    let mut covered: HashSet<i32> = HashSet::new();
+    let mut groups: Vec<Vec<i32>> = Vec::new();
+
+    for reference in &manifest.column_manifests {
+        let mut fields = Vec::with_capacity(reference.field_ids.len());
+        for field in &reference.field_ids {
+            // A dropped field disappears from the schema; its remaining data
+            // files stay in the root until a rewrite removes them.
+            if !schema_ids.contains(field) {
+                continue;
+            }
+            if !covered.insert(*field) {
+                return Err(Error::invalid_input(format!(
+                    "field {field} is listed in more than one column group"
+                )));
+            }
+            fields.push(*field);
+        }
+        if !fields.is_empty() {
+            groups.push(fields);
+        }
+    }
+
+    // Named groups are matched by the business key stored in their fields'
+    // metadata. A group whose fields disagree, or that predates the metadata,
+    // stays anonymous and can only be grown by the legacy width packing.
+    let mut keyed_groups: HashMap<(String, String), usize> = HashMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        let mut key: Option<(String, String)> = None;
+        let mut consistent = true;
+        for field_id in group {
+            let Some(field) = manifest.schema.field_by_id(*field_id) else {
+                consistent = false;
+                break;
+            };
+            let Some(field_key) = field_column_group(field) else {
+                consistent = false;
+                break;
+            };
+            match &key {
+                Some(existing) if existing != &field_key => {
+                    consistent = false;
+                    break;
+                }
+                None => key = Some(field_key),
+                _ => {}
+            }
+        }
+        if consistent && let Some(key) = key {
+            keyed_groups.insert(key, index);
+        }
+    }
+
+    let mut new_fields: Vec<i32> = schema_ids
+        .iter()
+        .copied()
+        .filter(|field| !covered.contains(field))
+        .collect();
+    new_fields.sort_unstable();
+
+    // A new field that names a group joins that group (creating it if needed),
+    // regardless of `pack_size`. Fields without a key keep the legacy behavior.
+    let mut unkeyed: Vec<i32> = Vec::new();
+    for field_id in new_fields {
+        match manifest
+            .schema
+            .field_by_id(field_id)
+            .and_then(field_column_group)
+        {
+            Some(key) => {
+                if let Some(index) = keyed_groups.get(&key).copied() {
+                    groups[index].push(field_id);
+                } else {
+                    let index = groups.len();
+                    groups.push(vec![field_id]);
+                    keyed_groups.insert(key, index);
+                }
+            }
+            None => unkeyed.push(field_id),
+        }
+    }
+    if keyed_groups.is_empty() {
+        // Legacy tables without business groups keep filling anonymous groups
+        // with room, preserving the existing width behavior.
+        pack_fields_into_groups(&mut groups, &unkeyed, pack_size);
+    } else {
+        // Once business groups exist, an unkeyed column must not land in one
+        // of them by accident. Give it fresh anonymous groups instead.
+        for chunk in unkeyed.chunks(pack_size) {
+            if !chunk.is_empty() {
+                groups.push(chunk.to_vec());
+            }
+        }
+    }
+    groups.retain(|group| !group.is_empty());
+    groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+    Ok(groups)
+}
+
+#[derive(Default)]
+struct UnionFind {
+    parent: HashMap<i32, i32>,
+}
+
+impl UnionFind {
+    fn add(&mut self, field: i32) {
+        self.parent.entry(field).or_insert(field);
+    }
+
+    fn find(&mut self, field: i32) -> i32 {
+        let parent = *self.parent.get(&field).unwrap_or(&field);
+        if parent == field {
+            return field;
+        }
+        let root = self.find(parent);
+        self.parent.insert(field, root);
+        root
+    }
+
+    fn union(&mut self, left: i32, right: i32) {
+        let left = self.find(left);
+        let right = self.find(right);
+        if left != right {
+            self.parent.insert(right, left);
+        }
+    }
+
+    fn fields(&self) -> Vec<i32> {
+        self.parent.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_file::version::ConcreteFileVersion;
+
+    fn schema(columns: usize) -> Schema {
+        let fields = (0..columns)
+            .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        Schema::try_from(&ArrowSchema::new(fields)).unwrap()
+    }
+
+    fn file(path: &str, fields: &[i32]) -> DataFile {
+        DataFile::new(
+            path.to_string(),
+            fields.to_vec(),
+            (0..fields.len() as i32).collect(),
+            ConcreteFileVersion::V2_1,
+            None,
+            None,
+        )
+    }
+
+    fn fragment(id: u64, files: Vec<DataFile>) -> Fragment {
+        let mut fragment = Fragment::new(id);
+        fragment.physical_rows = Some(16);
+        fragment.files = files;
+        fragment
+    }
+
+    fn manifest(columns: usize, fragments: Vec<Fragment>) -> Manifest {
+        Manifest::new(
+            schema(columns),
+            Arc::new(fragments),
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    type FileSignature = Vec<(u64, Vec<(String, Vec<i32>)>)>;
+
+    fn file_signature(manifest: &Manifest) -> FileSignature {
+        let mut fragments: Vec<_> = manifest
+            .fragments
+            .iter()
+            .map(|fragment| {
+                let mut files: Vec<_> = fragment
+                    .files
+                    .iter()
+                    .map(|file| (file.path.clone(), file.fields.to_vec()))
+                    .collect();
+                files.sort();
+                (fragment.id, files)
+            })
+            .collect();
+        fragments.sort();
+        fragments
+    }
+
+    #[test]
+    fn split_covers_a_field_without_files() {
+        // Column 1 has no data file (an all-null column added as metadata), but
+        // a sharded root lists every top-level field in its directory, so the
+        // field needs a group that carries its definition.
+        let mut manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "1".to_string());
+        manifest.config.insert(
+            COLUMN_GROUPS_SHARD_SCHEMA_KEY.to_string(),
+            "true".to_string(),
+        );
+
+        let split = manifest.split_for_storage(1).unwrap().unwrap();
+        let mut grouped: Vec<i32> = split
+            .root
+            .column_manifests
+            .iter()
+            .flat_map(|reference| reference.field_ids.iter().copied())
+            .collect();
+        grouped.sort_unstable();
+        assert_eq!(grouped, vec![0, 1]);
+
+        let group = split
+            .groups
+            .iter()
+            .find(|group| group.field_ids.contains(&1))
+            .expect("the file-less field has a group");
+        assert_eq!(group.fields.len(), 1);
+
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.schema.fields.len(), 2);
+    }
+
+    #[test]
+    fn split_and_reassemble_single_column_files() {
+        let mut manifest = manifest(
+            4,
+            vec![
+                fragment(
+                    0,
+                    vec![
+                        file("f0.lance", &[0]),
+                        file("f1.lance", &[1]),
+                        file("f2.lance", &[2]),
+                        file("f3.lance", &[3]),
+                    ],
+                ),
+                fragment(
+                    1,
+                    vec![
+                        file("g0.lance", &[0]),
+                        file("g1.lance", &[1]),
+                        file("g2.lance", &[2]),
+                        file("g3.lance", &[3]),
+                    ],
+                ),
+            ],
+        );
+        let before = file_signature(&manifest);
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split.groups.len(), 2);
+        assert_eq!(split.root.fragments[0].files.len(), 0);
+        assert_eq!(split.root.column_manifests.len(), 2);
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(file_signature(&full), before);
+
+        // The split result is a valid input for another split (refs persist).
+        manifest.column_manifests = split.root.column_manifests;
+        let split_again = manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split_again.groups[0].field_ids, vec![0, 1]);
+    }
+
+    #[test]
+    fn keeps_multi_field_anchor_together() {
+        let manifest = manifest(
+            3,
+            vec![fragment(
+                0,
+                vec![file("base.lance", &[0, 1]), file("label.lance", &[2])],
+            )],
+        );
+        let split = manifest.split_for_storage(1).unwrap().unwrap();
+        assert_eq!(split.groups.len(), 2);
+        assert_eq!(split.groups[0].field_ids, vec![0, 1]);
+        assert_eq!(split.groups[1].field_ids, vec![2]);
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.fragments[0].files.len(), 2);
+    }
+
+    #[test]
+    fn spanning_file_stays_in_root() {
+        let mut manifest = manifest(
+            3,
+            vec![fragment(
+                0,
+                vec![file("span.lance", &[0, 1]), file("two.lance", &[2])],
+            )],
+        );
+        // Force two groups that split the spanning file's fields.
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                field_ids: vec![0],
+                manifest_path: String::new(),
+                base_id: None,
+                manifest_size: None,
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                field_ids: vec![1, 2],
+                manifest_path: String::new(),
+                base_id: None,
+                manifest_size: None,
+                has_indices: None,
+            },
+        ];
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        assert_eq!(split.root.fragments[0].files.len(), 1);
+        assert_eq!(split.root.fragments[0].files[0].path, "span.lance");
+        let full = split.root.reassemble_column_groups(&split.groups).unwrap();
+        assert_eq!(full.fragments[0].files.len(), 2);
+    }
+
+    #[test]
+    fn all_spanning_files_drop_old_groups() {
+        let mut manifest = manifest(2, vec![fragment(0, vec![file("all.lance", &[0, 1])])]);
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                field_ids: vec![0],
+                manifest_path: "_column_manifests/old0.manifest".to_string(),
+                base_id: None,
+                manifest_size: Some(1),
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                field_ids: vec![1],
+                manifest_path: "_column_manifests/old1.manifest".to_string(),
+                base_id: None,
+                manifest_size: Some(1),
+                has_indices: None,
+            },
+        ];
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        assert!(split.groups.is_empty());
+        assert!(split.root.column_manifests.is_empty());
+        assert_eq!(
+            split.root.reader_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST,
+            0
+        );
+        assert_eq!(split.root.fragments[0].files.len(), 1);
+    }
+
+    #[test]
+    fn nested_blob_files_stay_in_the_root() {
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+
+        let mut blob =
+            lance_core::datatypes::Field::new_arrow("blob", DataType::LargeBinary, true).unwrap();
+        blob.metadata
+            .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        let nested = ArrowField::new(
+            "nested",
+            DataType::Struct(vec![ArrowField::from(&blob)].into()),
+            true,
+        );
+        let arrow_schema = ArrowSchema::new(vec![
+            nested,
+            ArrowField::new("col_0", DataType::Int32, true),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let mut m = manifest(1, vec![fragment(0, Vec::new())]);
+        m.schema = schema;
+        let nested_id = m.schema.field("nested").unwrap().id;
+        let col_id = m.schema.field("col_0").unwrap().id;
+        m.fragments = Arc::new(vec![fragment(
+            0,
+            vec![
+                file("nested.lance", &[nested_id]),
+                file("col.lance", &[col_id]),
+            ],
+        )]);
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "nested.lance"),
+            "a nested blob file must stay in the root"
+        );
+    }
+
+    #[test]
+    fn lineage_files_stay_in_the_root() {
+        let m = manifest(
+            1,
+            vec![fragment(
+                0,
+                vec![file("lineage.lance", &[-1]), file("col.lance", &[0])],
+            )],
+        );
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "lineage.lance"),
+            "the spilled-lineage file must stay in the root"
+        );
+        assert!(
+            !split.groups.iter().any(|group| group
+                .fragments
+                .iter()
+                .flat_map(|data| data.files.iter())
+                .any(|file| file.path == "lineage.lance")),
+            "no group may reference the lineage file"
+        );
+    }
+
+    #[test]
+    fn blob_files_stay_in_the_root() {
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+
+        let mut blob =
+            lance_core::datatypes::Field::new_arrow("blob", DataType::LargeBinary, true).unwrap();
+        blob.metadata
+            .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::from(&blob),
+            ArrowField::new("col_0", DataType::Int32, true),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let mut m = manifest(
+            1,
+            vec![fragment(
+                0,
+                vec![file("blob.lance", &[0]), file("col.lance", &[1])],
+            )],
+        );
+        m.schema = schema;
+
+        let split = m.split_for_storage(1).unwrap().unwrap();
+        assert!(
+            split.root.fragments[0]
+                .files
+                .iter()
+                .any(|file| file.path == "blob.lance"),
+            "the blob file must stay in the root"
+        );
+        assert!(
+            !split.groups.iter().any(|group| group
+                .fragments
+                .iter()
+                .flat_map(|data| data.files.iter())
+                .any(|file| file.path == "blob.lance")),
+            "no group may reference the blob file"
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_group_manifest_paths() {
+        let schema = schema(2);
+        let reference = |path: &str| ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: path.to_string(),
+            base_id: None,
+            manifest_size: None,
+            has_indices: None,
+        };
+        for path in [
+            "../outside.manifest",
+            "/absolute.manifest",
+            "_column_manifests/../outside.manifest",
+            "_column_manifests/./a.manifest",
+            "_column_manifests//a.manifest",
+            "other/a.manifest",
+            "_column_manifests\\a.manifest",
+        ] {
+            assert!(
+                validate_refs(&schema, &[reference(path)]).is_err(),
+                "path {path} should be rejected"
+            );
+        }
+        assert!(validate_refs(&schema, &[reference("_column_manifests/00/a.manifest")]).is_ok());
+        let mut external = reference("_column_manifests/00/a.manifest");
+        external.base_id = Some(1);
+        // The base id itself is validated by the caller against the manifest's
+        // base_paths; ref validation only covers the schema and path shape.
+        assert!(validate_refs(&schema, &[external]).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_fields_and_bad_manifest() {
+        let mut manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0, 1])])]);
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                field_ids: vec![0],
+                manifest_path: String::new(),
+                base_id: None,
+                manifest_size: None,
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                field_ids: vec![0],
+                manifest_path: String::new(),
+                base_id: None,
+                manifest_size: None,
+                has_indices: None,
+            },
+        ];
+        assert!(manifest.split_for_storage(1).is_err());
+
+        let bad = ColumnManifest {
+            group_id: 0,
+            field_ids: vec![0],
+            fragments: vec![ColumnFragmentData {
+                fragment_id: 1,
+                files: vec![file("x.lance", &[1])],
+            }],
+            fields: Vec::new(),
+            indices: Vec::new(),
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn protobuf_roundtrip() {
+        let manifest = manifest(
+            2,
+            vec![fragment(
+                0,
+                vec![file("a.lance", &[0]), file("b.lance", &[1])],
+            )],
+        );
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        for group in &split.groups {
+            let proto: pb::ColumnManifest = group.into();
+            let back = ColumnManifest::try_from(proto).unwrap();
+            assert_eq!(&back, group);
+        }
+        let root = split.root;
+        let proto: pb::Manifest = (&root).into();
+        let back = Manifest::try_from(proto).unwrap();
+        assert_eq!(back.column_manifests, root.column_manifests);
+    }
+
+    #[test]
+    fn sharded_group_fields_keep_nested_children() {
+        use arrow_schema::{
+            DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
+        };
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("c0", DataType::Int32, true),
+            ArrowField::new(
+                "s",
+                DataType::Struct(ArrowFields::from(vec![
+                    ArrowField::new("a", DataType::Int32, true),
+                    ArrowField::new("b", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+        ]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let group = ColumnManifest {
+            group_id: u32::try_from(schema.fields[0].id).unwrap(),
+            field_ids: schema.fields.iter().map(|field| field.id).collect(),
+            fragments: Vec::new(),
+            fields: schema.fields.clone(),
+            indices: Vec::new(),
+        };
+        let proto: pb::ColumnManifest = (&group).into();
+        // c0, s, s.a, s.b — the children must be flattened into the proto list.
+        assert_eq!(proto.fields.len(), 4);
+        let back = ColumnManifest::try_from(proto).unwrap();
+        assert_eq!(back, group);
+        assert_eq!(back.fields[1].children.len(), 2);
+    }
+    fn reference(group_id: u32, fields: &[i32]) -> ColumnManifestRef {
+        ColumnManifestRef {
+            group_id,
+            field_ids: fields.to_vec(),
+            manifest_path: format!("_column_manifests/{group_id}.manifest"),
+            base_id: None,
+            manifest_size: Some(1),
+            has_indices: None,
+        }
+    }
+
+    #[test]
+    fn group_ids_are_min_field_ids() {
+        let manifest = manifest(
+            4,
+            vec![fragment(
+                0,
+                vec![
+                    file("a.lance", &[0]),
+                    file("b.lance", &[1]),
+                    file("c.lance", &[2]),
+                    file("d.lance", &[3]),
+                ],
+            )],
+        );
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        for group in &split.groups {
+            assert_eq!(
+                group.group_id,
+                *group.field_ids.iter().min().unwrap() as u32
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_fields_are_filtered_on_split() {
+        let mut manifest = manifest(1, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest.column_manifests = vec![reference(0, &[0, 1])];
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        assert_eq!(split.groups.len(), 1);
+        assert_eq!(split.groups[0].field_ids, vec![0]);
+    }
+
+    #[test]
+    fn new_from_previous_keeps_group_refs() {
+        let manifest = manifest(2, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        let mut previous = manifest;
+        previous.column_manifests = vec![reference(0, &[0, 1])];
+        let next = Manifest::new_from_previous(
+            &previous,
+            previous.schema.clone(),
+            Arc::new(vec![fragment(0, vec![file("b.lance", &[1])])]),
+        );
+        assert_eq!(next.column_manifests, previous.column_manifests);
+    }
+
+    #[test]
+    fn pack_size_config_is_validated() {
+        let mut manifest = manifest(2, vec![]);
+        assert_eq!(manifest.column_groups_pack_size().unwrap(), None);
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "8".to_string());
+        assert_eq!(manifest.column_groups_pack_size().unwrap(), Some(8));
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "0".to_string());
+        assert!(manifest.column_groups_pack_size().is_err());
+        manifest
+            .config
+            .insert(COLUMN_GROUPS_PACK_SIZE_KEY.to_string(), "x".to_string());
+        assert!(manifest.column_groups_pack_size().is_err());
+    }
+
+    #[test]
+    fn regroup_splits_oversized_group() {
+        let mut manifest = manifest(16, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        manifest.column_manifests = vec![reference(0, &(0..16).collect::<Vec<_>>())];
+        let groups = manifest.column_group_field_sets_for_regroup(8).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.len() == 8));
+    }
+
+    #[test]
+    fn split_keeps_overlays_in_root() {
+        use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+        let mut fragment = fragment(0, vec![file("a.lance", &[0]), file("b.lance", &[1])]);
+        fragment.overlays = vec![DataOverlayFile {
+            data_file: file("overlay.lance", &[0]),
+            coverage: OverlayCoverage::Shared(Arc::new(Default::default())),
+            committed_version: 1,
+        }];
+        let manifest = manifest(2, vec![fragment]);
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        assert_eq!(split.root.fragments[0].overlays.len(), 1);
+        assert!(
+            split
+                .groups
+                .iter()
+                .flat_map(|group| group.fragments.iter())
+                .flat_map(|fragment| fragment.files.iter())
+                .all(|file| file.path != "overlay.lance"),
+            "overlays stay on the root fragment"
+        );
+    }
+
+    #[test]
+    fn reassemble_rejects_duplicate_path() {
+        let manifest = manifest(
+            2,
+            vec![fragment(
+                0,
+                vec![file("a.lance", &[0]), file("b.lance", &[1])],
+            )],
+        );
+        let split = manifest.split_for_storage(1).unwrap().unwrap();
+        let mut groups = split.groups;
+        assert_eq!(groups.len(), 2);
+        groups[1].fragments[0].files[0].path = "a.lance".to_string();
+        assert!(split.root.reassemble_column_groups(&groups).is_err());
+    }
+
+    #[test]
+    fn default_pack_size_scales_with_width_and_nesting() {
+        assert_eq!(default_column_group_pack_size(&schema(64)), 8);
+        assert_eq!(default_column_group_pack_size(&schema(128)), 8);
+        assert_eq!(default_column_group_pack_size(&schema(544)), 32);
+        assert_eq!(default_column_group_pack_size(&schema(1056)), 64);
+        assert_eq!(default_column_group_pack_size(&schema(2048)), 128);
+
+        // Four physical columns per top-level field: the leaf budget narrows
+        // the 2,048-column default from 128 to 64.
+        let mut nested = schema(2048);
+        for field in &mut nested.fields {
+            field.children = (0..4)
+                .map(|idx| {
+                    Field::new_arrow(&format!("child_{idx}"), DataType::Int32, true).unwrap()
+                })
+                .collect();
+        }
+        assert_eq!(default_column_group_pack_size(&nested), 64);
+    }
+}

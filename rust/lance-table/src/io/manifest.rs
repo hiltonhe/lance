@@ -287,7 +287,14 @@ fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest
 /// # }
 /// ```
 #[instrument(level = "debug", skip(object_store))]
-pub async fn read_manifest(
+/// Read the root manifest, without rejecting column-group references.
+///
+/// This is the raw, non-reassembling reader: the returned `Fragment::files`
+/// omit grouped data files. It exists for callers that either know the refs are
+/// empty or will load the group objects themselves. Most callers should use
+/// [`read_manifest`], which refuses a grouped root rather than silently
+/// returning a partial view.
+pub async fn read_manifest_root(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
@@ -346,6 +353,55 @@ pub struct IndexSummary {
 pub struct ManifestIndex {
     pub summary: IndexSummary,
     pub metadata: Option<IndexMetadata>,
+}
+
+/// Read a manifest and reassemble its column-group files. Unlike
+/// [`read_manifest`], this is the group-aware path for utilities such as GC and
+/// file enumeration that must see every data file.
+pub async fn read_manifest_with_groups(
+    object_store: &ObjectStore,
+    path: &Path,
+    base: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(manifest);
+    }
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let group_path = crate::io::column_manifest::resolve_column_manifest_path(
+            base,
+            reference.manifest_path.as_str(),
+        );
+        groups.push(
+            crate::io::column_manifest::read_column_manifest_checked(
+                object_store,
+                &group_path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    manifest.reassemble_column_groups(&groups)
+}
+
+pub async fn read_manifest(
+    object_store: &ObjectStore,
+    path: &Path,
+    known_size: Option<u64>,
+) -> Result<Manifest> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if !manifest.column_manifests.is_empty() {
+        // Returning the root alone would make every caller treat the grouped
+        // data files as absent (silent NULLs, GC deleting live data). Callers
+        // that can resolve the group objects must use a dataset handle.
+        return Err(Error::not_supported_source(
+            "this manifest uses column-group manifests; read it through a dataset handle that can load the column groups".into(),
+        ));
+    }
+    Ok(manifest)
 }
 
 #[instrument(level = "debug", skip(object_store, manifest))]

@@ -8,9 +8,10 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
-use lance_table::feature_flags::CoveringContract;
+use lance_table::feature_flags::{CoveringContract, FLAG_COLUMN_GROUP_INDEX};
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
+use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
@@ -20,13 +21,84 @@ use lance_table::transaction::{Operation, action::Action};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
+use crate::caches::{
+    ColumnManifestKey, DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey,
+};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::io::deletion::{read_table_deletion_file, revives_rows};
 use crate::{Table, TableState, TableView};
 
 use super::CommitIndexHook;
 use super::migration::migrate_indices;
+
+/// Append index metadata owned by column-group manifests, skipping entries the
+/// root listing already carries.
+async fn append_group_indices(
+    state: &TableState,
+    manifest: &Manifest,
+    indices: &mut Vec<IndexMetadata>,
+) -> Result<()> {
+    if manifest.column_manifests.is_empty() {
+        return Ok(());
+    }
+    let group_index_flag = (manifest.reader_feature_flags | manifest.writer_feature_flags)
+        & FLAG_COLUMN_GROUP_INDEX
+        != 0;
+    if !group_index_flag
+        && !manifest
+            .column_manifests
+            .iter()
+            .any(|reference| reference.has_indices == Some(true))
+    {
+        return Ok(());
+    }
+    let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
+    for reference in &manifest.column_manifests {
+        if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
+            continue;
+        }
+        let key = ColumnManifestKey {
+            path: &reference.manifest_path,
+            base_id: reference.base_id,
+        };
+        let cached = state
+            .metadata_cache
+            .get_with_key(&key)
+            .await
+            .filter(|group| group.group_id == reference.group_id);
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) = crate::manifest::group_manifest_location(
+                &state.object_store,
+                &state.base,
+                &manifest.base_paths,
+                reference,
+            )
+            .await?;
+            let group = Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
+            state
+                .metadata_cache
+                .insert_with_key(&key, group.clone())
+                .await;
+            group
+        };
+        for index in group.indices.clone() {
+            if seen.insert(index.uuid) {
+                indices.push(index);
+            }
+        }
+    }
+    Ok(())
+}
 
 impl TableState {
     /// Read raw index entries from the physical manifest selected by this handle.
@@ -35,39 +107,44 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<Vec<IndexMetadata>> {
-        if let Some(binding) = self.selected_manifest(manifest) {
-            Box::pin(binding.read_indices(self, manifest)).await
+        let mut indices = if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await?
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
-            Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
+            snapshot.indices.as_deref().cloned().unwrap_or_default()
         } else {
-            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
-        }
+            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await?
+        };
+        append_group_indices(self, manifest, &mut indices).await?;
+        Ok(indices)
     }
 
     pub(crate) async fn read_index_metadata_generation_verified(
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
-        let Some(pos) = manifest.index_section else {
-            return Ok((vec![], true));
+        let mut indices = if let Some(pos) = manifest.index_section {
+            if let Some(section) = crate::manifest::read_index_section_conditional(
+                &self.object_store,
+                &self.manifest_location,
+                pos,
+            )
+            .await?
+            {
+                let contract = CoveringContract::of(manifest);
+                section
+                    .indices
+                    .into_iter()
+                    .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let indices = self.read_index_metadata(manifest).await?;
+                return Ok((indices, false));
+            }
+        } else {
+            Vec::new()
         };
-        if let Some(section) = crate::manifest::read_index_section_conditional(
-            &self.object_store,
-            &self.manifest_location,
-            pos,
-        )
-        .await?
-        {
-            let contract = CoveringContract::of(manifest);
-            let indices = section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok((indices, true));
-        }
-        let indices = self.read_index_metadata(manifest).await?;
-        Ok((indices, false))
+        append_group_indices(self, manifest, &mut indices).await?;
+        Ok((indices, true))
     }
 
     /// Scope index listings and query plans to the selected manifest.
@@ -686,6 +763,15 @@ async fn validate_unhooked_index_coverage(
     }
     let registered = table.load_index_metadata().await?;
     for index in older {
+        if registered
+            .iter()
+            .any(|previous| index.is_relocated_from(previous))
+        {
+            // Relocating an existing segment to another base does not publish
+            // new coverage; its files are copies of the already-registered
+            // segment and its metadata is otherwise unchanged.
+            continue;
+        }
         let mut unverified = unregistered_live_coverage(table, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;

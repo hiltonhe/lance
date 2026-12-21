@@ -30,6 +30,7 @@ public class IndexOptions {
   private final IndexType indexType;
   private final IndexParams indexParams;
   private final ArrowArrayStream preprocessedData;
+  private final Integer baseId;
 
   private IndexOptions(
       String indexName,
@@ -40,7 +41,8 @@ public class IndexOptions {
       boolean train,
       List<Integer> fragmentIds,
       String indexUUID,
-      ArrowArrayStream preprocessedData) {
+      ArrowArrayStream preprocessedData,
+      Integer baseId) {
     this.replace = replace;
     this.train = train;
     this.fragmentIds = fragmentIds;
@@ -50,6 +52,7 @@ public class IndexOptions {
     this.indexType = indexType;
     this.indexParams = indexParams;
     this.preprocessedData = preprocessedData;
+    this.baseId = baseId;
   }
 
   public Optional<String> getIndexUUID() {
@@ -88,6 +91,16 @@ public class IndexOptions {
     return Optional.ofNullable(preprocessedData);
   }
 
+  /**
+   * Registered base on which to write index files and record {@code IndexMetadata.base_id}.
+   *
+   * <p>Empty keeps the default root placement. For a column in a column group, the base must match
+   * the group's base.
+   */
+  public Optional<Integer> getBaseId() {
+    return Optional.ofNullable(baseId);
+  }
+
   public static Builder builder(
       List<String> columns, IndexType indexType, IndexParams indexParams) {
     return new Builder(columns, indexType, indexParams);
@@ -101,6 +114,7 @@ public class IndexOptions {
     private String indexUUID = null;
     private String indexName = null;
     private ArrowArrayStream preprocessedData = null;
+    private Integer baseId = null;
     private final List<String> columns;
     private final IndexType indexType;
     private final IndexParams indexParams;
@@ -178,6 +192,19 @@ public class IndexOptions {
       return this;
     }
 
+    /**
+     * Store the index files on a registered base and record {@code base_id} in the index metadata.
+     *
+     * <p>This is the Java equivalent of Rust {@code create_index_on_base}. When the indexed column
+     * belongs to a column group, the base must match the group's base.
+     *
+     * @param baseId base ID as unsigned int bits
+     */
+    public Builder withBaseId(int baseId) {
+      this.baseId = baseId;
+      return this;
+    }
+
     public IndexOptions build() {
       return new IndexOptions(
           indexName,
@@ -188,7 +215,8 @@ public class IndexOptions {
           train,
           fragmentIds,
           indexUUID,
-          preprocessedData);
+          preprocessedData,
+          baseId);
     }
   }
 }
