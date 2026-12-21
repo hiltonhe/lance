@@ -949,6 +949,18 @@ impl Manifest {
             root.schema = root.assemble_schema_from_groups(groups)?;
         }
         root.validate_column_group_refs()?;
+        // Duplicate objects are refused before any object is matched against
+        // a definition: one object would otherwise shadow another sharing its
+        // group id and report a misleading mismatch first.
+        let mut seen_group_ids = HashSet::with_capacity(groups.len());
+        for group in groups {
+            if !seen_group_ids.insert(group.group_id) {
+                return Err(Error::invalid_input(format!(
+                    "duplicate column-group manifest for group {}",
+                    group.group_id
+                )));
+            }
+        }
         if !root.column_groups.is_empty() {
             // The reassembled root has the complete schema even when the wire
             // root was sharded, so member ids can be checked against it here.
@@ -971,6 +983,7 @@ impl Manifest {
         // Definitions are the membership authority: every loaded object must
         // describe the same members as its definition.
         let definitions = root.effective_column_groups()?;
+        root.validate_loaded_group_definitions(groups)?;
         let defs_by_id: HashMap<u32, &ColumnGroupDefinition> = definitions
             .iter()
             .map(|definition| (definition.group_id, definition))
@@ -1081,6 +1094,13 @@ impl Manifest {
 
     /// Validate that every loaded group object describes the group its root
     /// definition declares.
+    ///
+    /// Also checks the object against its reference and the base rules: the
+    /// `has_indices` hint must match the object's index list, each index in a
+    /// group object must be owned by that group, and a group-owned index that
+    /// names a base must point at a registered false base. A group-owned index
+    /// without a base is read-compatible (a root group's co-located index, or a
+    /// Q4 intermediate version).
     fn validate_loaded_group_definitions(&self, groups: &[ColumnManifest]) -> Result<()> {
         let definitions = self.effective_column_groups()?;
         for group in groups {
@@ -1098,6 +1118,53 @@ impl Manifest {
                     "column-group manifest {} field ids do not match its definition",
                     group.group_id
                 )));
+            }
+            let Some(reference) = self
+                .column_manifests
+                .iter()
+                .find(|reference| reference.group_id == group.group_id)
+            else {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} has no root reference",
+                    group.group_id
+                )));
+            };
+            if let Some(hint) = reference.has_indices
+                && hint != !group.indices.is_empty()
+            {
+                return Err(Error::invalid_input(format!(
+                    "column-group reference for group {} records has_indices={hint} but its \
+                     manifest owns {} indices",
+                    group.group_id,
+                    group.indices.len()
+                )));
+            }
+            for index in &group.indices {
+                if index.column_group_id != Some(group.group_id) {
+                    return Err(Error::invalid_input(format!(
+                        "column-group manifest {} carries index '{}' (segment {}) owned by {:?}; \
+                         a group object may only own indices of its own group",
+                        group.group_id, index.name, index.uuid, index.column_group_id
+                    )));
+                }
+                if let Some(base_id) = index.base_id {
+                    let Some(base) = self.base_paths.get(&base_id) else {
+                        return Err(Error::invalid_input(format!(
+                            "column-group owned index '{}' (segment {}) names base {base_id}, \
+                             which is not registered in base_paths",
+                            index.name, index.uuid
+                        )));
+                    };
+                    if base.is_dataset_root {
+                        return Err(Error::invalid_input(format!(
+                            "column-group owned index '{}' (segment {}, group {}) names base \
+                             {base_id} at '{}', a dataset-root-layout (is_dataset_root=true) \
+                             base; group-owned index files may only live at the dataset root or \
+                             on a false base",
+                            index.name, index.uuid, group.group_id, base.path
+                        )));
+                    }
+                }
             }
         }
         Ok(())

@@ -1051,6 +1051,11 @@ impl<'a> CreateIndexBuilder<'a> {
             .await?;
             let mut index_metadata = segment.into_metadata(&index_name);
             index_metadata.base_id = self.index_base;
+            // Ownership is explicit: a build pinned to a base belongs to the
+            // single group whose members cover its columns. A root build keeps
+            // `None` (root/global) even when its columns belong to a group.
+            index_metadata.column_group_id =
+                owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
             // A generic scalar request only resolves to an implementation here.
             ensure_index_allowed_with_frag_reuse(
                 &self.dataset.manifest,
@@ -1313,6 +1318,8 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
             for index in &mut new_indices {
                 index.base_id = self.index_base;
+                index.column_group_id =
+                    owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
             }
 
             // Collect all same-name indices for removal when replace is set
@@ -1399,6 +1406,8 @@ impl<'a> CreateIndexBuilder<'a> {
                 .await?;
         for index in &mut new_indices {
             index.base_id = self.index_base;
+            index.column_group_id =
+                owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
         }
         let built_indices = new_indices.clone();
 
@@ -1611,6 +1620,43 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.execute())
     }
+}
+
+/// Resolve the explicit column-group owner of an index pinned to `base_id`.
+///
+/// Placement alone never creates ownership: only an index explicitly pinned to
+/// a base (`create_index_on_base` or `CreateIndexBuilder::base_id`) whose
+/// requested columns all belong to exactly one column group is owned by that
+/// group. A root build (`base_id == None`) stays root/global even when its
+/// columns belong to a root group, and a set that spans groups or includes an
+/// ungrouped field stays root/global.
+fn owner_for_base_build(
+    dataset: &Dataset,
+    columns: &[String],
+    base_id: Option<u32>,
+) -> Result<Option<u32>> {
+    if base_id.is_none() {
+        return Ok(None);
+    }
+    let mut field_ids = Vec::with_capacity(columns.len());
+    for column in columns {
+        let Some(field) = dataset.schema().field(column.as_str()) else {
+            return Ok(None);
+        };
+        field_ids.push(field.id);
+    }
+    if field_ids.is_empty() {
+        return Ok(None);
+    }
+    for definition in dataset.manifest.effective_column_groups()? {
+        if field_ids
+            .iter()
+            .all(|field| definition.field_ids.contains(field))
+        {
+            return Ok(Some(definition.group_id));
+        }
+    }
+    Ok(None)
 }
 
 fn ensure_index_base_matches_group(

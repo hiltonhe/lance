@@ -1774,7 +1774,7 @@ mod test {
                     metadata: Default::default(),
                     local_fragment_aliases: Default::default(),
                     minor_version: 0,
-                    column_group_id: None,
+                    column_group_id: Some(reference.group_id),
                     content_digest: None,
                 });
             }

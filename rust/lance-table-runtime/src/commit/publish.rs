@@ -17,11 +17,15 @@ use lance_table::feature_flags::{
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
-    ColumnGroupDefinition, DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest,
-    ManifestBuildConfig, pb, storage_contract::finalize_manifest_storage_version,
+    BasePath, ColumnGroupDefinition, ColumnGroupSplit, ColumnManifest, ColumnManifestRef,
+    DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig,
+    file_top_level_fields, pb, storage_contract::finalize_manifest_storage_version,
+    top_level_owner_map,
 };
+use lance_table::format::column_manifest::field_contains_blob;
 use lance_table::io::column_manifest::{
-    column_manifest_path, read_column_manifest_checked, write_column_manifest,
+    column_manifest_path, read_column_manifest_checked, resolve_column_manifest_path,
+    write_column_manifest,
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
@@ -609,6 +613,354 @@ pub async fn read_group_indices_for_commit_with_storage(
     Ok(previous)
 }
 
+/// Render a group data base for diagnostics.
+fn describe_group_base(base_id: Option<u32>) -> String {
+    match base_id {
+        Some(base_id) => format!("base {base_id}"),
+        None => "the dataset root".to_string(),
+    }
+}
+
+/// The data base each group of `manifest` declares, keyed by group id.
+fn definition_bases(manifest: &Manifest) -> HashMap<u32, Option<u32>> {
+    manifest
+        .column_groups
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect()
+}
+
+/// Whether a logical index is root/global or owned by one group.
+#[derive(Clone, Copy)]
+enum LogicalOwner {
+    Global,
+    Group {
+        group_id: u32,
+        base_id: Option<u32>,
+    },
+}
+
+/// Validate the explicit ownership of the live index list against the group
+/// definitions and the registered bases.
+///
+/// Ownership is explicit: an index is group-owned only when
+/// `IndexMetadata.column_group_id` names a definition; it is never inferred
+/// from `base_id` or `fields`. Every segment of a group-owned logical index
+/// must share one owner and one base, while root/global segments keep the
+/// upstream per-segment base freedom. A group-owned index may live at the
+/// dataset root only for a root group, for the Q4 intermediate version between
+/// a root group's data commit and its index relocation commit, or on restore of
+/// such an intermediate version.
+fn validate_index_ownership(
+    indices: &[IndexMetadata],
+    definitions: &[ColumnGroupDefinition],
+    base_paths: &HashMap<u32, BasePath>,
+    is_restore: bool,
+    previous_definition_bases: &HashMap<u32, Option<u32>>,
+) -> Result<()> {
+    let definitions_by_id: HashMap<u32, &ColumnGroupDefinition> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition))
+        .collect();
+    let mut owners: HashMap<&str, LogicalOwner> = HashMap::new();
+    for index in indices {
+        if let Some(base_id) = index.base_id {
+            let Some(base) = base_paths.get(&base_id) else {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' (segment {}) is placed on base id {base_id}, which is not \
+                     registered in base_paths",
+                    index.name, index.uuid
+                )));
+            };
+            if let (Some(group_id), true) = (index.column_group_id, base.is_dataset_root) {
+                return Err(Error::invalid_input(format!(
+                    "column-group owned index '{}' (segment {}, group {group_id}) targets base \
+                     {base_id} at '{}', a dataset-root-layout (is_dataset_root=true) base; \
+                     group-owned index files may only live at the dataset root or on a false base",
+                    index.name, index.uuid, base.path
+                )));
+            }
+        }
+        match index.column_group_id {
+            Some(group_id) => {
+                let Some(definition) = definitions_by_id.get(&group_id) else {
+                    return Err(Error::invalid_input(format!(
+                        "index '{}' (segment {}) is owned by column group {group_id}, which has \
+                         no column-group definition in the split root",
+                        index.name, index.uuid
+                    )));
+                };
+                if index.base_id.is_none() && definition.base_id.is_some() {
+                    // A root group keeps its co-located index at the root only
+                    // between its Q4 data commit and its index relocation
+                    // commit. A restore may reinstate that intermediate
+                    // version; otherwise the previous definition had to be a
+                    // root group.
+                    let from_root_group = !is_restore
+                        && previous_definition_bases
+                            .get(&group_id)
+                            .is_some_and(Option::is_none);
+                    if !is_restore && !from_root_group {
+                        return Err(Error::invalid_input(format!(
+                            "column-group owned index '{}' (segment {}) is stored at the dataset \
+                             root, but group {group_id} has data base {}; only a root group's Q4 \
+                             intermediate version may keep a co-located index at the root",
+                            index.name,
+                            index.uuid,
+                            describe_group_base(definition.base_id)
+                        )));
+                    }
+                }
+                match owners.get(index.name.as_str()).copied() {
+                    Some(LogicalOwner::Group {
+                        group_id: existing_group,
+                        base_id: existing_base,
+                    }) => {
+                        if existing_group != group_id || existing_base != index.base_id {
+                            return Err(Error::invalid_input(format!(
+                                "logical index '{}' mixes column-group ownership or bases: \
+                                 group {existing_group} on {} and group {group_id} on {}; every \
+                                 segment of a group-owned logical index must share one owner and \
+                                 one base",
+                                index.name,
+                                describe_group_base(existing_base),
+                                describe_group_base(index.base_id)
+                            )));
+                        }
+                    }
+                    Some(LogicalOwner::Global) => {
+                        return Err(Error::invalid_input(format!(
+                            "logical index '{}' mixes root/global segments with a segment owned by \
+                             column group {group_id}",
+                            index.name
+                        )));
+                    }
+                    None => {
+                        owners.insert(
+                            index.name.as_str(),
+                            LogicalOwner::Group {
+                                group_id,
+                                base_id: index.base_id,
+                            },
+                        );
+                    }
+                }
+            }
+            None => match owners.get(index.name.as_str()).copied() {
+                Some(LogicalOwner::Group { group_id, .. }) => {
+                    return Err(Error::invalid_input(format!(
+                        "logical index '{}' mixes root/global segments with a segment owned by \
+                         column group {group_id}",
+                        index.name
+                    )));
+                }
+                Some(LogicalOwner::Global) => {}
+                None => {
+                    owners.insert(index.name.as_str(), LogicalOwner::Global);
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Validate I5/I6 data placement on a B-layout manifest after the storage
+/// split assigned every file either to a group object (`groups`) or to the
+/// root manifest (`root`).
+///
+/// Group data may only live on its group's base, ungrouped data only at the
+/// root (a restore onto a legacy snapshot may reinstate ungrouped data on a
+/// registered false base), a false base may not hold a cross-group file, and
+/// no data, overlay or non-inline deletion file may live on a
+/// dataset-root-layout (`is_dataset_root=true`) base. Files with tombstoned or
+/// hidden row-lineage slots are left at the root where they already live.
+fn validate_group_data_placement(
+    root: &Manifest,
+    groups: &[ColumnManifest],
+    allow_ungrouped_on_false_base: bool,
+) -> Result<()> {
+    let definitions = &root.column_groups;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
+    for definition in definitions {
+        let Some(base_id) = definition.base_id else {
+            continue;
+        };
+        let Some(base) = root.base_paths.get(&base_id) else {
+            return Err(Error::invalid_input(format!(
+                "column group {} names base {base_id}, which is not registered in base_paths",
+                definition.group_id
+            )));
+        };
+        if base.is_dataset_root {
+            return Err(Error::invalid_input(format!(
+                "column group {} uses base {base_id} at '{}', a dataset-root-layout \
+                 (is_dataset_root=true) base; the column-group layout only allows the dataset \
+                 root or a registered is_dataset_root=false base as a group's data base",
+                definition.group_id, base.path
+            )));
+        }
+        for field_id in &definition.field_ids {
+            let Some(field) = root.schema.field_by_id(*field_id) else {
+                continue;
+            };
+            if field_contains_blob(field) {
+                return Err(Error::invalid_input(format!(
+                    "column group {} places blob field '{}' on {}; blob v2 sidecars and managed \
+                     blobs stay at the dataset root, so a group with blob fields must use the \
+                     root base",
+                    definition.group_id,
+                    field.name,
+                    describe_group_base(definition.base_id)
+                )));
+            }
+        }
+    }
+    let owners = top_level_owner_map(&root.schema.fields);
+    let field_group: HashMap<i32, u32> = definitions
+        .iter()
+        .flat_map(|definition| {
+            definition
+                .field_ids
+                .iter()
+                .map(move |field_id| (*field_id, definition.group_id))
+        })
+        .collect();
+    for group in groups {
+        let Some(definition) = definitions
+            .iter()
+            .find(|definition| definition.group_id == group.group_id)
+        else {
+            return Err(Error::invalid_input(format!(
+                "column-group manifest {} has no definition in the root",
+                group.group_id
+            )));
+        };
+        for fragment in &group.fragments {
+            for file in &fragment.files {
+                if file.base_id != definition.base_id {
+                    return Err(Error::invalid_input(format!(
+                        "column-group manifest {} carries data file '{}' on {}, but its \
+                         definition places the group on {}; group data files must live on their \
+                         group's base",
+                        group.group_id,
+                        file.path,
+                        describe_group_base(file.base_id),
+                        describe_group_base(definition.base_id)
+                    )));
+                }
+                if let Some(tops) = file_top_level_fields(file, &owners) {
+                    for top in tops {
+                        if field_group.get(&top) != Some(&group.group_id) {
+                            return Err(Error::invalid_input(format!(
+                                "column-group manifest {} carries data file '{}' covering field \
+                                 {top}, which is outside the group's members",
+                                group.group_id, file.path
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fragment in root.fragments.iter() {
+        if let Some(deletion) = &fragment.deletion_file
+            && deletion.inline.is_none()
+            && let Some(base_id) = deletion.base_id
+        {
+            let Some(base) = root.base_paths.get(&base_id) else {
+                return Err(Error::invalid_input(format!(
+                    "fragment {} has a deletion file on base id {base_id}, which is not \
+                     registered in base_paths",
+                    fragment.id
+                )));
+            };
+            return Err(Error::invalid_input(format!(
+                "fragment {} stores its deletion file on base {base_id} at '{}'; the \
+                 column-group layout keeps deletion files at the dataset root or inline (move \
+                 the deletion file to the root first)",
+                fragment.id, base.path
+            )));
+        }
+        for overlay in &fragment.overlays {
+            if let Some(base_id) = overlay.data_file.base_id {
+                return Err(Error::invalid_input(format!(
+                    "fragment {} stores overlay data file '{}' on base {base_id}; overlay data \
+                     files must stay at the dataset root",
+                    fragment.id, overlay.data_file.path
+                )));
+            }
+        }
+        for file in &fragment.files {
+            let Some(base_id) = file.base_id else {
+                continue;
+            };
+            let Some(base) = root.base_paths.get(&base_id) else {
+                return Err(Error::invalid_input(format!(
+                    "data file '{}' references base id {base_id}, which is not registered in \
+                     base_paths",
+                    file.path
+                )));
+            };
+            if base.is_dataset_root {
+                return Err(Error::invalid_input(format!(
+                    "data file '{}' lives on base {base_id} at '{}', a dataset-root-layout \
+                     (is_dataset_root=true) base; a column-group layout table keeps data at the \
+                     dataset root or on a false base (move the data to the root/a false base, or \
+                     keep the table on the legacy layout)",
+                    file.path, base.path
+                )));
+            }
+            let Some(tops) = file_top_level_fields(file, &owners) else {
+                // Tombstoned or hidden row-lineage slots leave the file in the
+                // root; a Q4 move may leave one on the group's old base.
+                continue;
+            };
+            let mut file_groups: HashSet<u32> = HashSet::new();
+            for top in tops {
+                match field_group.get(&top) {
+                    Some(group_id) => {
+                        let group_base = base_by_group.get(group_id).copied().flatten();
+                        if group_base != Some(base_id) {
+                            return Err(Error::invalid_input(format!(
+                                "data file '{}' is on {} but carries field {top} of column group \
+                                 {group_id}, whose data base is {}; group data files must live on \
+                                 their group's base",
+                                file.path,
+                                describe_group_base(Some(base_id)),
+                                describe_group_base(group_base)
+                            )));
+                        }
+                        file_groups.insert(*group_id);
+                    }
+                    None => {
+                        if !allow_ungrouped_on_false_base {
+                            return Err(Error::invalid_input(format!(
+                                "data file '{}' on {} carries ungrouped field {top}; ungrouped \
+                                 fields' data files must stay at the dataset root",
+                                file.path,
+                                describe_group_base(Some(base_id))
+                            )));
+                        }
+                    }
+                }
+            }
+            if file_groups.len() > 1 {
+                return Err(Error::invalid_input(format!(
+                    "data file '{}' on {} carries fields from {} column groups; a false base may \
+                     not hold a cross-group file",
+                    file.path,
+                    describe_group_base(Some(base_id)),
+                    file_groups.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_manifest(
     object_store: &ObjectStore,
@@ -797,147 +1149,215 @@ async fn publish_manifest(
         })
         .unwrap_or_default();
 
+    // A restore replaces the snapshot a commit builds on: the group references
+    // in the built manifest name the target version's objects, not the previous
+    // version's. Every other path derives from the previous manifest, so its
+    // definitions say which base a carried reference was written relative to.
+    let is_restore = attempted.as_ref().is_some_and(|(transaction, _, _)| {
+        matches!(
+            &transaction.operation,
+            lance_table::transaction::Operation::Restore { .. }
+        )
+    });
+    // References an object may be reused from: the target's for a restore, the
+    // previous version's otherwise (a direct write supplies its own).
+    let previous_refs: Vec<ColumnManifestRef> = if is_restore {
+        manifest.column_manifests.clone()
+    } else if let Some(previous) = prev_manifest {
+        previous.column_manifests.clone()
+    } else {
+        manifest.column_manifests.clone()
+    };
+    // The data base each previous reference was written relative to. A group
+    // whose definition changes base must write a fresh object at the new base
+    // even when its content address is unchanged.
+    let previous_definition_bases: HashMap<u32, Option<u32>> = if is_restore {
+        definition_bases(&manifest)
+    } else if let Some(previous) = prev_manifest {
+        definition_bases(previous)
+    } else {
+        definition_bases(&manifest)
+    };
+    let live_index_uuids: Option<HashSet<Uuid>> = live_index_uuids.or_else(|| {
+        indices
+            .as_ref()
+            .map(|list| list.iter().map(|index| index.uuid).collect())
+    });
+    let is_b_layout = manifest.has_column_groups();
     let mut storage_manifest = None;
-    if let Some(pack_size) = pack_size
-        && let Some(mut split) = manifest
+    let split = match pack_size {
+        Some(pack_size) => manifest
             .split_for_storage(pack_size)
-            .map_err(CommitError::OtherError)?
-    {
-        // The surviving index list is authoritative for carry-forward: an index
-        // removed by a schema change (`Project`/`Merge` retaining relevant
-        // indices), a composite `DropIndex`/`RemoveIndexSegment`, or any other
-        // operation that dropped it from the current list must not be revived
-        // from the previous group manifest. Internal commit callers pass the
-        // live set explicitly (including an empty set when every index was
-        // dropped), because `indices: None` only means the root index section
-        // is omitted. A caller that supplies an index list without a live set
-        // uses that list.
-        let live_index_uuids: Option<HashSet<Uuid>> = live_index_uuids.or_else(|| {
-            indices
-                .as_ref()
-                .map(|list| list.iter().map(|index| index.uuid).collect())
-        });
-        // The split writes definitions and references from the same group
-        // state; the definitions are authoritative for each group's data base
-        // and members. TODO(column-group B): WP6 replaces this base/fields
-        // co-location inference with the explicit `IndexMetadata.column_group_id`
-        // owner, set by `AddIndexSegment.column_group`.
-        let split_definitions = split
-            .root
-            .effective_column_groups()
-            .map_err(CommitError::OtherError)?;
-        let split_groups_by_id: HashMap<u32, &ColumnGroupDefinition> = split_definitions
+            .map_err(CommitError::OtherError)?,
+        None => None,
+    };
+    if let Some(ColumnGroupSplit { mut root, mut groups }) = split {
+        let split_definitions = root.effective_column_groups().map_err(CommitError::OtherError)?;
+        let definitions_by_id: HashMap<u32, &ColumnGroupDefinition> = split_definitions
             .iter()
             .map(|definition| (definition.group_id, definition))
             .collect();
-        // Move index metadata whose files and covered fields both belong to a
-        // group into that group's manifest. This is the strict co-location
-        // path: root keeps only global indices.
-        if let Some(indices) = indices.as_mut() {
-            for group in split.groups.iter_mut() {
-                let definition = split_groups_by_id.get(&group.group_id).ok_or_else(|| {
+        // Ownership is explicit and is validated against the definitions and
+        // registered bases before any index moves into a group object.
+        if let Some(live) = indices.as_ref() {
+            validate_index_ownership(
+                live,
+                &split_definitions,
+                &root.base_paths,
+                is_restore,
+                &previous_definition_bases,
+            )
+            .map_err(CommitError::OtherError)?;
+        }
+        // Move each explicitly group-owned index into its group's object; the
+        // root index section keeps only `column_group_id == None`. Nothing is
+        // inferred from `base_id` or `fields`.
+        if let Some(live) = indices.as_mut() {
+            let mut owned: HashMap<u32, Vec<IndexMetadata>> = HashMap::new();
+            let mut retained = Vec::with_capacity(live.len());
+            for index in live.drain(..) {
+                match index.column_group_id {
+                    Some(group_id) => owned.entry(group_id).or_default().push(index),
+                    None => retained.push(index),
+                }
+            }
+            *live = retained;
+            for group in groups.iter_mut() {
+                if let Some(mut list) = owned.remove(&group.group_id) {
+                    list.sort_by_key(|index| index.uuid);
+                    group.indices.extend(list);
+                }
+            }
+            if let Some((group_id, _)) = owned.into_iter().next() {
+                return Err(CommitError::OtherError(Error::invalid_input(format!(
+                    "column-group owned index for group {group_id} has no group object in the \
+                     storage split"
+                ))));
+            }
+        }
+        // A direct write that supplies no index section inherits the previous
+        // group-owned indices. Read them through the definitions that placed
+        // them, so a group whose base changed is never looked up on its new
+        // base, and never revive an index the live list removed.
+        if indices.is_none()
+            && !live_index_uuids.as_ref().is_some_and(HashSet::is_empty)
+            && let Some(previous_state) = prev_manifest.or(if is_restore {
+                Some(&*manifest)
+            } else {
+                None
+            })
+        {
+            let previous_group_indices = read_group_indices_for_commit_with_storage(
+                &storage,
+                previous_state,
+                group_manifest_cache,
+            )
+            .await
+            .map_err(CommitError::OtherError)?;
+            for group in groups.iter_mut() {
+                let definition = definitions_by_id.get(&group.group_id).ok_or_else(|| {
                     CommitError::OtherError(Error::invalid_input(format!(
                         "column group {} has no definition in the split root",
                         group.group_id
                     )))
                 })?;
-                let Some(group_base) = definition.base_id else {
-                    continue;
-                };
-                let group_fields: HashSet<i32> =
-                    definition.field_ids.iter().copied().collect();
-                let mut retained = Vec::with_capacity(indices.len());
-                for index in indices.drain(..) {
-                    if index.base_id == Some(group_base)
-                        && index
-                            .fields
+                let group_fields: HashSet<i32> = definition.field_ids.iter().copied().collect();
+                if let Some(previous) = previous_group_indices.get(&group.group_id) {
+                    for index in previous {
+                        if group_index_survives(
+                            index,
+                            live_index_uuids.as_ref(),
+                            &removed_index_uuids,
+                            &group_fields,
+                        ) && !group
+                            .indices
                             .iter()
-                            .all(|field| group_fields.contains(field))
-                    {
-                        group.indices.push(index);
-                    } else {
-                        retained.push(index);
+                            .any(|existing| existing.uuid == index.uuid)
+                        {
+                            group.indices.push(index.clone());
+                        }
                     }
                 }
-                *indices = retained;
+                group.indices.sort_by_key(|index| index.uuid);
             }
         }
-        let previous_group_indices = read_group_indices_for_commit_with_storage(
-            &storage,
-            manifest,
-            group_manifest_cache,
-        )
-        .await
-        .map_err(CommitError::OtherError)?;
-        // A group-owned index is served by its group manifest. If a group's
-        // base changes, the old copy of its index carried by `indices` no
-        // longer matches the new group base and would otherwise remain in the
-        // root index section as a duplicate of the group's copy.
-        let mut group_index_uuids: HashSet<Uuid> = HashSet::new();
-        for (reference, group) in split
-            .root
-            .column_manifests
-            .iter_mut()
-            .zip(split.groups.iter_mut())
-        {
-            let definition = split_groups_by_id.get(&group.group_id).ok_or_else(|| {
+        // I5/I6 placement checks on the split result: group data on the group
+        // base, ungrouped data at the root, no true-base data or overlay or
+        // non-inline deletion files in the column-group layout.
+        validate_group_data_placement(&root, &groups, is_restore && split_definitions.is_empty())
+            .map_err(CommitError::OtherError)?;
+        let previous_refs_by_group: HashMap<u32, &ColumnManifestRef> = previous_refs
+            .iter()
+            .map(|reference| (reference.group_id, reference))
+            .collect();
+        for (reference, group) in root.column_manifests.iter_mut().zip(groups.iter_mut()) {
+            let definition = definitions_by_id.get(&group.group_id).ok_or_else(|| {
                 CommitError::OtherError(Error::invalid_input(format!(
                     "column group {} has no definition in the split root",
                     group.group_id
                 )))
             })?;
-            if let Some(previous) = previous_group_indices.get(&group.group_id) {
-                let group_fields: HashSet<i32> =
-                    definition.field_ids.iter().copied().collect();
-                for index in previous {
-                    // Only carry forward an index the current operation still
-                    // carries and whose fields still belong to this group.
-                    if group_index_survives(
-                        index,
-                        live_index_uuids.as_ref(),
-                        &removed_index_uuids,
-                        &group_fields,
-                    )
-                        && !group
-                            .indices
-                            .iter()
-                            .any(|existing| existing.uuid == index.uuid)
-                    {
-                        group.indices.push(index.clone());
-                    }
-                }
-            }
-            group_index_uuids.extend(group.indices.iter().map(|index| index.uuid));
-            reference.has_indices = Some(!group.indices.is_empty());
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
+            reference.has_indices = Some(!group.indices.is_empty());
             reference.manifest_path = path.to_string();
-            // The object is unchanged only when the same group (identity,
-            // members and data base) already had an object at this content
-            // address. Compare against the authoritative previous definition.
-            let group_base = definition.base_id;
-            let unchanged = manifest.group_by_id(group.group_id)?.is_some_and(
-                |previous_definition| {
-                    previous_definition.field_ids == definition.field_ids
-                        && previous_definition.base_id == group_base
-                },
-            ) && manifest.column_manifests.iter().any(|previous| {
-                previous.group_id == group.group_id
-                    && previous.manifest_path == reference.manifest_path
-            });
+            let previous_ref = previous_refs_by_group.get(&group.group_id).copied();
+            let previous_path = previous_ref
+                .map(|previous| previous.manifest_path.as_str())
+                .unwrap_or_default();
+            let same_base = previous_definition_bases.get(&group.group_id).copied()
+                == Some(definition.base_id);
+            // A previous object is reusable only when it already lives at the
+            // same base and the group's content address is unchanged.
+            let unchanged = same_base && !previous_path.is_empty() && previous_path == path.as_ref();
             if unchanged {
-                reference.manifest_size = manifest
-                    .column_manifests
-                    .iter()
-                    .find(|previous| {
-                        previous.group_id == group.group_id
-                            && previous.manifest_path == reference.manifest_path
-                    })
-                    .and_then(|previous| previous.manifest_size);
+                // A direct write supplies the reference itself: the object it
+                // names must exist and pass the A8 content-address checks before
+                // the root can point at it.
+                if prev_manifest.is_none() && !is_restore {
+                    let (group_store, group_base): (Arc<ObjectStore>, Path) =
+                        match definition.base_id {
+                            Some(base_id) => storage
+                                .group_base_location(&root.base_paths, base_id)
+                                .await
+                                .map_err(CommitError::OtherError)?,
+                            None => (Arc::new(object_store.clone()), base_path.clone()),
+                        };
+                    let full_path = resolve_column_manifest_path(&group_base, path.as_ref());
+                    read_column_manifest_checked(
+                        group_store.as_ref(),
+                        &full_path,
+                        path.as_ref(),
+                        previous_ref.and_then(|previous| previous.manifest_size),
+                    )
+                    .await
+                    .map_err(|error| {
+                        CommitError::OtherError(Error::invalid_input(format!(
+                            "direct-write references column-group manifest {} at '{}' on {}, \
+                             which is missing or fails content-address validation: {error}",
+                            group.group_id,
+                            path,
+                            describe_group_base(definition.base_id)
+                        )))
+                    })?;
+                }
+                reference.manifest_size = previous_ref.and_then(|previous| previous.manifest_size);
             } else {
-                let (written, size) = match group_base {
+                // A direct write that names a non-empty reference must name the
+                // content-addressed object; a stale or forged path is refused
+                // rather than silently rewritten.
+                if prev_manifest.is_none() && !is_restore && !previous_path.is_empty() {
+                    return Err(CommitError::OtherError(Error::invalid_input(format!(
+                        "direct-write supplies column-group manifest reference '{previous_path}' \
+                         for group {}, but the object's content address is '{path}'; a direct \
+                         write must either leave the reference path empty or name the \
+                         content-addressed object",
+                        group.group_id
+                    ))));
+                }
+                let (written, size) = match definition.base_id {
                     Some(base_id) => {
                         let (group_store, group_base) = storage
-                            .group_base_location(&manifest.base_paths, base_id)
+                            .group_base_location(&root.base_paths, base_id)
                             .await
                             .map_err(CommitError::OtherError)?;
                         write_column_manifest(group_store.as_ref(), &group_base, group)
@@ -950,23 +1370,42 @@ async fn publish_manifest(
                 };
                 if written != path {
                     return Err(CommitError::OtherError(Error::internal(format!(
-                        "column-group manifest {} was written to '{written}', \
-                         but its content address is '{path}'",
+                        "column-group manifest {} was written to '{written}', but its content \
+                         address is '{path}'",
                         group.group_id
                     ))));
                 }
                 reference.manifest_size = Some(size);
             }
         }
-        if let Some(indices) = indices.as_mut() {
-            indices.retain(|index| !group_index_uuids.contains(&index.uuid));
+        // The layout flag is paired and sticky: keep both words set even if the
+        // set of groups is empty.
+        if !groups.is_empty() || root.has_column_groups() {
+            root.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+            root.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
         }
-        if !split.groups.is_empty() {
-            split.root.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
-            split.root.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        ensure_can_read_manifest(&root).map_err(CommitError::OtherError)?;
+        storage_manifest = Some(root);
+    } else if is_b_layout {
+        // An empty B layout (every group dropped, or a restore onto a pre-group
+        // snapshot) stores no group objects; its root still has to satisfy the
+        // ownership and placement rules.
+        let definitions = manifest
+            .effective_column_groups()
+            .map_err(CommitError::OtherError)?;
+        if let Some(live) = indices.as_ref() {
+            validate_index_ownership(
+                live,
+                &definitions,
+                &manifest.base_paths,
+                is_restore,
+                &previous_definition_bases,
+            )
+            .map_err(CommitError::OtherError)?;
         }
-        ensure_can_read_manifest(&split.root).map_err(CommitError::OtherError)?;
-        storage_manifest = Some(split.root);
+        validate_group_data_placement(&manifest, &[], is_restore && definitions.is_empty())
+            .map_err(CommitError::OtherError)?;
+        ensure_can_read_manifest(manifest).map_err(CommitError::OtherError)?;
     }
 
     let write_target = storage_manifest.as_mut().unwrap_or(manifest);
@@ -1175,5 +1614,317 @@ mod tests {
             &removed,
             &fields
         ));
+    }
+
+    use lance_table::format::{
+        ColumnFragmentData, ColumnManifest, DataFile, DataStorageFormat, DeletionFile,
+        DeletionFileType, Fragment,
+    };
+
+    fn schema_with_fields(names: &[&str]) -> lance_core::datatypes::Schema {
+        let arrow = arrow_schema::Schema::new(
+            names
+                .iter()
+                .map(|name| arrow_schema::Field::new(*name, arrow_schema::DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        lance_core::datatypes::Schema::try_from(&arrow).unwrap()
+    }
+
+    fn base_path(id: u32, is_dataset_root: bool) -> BasePath {
+        BasePath {
+            id,
+            name: None,
+            is_dataset_root,
+            path: format!("memory://base-{id}"),
+        }
+    }
+
+    fn group_manifest(groups: Vec<ColumnGroupDefinition>) -> Manifest {
+        let mut manifest = Manifest::new(
+            schema_with_fields(&["a", "b", "c"]),
+            Arc::new(vec![Fragment::new(0)]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.column_manifests = groups
+            .iter()
+            .map(|definition| ColumnManifestRef {
+                group_id: definition.group_id,
+                manifest_path: format!(
+                    "_column_manifests/00/{:064}.manifest",
+                    definition.group_id
+                ),
+                manifest_size: Some(1),
+                has_indices: Some(false),
+            })
+            .collect();
+        manifest.max_column_group_id = groups.iter().map(|group| group.group_id).max();
+        manifest.column_groups = groups;
+        manifest.base_paths = HashMap::from([
+            (1, base_path(1, false)),
+            (2, base_path(2, true)),
+        ]);
+        manifest
+    }
+
+    fn owned_index(
+        uuid: Uuid,
+        name: &str,
+        fields: Vec<i32>,
+        base_id: Option<u32>,
+        group: Option<u32>,
+    ) -> IndexMetadata {
+        let mut index = index(uuid, fields);
+        index.name = name.to_string();
+        index.base_id = base_id;
+        index.column_group_id = group;
+        index
+    }
+
+    #[test]
+    fn ownership_is_explicit_and_group_owned_bases_are_checked() {
+        let groups = vec![ColumnGroupDefinition {
+            base_id: Some(1),
+            ..ColumnGroupDefinition::anonymous(0, vec![0])
+        }];
+        let base_paths = HashMap::from([(1, base_path(1, false)), (2, base_path(2, true))]);
+        let previous_root_group = HashMap::from([(0, None)]);
+        let previous_false_base = HashMap::from([(0, Some(1))]);
+
+        // A root/global index on the group's data base stays root/global:
+        // publishing never infers ownership from base + fields.
+        let root_on_group_base = owned_index(Uuid::new_v4(), "root", vec![0], Some(1), None);
+        validate_index_ownership(&[root_on_group_base], &groups, &base_paths, false, &HashMap::new())
+            .unwrap();
+
+        // Co-located group-owned index.
+        let colocated = owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0));
+        validate_index_ownership(&[colocated.clone()], &groups, &base_paths, false, &HashMap::new())
+            .unwrap();
+
+        // A group-owned index may not live on a dataset-root-layout (true) base.
+        let on_true_base = owned_index(Uuid::new_v4(), "idx", vec![0], Some(2), Some(0));
+        let error =
+            validate_index_ownership(&[on_true_base], &groups, &base_paths, false, &HashMap::new())
+                .unwrap_err();
+        assert!(error.to_string().contains("is_dataset_root=true"), "{error}");
+
+        // A group-owned index at the root is only a root group's Q4 intermediate
+        // version (or a restore of one).
+        let root_intermediate = owned_index(Uuid::new_v4(), "idx", vec![0], None, Some(0));
+        let error = validate_index_ownership(
+            &[root_intermediate.clone()],
+            &groups,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Q4"), "{error}");
+        validate_index_ownership(
+            &[root_intermediate.clone()],
+            &groups,
+            &base_paths,
+            false,
+            &previous_root_group,
+        )
+        .unwrap();
+        validate_index_ownership(
+            &[root_intermediate],
+            &groups,
+            &base_paths,
+            true,
+            &previous_false_base,
+        )
+        .unwrap();
+
+        // An owner without a definition is refused.
+        let unknown_owner = owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(9));
+        let error =
+            validate_index_ownership(&[unknown_owner], &groups, &base_paths, false, &HashMap::new())
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("no column-group definition"),
+            "{error}"
+        );
+
+        // A logical index may not mix root/global and group-owned segments...
+        let mixed = [
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), None),
+        ];
+        let error =
+            validate_index_ownership(&mixed, &groups, &base_paths, false, &HashMap::new())
+                .unwrap_err();
+        assert!(error.to_string().contains("mixes"), "{error}");
+
+        // ...nor two bases under one owner.
+        let groups_two_bases = vec![ColumnGroupDefinition {
+            base_id: Some(1),
+            ..ColumnGroupDefinition::anonymous(0, vec![0])
+        }];
+        let mixed_bases = [
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(3), Some(0)),
+        ];
+        let mut base_paths = base_paths.clone();
+        base_paths.insert(3, base_path(3, false));
+        let error = validate_index_ownership(
+            &mixed_bases,
+            &groups_two_bases,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("mixes column-group ownership"),
+            "{error}"
+        );
+
+        // Two segments of one group-owned logical index on the same base pass.
+        let segments = [
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
+            owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
+        ];
+        validate_index_ownership(&segments, &groups, &base_paths, false, &HashMap::new()).unwrap();
+    }
+
+    fn file(path: &str, fields: Vec<i32>, base_id: Option<u32>) -> DataFile {
+        let mut file = DataFile::new_legacy_from_fields(path, fields, None);
+        file.base_id = base_id;
+        file
+    }
+
+    fn group_object(group_id: u32, files: Vec<DataFile>) -> ColumnManifest {
+        ColumnManifest {
+            group_id,
+            field_ids: vec![1],
+            fragments: vec![ColumnFragmentData {
+                fragment_id: 0,
+                files,
+            }],
+            fields: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn placement_rules_for_group_and_root_files() {
+        let groups = vec![
+            ColumnGroupDefinition {
+                base_id: None,
+                ..ColumnGroupDefinition::anonymous(0, vec![0])
+            },
+            ColumnGroupDefinition {
+                base_id: Some(1),
+                ..ColumnGroupDefinition::anonymous(1, vec![1])
+            },
+        ];
+        // Group 1's file on its false base and group 0's file at the root pass.
+        let mut root = group_manifest(groups.clone());
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("a.lance", vec![0], None)],
+            ..Fragment::new(0)
+        }]);
+        validate_group_data_placement(
+            &root,
+            &[group_object(1, vec![file("b.lance", vec![1], Some(1))])],
+            false,
+        )
+        .unwrap();
+
+        // A group file on the wrong base is refused.
+        let error = validate_group_data_placement(
+            &root,
+            &[group_object(1, vec![file("b.lance", vec![1], None)])],
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("group data files must live on their group's base"), "{error}");
+
+        // A file carrying a root group's field on a false base is refused.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("a.lance", vec![0], Some(1))],
+            ..Fragment::new(0)
+        }]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(error.to_string().contains("group data files must live on their group's base"), "{error}");
+
+        // An ungrouped field (c) on a false base is refused...
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("c.lance", vec![2], Some(1))],
+            ..Fragment::new(0)
+        }]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(error.to_string().contains("ungrouped field"), "{error}");
+        // ...unless the restore reinstates a pre-group snapshot on a false base.
+        validate_group_data_placement(&root, &[], true).unwrap();
+
+        // Data on a dataset-root-layout (true) base is refused.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("b.lance", vec![1], Some(2))],
+            ..Fragment::new(0)
+        }]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(error.to_string().contains("is_dataset_root=true"), "{error}");
+
+        // A non-inline deletion file on an extra base is refused.
+        let mut deleted = Fragment::new(0);
+        deleted.files = vec![file("a.lance", vec![0], None)];
+        deleted.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(1),
+            base_id: Some(1),
+            path: None,
+            inline: None,
+        });
+        root.fragments = Arc::new(vec![deleted]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(error.to_string().contains("deletion file"), "{error}");
+
+        // A file whose slots are tombstoned/hidden (only lineage ids left) stays
+        // in the root and is read-compatible on the group's old base.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("lineage.lance", vec![-3], Some(1))],
+            ..Fragment::new(0)
+        }]);
+        validate_group_data_placement(&root, &[], false).unwrap();
+    }
+
+    #[test]
+    fn placement_refuses_blob_groups_on_a_false_base() {
+        let mut blob_field = lance_core::datatypes::Field::new_arrow(
+            "payload",
+            arrow_schema::DataType::LargeBinary,
+            true,
+        )
+        .unwrap();
+        blob_field.id = 0;
+        blob_field
+            .metadata
+            .insert("ARROW:extension:name".to_string(), "lance.blob.v2".to_string());
+        assert!(blob_field.is_blob_v2());
+        let mut manifest = Manifest::new(
+            lance_core::datatypes::Schema {
+                fields: vec![blob_field],
+                metadata: HashMap::new(),
+            },
+            Arc::new(vec![Fragment::new(0)]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.column_groups = vec![ColumnGroupDefinition {
+            base_id: Some(1),
+            ..ColumnGroupDefinition::anonymous(0, vec![0])
+        }];
+        manifest.base_paths = HashMap::from([(1, base_path(1, false))]);
+        let error = validate_group_data_placement(&manifest, &[], false).unwrap_err();
+        assert!(error.to_string().contains("blob"), "{error}");
     }
 }
