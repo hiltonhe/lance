@@ -473,8 +473,13 @@ fn inner_add_columns_by_reader_with_groups(
 ) -> Result<()> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-    let transform = NewColumnTransform::Reader(Box::new(reader));
+    // This binding has no narrowed-decimal target schema; still run the
+    // reader through the shared preparation so Java narrow decimals are
+    // rejected consistently with the other add-columns paths.
+    let no_target_decimal_schema = JObject::null();
+    let reader =
+        prepare_new_columns_reader(env, reader, &no_target_decimal_schema, None)?;
+    let transform = NewColumnTransform::Reader(reader);
     let groups = super::column_groups::column_group_specs_from_java(env, &group_specs)?;
     let batch_size = batch_size_from_java(env, &batch_size)?;
 
