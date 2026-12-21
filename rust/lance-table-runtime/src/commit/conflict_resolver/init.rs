@@ -585,11 +585,11 @@ async fn rewrite_reuse_state(
     let read_version = if dataset.manifest.version != transaction.read_version {
         // A cleaned-up read version fails here rather than guessing the
         // base: without it the entry's additions cannot be told apart.
-        Cow::Owned(dataset.checkout_version(transaction.read_version).await?)
+        Cow::Owned(Box::pin(dataset.checkout_version(transaction.read_version)).await?)
     } else {
         Cow::Borrowed(dataset)
     };
-    let read_entry = load_all_indices(&read_version, None)
+    let read_entry = Box::pin(load_all_indices(&read_version, None))
         .await?
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)

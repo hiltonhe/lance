@@ -487,6 +487,7 @@ impl DistributedCleanupPlan {
             dataset.versions_dir(),
             dataset.transactions_dir(),
             dataset.indices_dir(),
+            base.clone().join("_column_manifests"),
             dataset.deletions_dir(),
             base.clone().join("_fri"),
         ] {

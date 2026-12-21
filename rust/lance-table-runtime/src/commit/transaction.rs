@@ -744,7 +744,16 @@ async fn validate_commit_location(
         && strong_etag(current)
         && !etags_match(object_store.scheme(), previous, current)
     {
-        let head = read_manifest(object_store, &location.path, location.size).await?;
+        // Reassemble column groups: a grouped head must be validated against
+        // its live data files, and the plain reader refuses grouped roots.
+        let head = Table::load_manifest(
+            object_store,
+            location,
+            &dataset.state.base,
+            dataset.uri(),
+            &dataset.state.session,
+        )
+        .await?;
         validate_manifest_location(dataset, location, &head)?;
         ensure_can_write_manifest(&head)?;
         ensure_same_table(dataset, &head)?;
@@ -1243,7 +1252,7 @@ async fn commit_transaction_inner(
                 mut rebase,
                 other_transactions,
                 latest_location: location,
-            } = check_commit_window(
+            } = Box::pin(check_commit_window(
                 &original_dataset,
                 &dataset,
                 &read_version_dataset,
@@ -1254,7 +1263,7 @@ async fn commit_transaction_inner(
                 append_idempotency_key,
                 identity_fence.as_ref(),
                 registered.take(),
-            )
+            ))
             .await?;
             dataset = loaded_dataset;
             latest_location = location.filter(|_| reuse_read_location);

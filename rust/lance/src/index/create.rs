@@ -1039,7 +1039,8 @@ impl<'a> CreateIndexBuilder<'a> {
                 Some(target),
             )
             .await?;
-            let index_metadata = segment.into_metadata(&index_name);
+            let mut index_metadata = segment.into_metadata(&index_name);
+            index_metadata.base_id = self.index_base;
             // A generic scalar request only resolves to an implementation here.
             ensure_index_allowed_with_frag_reuse(
                 &self.dataset.manifest,

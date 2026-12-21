@@ -381,7 +381,7 @@ pub async fn write_manifest_file(
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
-    publish_manifest(
+    Box::pin(publish_manifest(
         object_store,
         commit_handler,
         base_path,
@@ -403,7 +403,7 @@ pub async fn write_manifest_file(
         None,
         hooks,
         None,
-    )
+    ))
     .await
 }
 
@@ -431,7 +431,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
-    publish_manifest(
+    Box::pin(publish_manifest(
         object_store,
         commit_handler,
         base_path,
@@ -447,7 +447,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         group_manifest_cache,
         hooks,
         None,
-    )
+    ))
     .await
 }
 
@@ -471,7 +471,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     hooks: CommitHooks<'_>,
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
-    publish_manifest(
+    Box::pin(publish_manifest(
         object_store,
         commit_handler,
         base_path,
@@ -487,7 +487,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
         group_manifest_cache,
         hooks,
         durability_barrier,
-    )
+    ))
     .await
 }
 
