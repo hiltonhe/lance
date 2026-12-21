@@ -488,16 +488,19 @@ impl TableStorage {
     /// Resolve a column-group manifest reference to its authorized object store
     /// and object path.
     ///
-    /// A group may live on a registered base (`reference.base_id`): its object
-    /// path is relative to that base's root, not the primary dataset directory.
+    /// A group may live on a registered base (its definition's `base_id` in
+    /// `manifest`): its object path is relative to that base's root, not the
+    /// primary dataset directory.
     pub async fn group_manifest_location(
         &self,
-        base_paths: &HashMap<u32, BasePath>,
+        manifest: &Manifest,
         reference: &ColumnManifestRef,
     ) -> Result<(Arc<ObjectStore>, Path)> {
-        match reference.base_id {
+        match manifest.group_base_id(reference.group_id)? {
             Some(base_id) => {
-                let (store, base_dir) = self.group_base_location(base_paths, base_id).await?;
+                let (store, base_dir) = self
+                    .group_base_location(&manifest.base_paths, base_id)
+                    .await?;
                 Ok((
                     store,
                     resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str()),
@@ -756,7 +759,7 @@ impl TableView<'_> {
         reference: &ColumnManifestRef,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         self.storage()
-            .group_manifest_location(&self.manifest.base_paths, reference)
+            .group_manifest_location(&self.manifest, reference)
             .await
     }
 

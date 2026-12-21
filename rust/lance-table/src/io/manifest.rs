@@ -390,13 +390,19 @@ pub struct ManifestWithGroups {
 async fn resolve_group_manifest_location(
     object_store: &ObjectStore,
     base: &Path,
-    base_paths: &HashMap<u32, BasePath>,
+    manifest: &Manifest,
     reference: &ColumnManifestRef,
     resolver: &dyn GroupManifestResolver,
 ) -> Result<(Arc<ObjectStore>, Path)> {
-    match reference.base_id {
+    // The definition owns the group's data base; the reference only names the
+    // object path/size relative to that base's root. A reference without a
+    // definition is refused rather than read from the root (refs-only legacy
+    // manifests synthesize definitions from the refs).
+    match manifest.group_base_id(reference.group_id)? {
         Some(base_id) => {
-            let (store, base_dir) = resolver.resolve_base(base_paths, base_id).await?;
+            let (store, base_dir) = resolver
+                .resolve_base(&manifest.base_paths, base_id)
+                .await?;
             Ok((
                 store,
                 resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str()),
@@ -436,7 +442,7 @@ pub async fn read_manifest_with_groups_on_bases(
         let (store, group_path) = resolve_group_manifest_location(
             object_store,
             base,
-            &manifest.base_paths,
+            &manifest,
             reference,
             resolver,
         )
@@ -481,9 +487,9 @@ pub async fn read_manifest_with_groups(
         return Ok(manifest);
     }
     if manifest
-        .column_manifests
+        .effective_column_groups()?
         .iter()
-        .any(|reference| reference.base_id.is_some())
+        .any(|definition| definition.base_id.is_some())
     {
         return Err(Error::not_supported_source(
             "this manifest stores column groups on a registered base; read it through \
@@ -1819,5 +1825,26 @@ mod test {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+
+        // A legacy refs-only root (no definitions) still resolves each group
+        // object on its registered base through the transitional fallback; the
+        // definition synthesized from the ref carries the base.
+        let mut legacy_root = split.root.clone();
+        legacy_root.column_groups.clear();
+        let legacy_path = Path::from("dataset/_versions/0.manifest");
+        write_manifest_file(&store, &legacy_path, &mut legacy_root).await;
+        let legacy = read_manifest_with_groups_on_bases(
+            &store,
+            &legacy_path,
+            &dataset_base,
+            None,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert!(legacy.manifest.column_groups.is_empty());
+        assert_eq!(legacy.groups.len(), 2);
+        assert_eq!(legacy.group_indices.len(), 1);
+        assert_eq!(legacy.group_indices[0].base_id, Some(7));
     }
 }

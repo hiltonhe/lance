@@ -436,6 +436,103 @@ impl Manifest {
                 .map_or(group_id, |current| current.max(group_id)),
         );
     }
+
+    /// The authoritative definitions of this manifest's column groups.
+    ///
+    /// `column_groups` is the single source of truth for group identity,
+    /// membership and data base. When it is non-empty it must agree one-to-one
+    /// with the persisted references; a disagreement is an error rather than a
+    /// silent preference for either side.
+    ///
+    /// Legacy refs-only manifests (written before definitions were persisted,
+    /// including test fixtures) are still readable during the migration window:
+    /// their definitions are synthesized from the temporary
+    /// `ColumnManifestRef::field_ids`/`base_id` fields, with the name/version
+    /// pair derived from the members' business metadata.
+    ///
+    /// TODO(column-group B): remove the refs-only fallback once WP2b-3 reserves
+    /// the temporary ref fields; from then on definitions and references must
+    /// either both be absent (empty LB/L0) or both be present and agree.
+    pub fn effective_column_groups(&self) -> Result<Vec<ColumnGroupDefinition>> {
+        if !self.column_groups.is_empty() {
+            validate_definitions_and_refs(&self.column_groups, &self.column_manifests)?;
+            return Ok(self.column_groups.clone());
+        }
+        if self.column_manifests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut definitions = Vec::with_capacity(self.column_manifests.len());
+        for reference in &self.column_manifests {
+            let (name, version) =
+                definition_business_key(self, &reference.field_ids).unwrap_or_default();
+            definitions.push(ColumnGroupDefinition {
+                group_id: reference.group_id,
+                name,
+                version,
+                field_ids: reference.field_ids.clone(),
+                base_id: reference.base_id,
+            });
+        }
+        validate_definitions(&definitions)?;
+        Ok(definitions)
+    }
+
+    /// Look up the effective definition of `group_id`, if the manifest has one.
+    ///
+    /// Returns an error when the manifest's definitions and references
+    /// disagree, so a reader can never observe a half-merged group state.
+    pub fn group_by_id(&self, group_id: u32) -> Result<Option<ColumnGroupDefinition>> {
+        Ok(self
+            .effective_column_groups()?
+            .into_iter()
+            .find(|definition| definition.group_id == group_id))
+    }
+
+    /// The member field ids of `group_id` from its effective definition.
+    ///
+    /// A reference that has no definition (or whose definition disagrees with
+    /// it) is an error: callers must not fall back to the temporary ref fields.
+    pub fn group_field_ids(&self, group_id: u32) -> Result<Vec<i32>> {
+        self.group_by_id(group_id)?.map(|definition| definition.field_ids).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {group_id} is referenced without a column-group definition"
+            ))
+        })
+    }
+
+    /// The data base of `group_id` from its effective definition.
+    ///
+    /// `None` is the dataset root. A missing definition is an error: defaulting
+    /// to the root would silently read or write a group object in the wrong
+    /// place.
+    pub fn group_base_id(&self, group_id: u32) -> Result<Option<u32>> {
+        self.group_by_id(group_id)?.map(|definition| definition.base_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {group_id} is referenced without a column-group definition"
+            ))
+        })
+    }
+}
+
+/// The business key `(name, version)` declared by the members' metadata.
+///
+/// Only used by the refs-only transitional fallback: when definitions exist
+/// they are the name/version authority.
+fn definition_business_key(
+    manifest: &Manifest,
+    field_ids: &[i32],
+) -> Option<(String, String)> {
+    let mut key: Option<(String, String)> = None;
+    for field_id in field_ids {
+        let field = manifest.schema.field_by_id(*field_id)?;
+        let this = super::column_manifest::field_column_group(field)?;
+        match &key {
+            Some(existing) if existing != &this => return None,
+            None => key = Some(this),
+            _ => {}
+        }
+    }
+    key
 }
 
 #[cfg(test)]
@@ -1196,5 +1293,100 @@ mod tests {
         let error = validate_definitions_and_refs(&[definition], &[reference(1, &[0], Some(2))])
             .unwrap_err();
         assert!(error.to_string().contains("uses base None"), "{error}");
+    }
+
+    fn keyed_schema(columns: usize) -> Schema {
+        let mut schema = schema(columns);
+        for field in schema.fields.iter_mut() {
+            field.metadata.insert(
+                crate::format::column_manifest::COLUMN_GROUP_NAME_KEY.to_string(),
+                "legacy".to_string(),
+            );
+            field.metadata.insert(
+                crate::format::column_manifest::COLUMN_GROUP_VERSION_KEY.to_string(),
+                "v0".to_string(),
+            );
+        }
+        schema
+    }
+
+    #[test]
+    fn effective_groups_prefer_definitions_and_reject_conflicts() {
+        let mut manifest = manifest_with(keyed_schema(3));
+        let mut definition = ColumnGroupDefinition::named(4, "price", "v1", vec![0, 1]);
+        definition.base_id = Some(2);
+        manifest.column_groups = vec![definition];
+        manifest.column_manifests = vec![reference(4, &[0, 1], Some(2))];
+        manifest.max_column_group_id = Some(4);
+
+        // The definition, not the schema metadata ("legacy"/"v0") or the ref
+        // fields, is the authority for name/version, members and data base.
+        let effective = manifest.effective_column_groups().unwrap();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(
+            (effective[0].name.as_str(), effective[0].version.as_str()),
+            ("price", "v1")
+        );
+        assert_eq!(
+            manifest.group_by_id(4).unwrap().unwrap().field_ids,
+            vec![0, 1]
+        );
+        assert_eq!(manifest.group_field_ids(4).unwrap(), vec![0, 1]);
+        assert_eq!(manifest.group_base_id(4).unwrap(), Some(2));
+        assert!(manifest.group_by_id(9).unwrap().is_none());
+        let missing = manifest.group_base_id(9).unwrap_err();
+        assert!(missing.to_string().contains("without a column-group definition"), "{missing}");
+        let missing_members = manifest.group_field_ids(9).unwrap_err();
+        assert!(
+            missing_members
+                .to_string()
+                .contains("without a column-group definition"),
+            "{missing_members}"
+        );
+
+        // A definition/ref member disagreement is refused instead of silently
+        // picking one side (and so is a base disagreement).
+        let mut wrong_fields = manifest.clone();
+        wrong_fields.column_manifests[0].field_ids = vec![0];
+        let error = wrong_fields.effective_column_groups().unwrap_err();
+        assert!(error.to_string().contains("field ids"), "{error}");
+        assert!(wrong_fields.group_base_id(4).is_err());
+        let mut wrong_base = manifest.clone();
+        wrong_base.column_manifests[0].base_id = Some(3);
+        let error = wrong_base.effective_column_groups().unwrap_err();
+        assert!(error.to_string().contains("uses base Some(2)"), "{error}");
+        assert!(wrong_base.group_base_id(4).is_err());
+        // Definitions without references are invalid, not an empty group set.
+        let mut no_refs = manifest;
+        no_refs.column_manifests.clear();
+        assert!(no_refs.effective_column_groups().is_err());
+    }
+
+    #[test]
+    fn refs_only_manifests_synthesize_definitions_for_the_transition() {
+        let mut manifest = manifest_with(keyed_schema(2));
+        manifest.column_manifests = vec![reference(3, &[0, 1], Some(2))];
+
+        // TODO(column-group B): this fallback reads the temporary ref fields
+        // and disappears with them in WP2b-3.
+        let effective = manifest.effective_column_groups().unwrap();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].group_id, 3);
+        assert_eq!(effective[0].field_ids, vec![0, 1]);
+        assert_eq!(effective[0].base_id, Some(2));
+        assert_eq!(
+            (effective[0].name.as_str(), effective[0].version.as_str()),
+            ("legacy", "v0")
+        );
+        assert_eq!(manifest.group_field_ids(3).unwrap(), vec![0, 1]);
+        assert_eq!(manifest.group_base_id(3).unwrap(), Some(2));
+
+        // An empty LB/L0 (no definitions, no refs, possibly a high-water mark)
+        // has no effective groups.
+        let mut empty = manifest_with(schema(2));
+        empty.max_column_group_id = Some(5);
+        assert!(empty.effective_column_groups().unwrap().is_empty());
+        assert!(empty.group_by_id(0).unwrap().is_none());
+        assert!(empty.group_base_id(0).is_err());
     }
 }

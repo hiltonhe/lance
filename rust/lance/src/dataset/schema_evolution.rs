@@ -49,11 +49,10 @@ use lance_encoding::constants::{
 };
 #[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
-use lance_table::format::column_manifest::{
-    COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY, field_column_group,
-};
+use lance_table::format::column_manifest::{COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY};
 use lance_table::format::{
-    ColumnManifestRef, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
+    ColumnGroupDefinition, ColumnManifestRef, DataFile, Fragment,
+    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
     apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
@@ -426,7 +425,9 @@ pub struct ColumnGroupInfo {
     /// Registered base holding the group's data and manifest, or `None` for
     /// the dataset root/primary storage.
     pub base_id: Option<u32>,
-    /// Internal group id (the smallest field id in the group).
+    /// Internal group id. It is independent of the member field ids (zero is
+    /// valid); until WP3's allocator lands it is still the legacy
+    /// smallest-field-id value for newly created groups.
     pub group_id: u32,
     pub field_ids: Vec<i32>,
     pub field_names: Vec<String>,
@@ -434,29 +435,44 @@ pub struct ColumnGroupInfo {
     pub manifest_size: Option<u64>,
 }
 
-fn column_group_key_of_ref(
-    dataset: &Dataset,
-    reference: &ColumnManifestRef,
-) -> Option<(String, String)> {
-    let mut key: Option<(String, String)> = None;
-    for field_id in &reference.field_ids {
-        let field = dataset.schema().field_by_id(*field_id)?;
-        let this = field_column_group(field)?;
-        match &key {
-            Some(existing) if existing != &this => return None,
-            None => key = Some(this),
-            _ => {}
-        }
+/// The business key of one definition, when it is a named group.
+fn column_group_key(definition: &ColumnGroupDefinition) -> Option<(String, String)> {
+    (!definition.is_anonymous()).then(|| (definition.name.clone(), definition.version.clone()))
+}
+
+/// Pair every authoritative definition with its persisted reference.
+///
+/// Definitions and references are validated one-to-one, so the reference for a
+/// definition only contributes its pointer fields (`manifest_path`/size).
+fn manifest_column_groups(dataset: &Dataset) -> Result<Vec<(ColumnGroupDefinition, ColumnManifestRef)>> {
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let mut groups = Vec::with_capacity(definitions.len());
+    for definition in definitions {
+        let reference = dataset
+            .manifest
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == definition.group_id)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no column-manifest reference",
+                    definition.group_id
+                ))
+            })?
+            .clone();
+        groups.push((definition, reference));
     }
-    key
+    Ok(groups)
 }
 
 /// List the persisted groups, naming the ones that carry business metadata.
 pub(super) fn list_column_groups(dataset: &Dataset) -> Result<Vec<ColumnGroupInfo>> {
     let mut groups = Vec::with_capacity(dataset.manifest.column_manifests.len());
-    for reference in &dataset.manifest.column_manifests {
-        let key = column_group_key_of_ref(dataset, reference);
-        let field_names = reference
+    // Names, members and data base come from the authoritative definitions;
+    // the reference only contributes the object pointer.
+    for (definition, reference) in manifest_column_groups(dataset)? {
+        let key = column_group_key(&definition);
+        let field_names = definition
             .field_ids
             .iter()
             .filter_map(|field_id| dataset.schema().field_by_id(*field_id))
@@ -465,11 +481,11 @@ pub(super) fn list_column_groups(dataset: &Dataset) -> Result<Vec<ColumnGroupInf
         groups.push(ColumnGroupInfo {
             name: key.as_ref().map(|(name, _)| name.clone()),
             version: key.map(|(_, version)| version),
-            base_id: reference.base_id,
-            group_id: reference.group_id,
-            field_ids: reference.field_ids.clone(),
+            base_id: definition.base_id,
+            group_id: definition.group_id,
+            field_ids: definition.field_ids,
             field_names,
-            manifest_path: reference.manifest_path.clone(),
+            manifest_path: reference.manifest_path,
             manifest_size: reference.manifest_size,
         });
     }
@@ -477,16 +493,14 @@ pub(super) fn list_column_groups(dataset: &Dataset) -> Result<Vec<ColumnGroupInf
     Ok(groups)
 }
 
-fn find_column_group<'a>(
-    dataset: &'a Dataset,
+fn find_column_group(
+    dataset: &Dataset,
     name: &str,
     version: &str,
-) -> Result<&'a ColumnManifestRef> {
-    for reference in &dataset.manifest.column_manifests {
-        if column_group_key_of_ref(dataset, reference)
-            .is_some_and(|key| key.0 == name && key.1 == version)
-        {
-            return Ok(reference);
+) -> Result<(ColumnGroupDefinition, ColumnManifestRef)> {
+    for (definition, reference) in manifest_column_groups(dataset)? {
+        if column_group_key(&definition).is_some_and(|key| key.0 == name && key.1 == version) {
+            return Ok((definition, reference));
         }
     }
     Err(Error::invalid_input(format!(
@@ -513,7 +527,7 @@ pub(super) async fn move_column_group(
         )));
     }
     dataset.ensure_writable_group_base(target_base)?;
-    let reference = find_column_group(dataset, name, version)?.clone();
+    let (definition, reference) = find_column_group(dataset, name, version)?;
     let (group_store, group_path) = dataset
         .table_view()
         .group_manifest_location(&reference)
@@ -534,7 +548,7 @@ pub(super) async fn move_column_group(
         }
     }
 
-    if reference.base_id != Some(target_base) {
+    if definition.base_id != Some(target_base) {
         let target_store = dataset.object_store(Some(target_base)).await?;
         let target_dir = dataset.data_file_dir_for_base(Some(target_base))?;
         let mut replacements: HashMap<(u64, String), DataFile> = HashMap::new();
@@ -599,8 +613,8 @@ pub(super) async fn drop_column_group(
     version: &str,
 ) -> Result<()> {
     let field_names: Vec<String> = {
-        let reference = find_column_group(dataset, name, version)?;
-        reference
+        let (definition, _) = find_column_group(dataset, name, version)?;
+        definition
             .field_ids
             .iter()
             .filter_map(|field_id| dataset.schema().field_by_id(*field_id))
@@ -638,20 +652,16 @@ pub(super) async fn name_column_group(
                 .to_string(),
         ));
     }
-    let reference = dataset
-        .manifest
-        .column_manifests
-        .iter()
-        .find(|reference| reference.group_id == group_id)
-        .ok_or_else(|| {
-            Error::invalid_input(format!("column group id {group_id} does not exist"))
-        })?;
-    for other in &dataset.manifest.column_manifests {
+    let definition = dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
+        Error::invalid_input(format!("column group id {group_id} does not exist"))
+    })?;
+    let field_ids = definition.field_ids;
+    let existing = dataset.manifest.effective_column_groups()?;
+    for other in &existing {
         if other.group_id == group_id {
             continue;
         }
-        if column_group_key_of_ref(dataset, other)
-            .is_some_and(|key| key.0 == name && key.1 == version)
+        if column_group_key(other).is_some_and(|key| key.0 == name && key.1 == version)
         {
             return Err(Error::invalid_input(format!(
                 "column group `{name}` version `{version}` already names group {}",
@@ -659,7 +669,6 @@ pub(super) async fn name_column_group(
             )));
         }
     }
-    let field_ids = reference.field_ids.clone();
     let mut schema = dataset.schema().clone();
     for field_id in &field_ids {
         let field = schema.field_by_id_mut(*field_id).ok_or_else(|| {
@@ -674,6 +683,20 @@ pub(super) async fn name_column_group(
             .metadata
             .insert(COLUMN_GROUP_VERSION_KEY.to_string(), version.to_string());
     }
+    // Definitions are the group name/version authority; update the target
+    // definition before the commit so the split keeps the new key. The legacy
+    // field metadata above is still written for compatibility (WP4 moves
+    // naming to the V2 group actions).
+    let previous_definitions = dataset.manifest.column_groups.clone();
+    if !previous_definitions.is_empty() {
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        for definition in manifest.column_groups.iter_mut() {
+            if definition.group_id == group_id {
+                definition.name = name.to_string();
+                definition.version = version.to_string();
+            }
+        }
+    }
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::Project {
@@ -682,9 +705,16 @@ pub(super) async fn name_column_group(
         },
         None,
     );
-    dataset
+    if let Err(error) = dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
+        .await
+    {
+        if !previous_definitions.is_empty() {
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            manifest.column_groups = previous_definitions;
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -758,41 +788,25 @@ fn check_field_conflict(
 
 fn existing_column_group_keys(dataset: &Dataset) -> Result<HashSet<(String, String)>> {
     let mut existing: HashSet<(String, String)> = HashSet::new();
-    for reference in &dataset.manifest.column_manifests {
-        let mut key: Option<(String, String)> = None;
-        let mut consistent = true;
-        for field_id in &reference.field_ids {
-            let Some(field) = dataset.schema().field_by_id(*field_id) else {
-                consistent = false;
-                break;
-            };
-            let Some(field_key) = field_column_group(field) else {
-                consistent = false;
-                break;
-            };
-            match &key {
-                Some(existing_key) if existing_key != &field_key => {
-                    consistent = false;
-                    break;
-                }
-                None => key = Some(field_key),
-                _ => {}
-            }
-        }
-        if consistent && let Some(key) = key {
+    for definition in dataset.manifest.effective_column_groups()? {
+        if let Some(key) = column_group_key(&definition) {
             existing.insert(key);
         }
     }
     Ok(existing)
 }
 
-fn column_group_ref_by_key<'a>(
-    dataset: &'a Dataset,
+fn column_group_by_key(
+    dataset: &Dataset,
     key: &(String, String),
-) -> Option<&'a ColumnManifestRef> {
-    dataset.manifest.column_manifests.iter().find(|reference| {
-        column_group_key_of_ref(dataset, reference).is_some_and(|existing| &existing == key)
-    })
+) -> Result<Option<ColumnGroupDefinition>> {
+    Ok(dataset
+        .manifest
+        .effective_column_groups()?
+        .into_iter()
+        .find(|definition| {
+            column_group_key(definition).is_some_and(|existing| &existing == key)
+        }))
 }
 
 /// Keep appends on the base that already owns the group. A caller may omit
@@ -810,14 +824,15 @@ fn normalize_column_group_targets(
         if matches!(
             spec.mode,
             ColumnGroupWriteMode::Append | ColumnGroupWriteMode::Ensure
-        ) && let Some(reference) = column_group_ref_by_key(dataset, &key)
+        ) && let Some(definition) = column_group_by_key(dataset, &key)?
         {
+            let group_base = definition.base_id;
             match spec.base_id {
-                None => spec.base_id = reference.base_id,
-                Some(base_id) if Some(base_id) != reference.base_id => {
+                None => spec.base_id = group_base,
+                Some(base_id) if Some(base_id) != group_base => {
                     return Err(Error::invalid_input(format!(
                         "column group `{}` version `{}` lives on base {:?}, but the append targets base {base_id}",
-                        spec.key.name, spec.key.version, reference.base_id
+                        spec.key.name, spec.key.version, group_base
                     )));
                 }
                 Some(_) => {}
@@ -871,8 +886,9 @@ fn validate_column_group_targets(dataset: &Dataset, specs: &[ColumnGroupSpec]) -
         if matches!(
             spec.mode,
             ColumnGroupWriteMode::Append | ColumnGroupWriteMode::Ensure
-        ) && let Some(reference) = column_group_ref_by_key(dataset, &(name.clone(), version.clone()))
-            && let Some(base_id) = reference.base_id
+        ) && let Some(definition) =
+            column_group_by_key(dataset, &(name.clone(), version.clone()))?
+            && let Some(base_id) = definition.base_id
         {
             dataset.ensure_writable_group_base(base_id)?;
         }

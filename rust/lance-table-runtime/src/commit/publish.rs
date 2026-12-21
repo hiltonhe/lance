@@ -17,8 +17,8 @@ use lance_table::feature_flags::{
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
-    DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig, pb,
-    storage_contract::finalize_manifest_storage_version,
+    ColumnGroupDefinition, DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest,
+    ManifestBuildConfig, pb, storage_contract::finalize_manifest_storage_version,
 };
 use lance_table::io::column_manifest::{
     column_manifest_path, read_column_manifest_checked, write_column_manifest,
@@ -556,15 +556,28 @@ pub async fn read_group_indices_for_commit_with_storage(
     {
         return Ok(HashMap::new());
     }
+    // The group's data base comes from its definition: the reference only
+    // carries the object path/size relative to that base.
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     let mut previous = HashMap::new();
     for reference in &manifest.column_manifests {
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
+        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {} has no definition to resolve its data base",
+                reference.group_id
+            ))
+        })?;
         let cached = if let Some(cache) = group_manifest_cache {
             let key = ColumnManifestKey {
                 path: &reference.manifest_path,
-                base_id: reference.base_id,
+                base_id,
             };
             cache
                 .get_with_key(&key)
@@ -577,7 +590,7 @@ pub async fn read_group_indices_for_commit_with_storage(
             group
         } else {
             let (store, path) = storage
-                .group_manifest_location(&manifest.base_paths, reference)
+                .group_manifest_location(manifest, reference)
                 .await?;
             Arc::new(
                 read_column_manifest_checked(
@@ -804,16 +817,35 @@ async fn publish_manifest(
                 .as_ref()
                 .map(|list| list.iter().map(|index| index.uuid).collect())
         });
+        // The split writes definitions and references from the same group
+        // state; the definitions are authoritative for each group's data base
+        // and members. TODO(column-group B): WP6 replaces this base/fields
+        // co-location inference with the explicit `IndexMetadata.column_group_id`
+        // owner, set by `AddIndexSegment.column_group`.
+        let split_definitions = split
+            .root
+            .effective_column_groups()
+            .map_err(CommitError::OtherError)?;
+        let split_groups_by_id: HashMap<u32, &ColumnGroupDefinition> = split_definitions
+            .iter()
+            .map(|definition| (definition.group_id, definition))
+            .collect();
         // Move index metadata whose files and covered fields both belong to a
         // group into that group's manifest. This is the strict co-location
         // path: root keeps only global indices.
         if let Some(indices) = indices.as_mut() {
-            for (group_index, group) in split.groups.iter_mut().enumerate() {
-                let group_base = split.root.column_manifests[group_index].base_id;
-                let Some(group_base) = group_base else {
+            for group in split.groups.iter_mut() {
+                let definition = split_groups_by_id.get(&group.group_id).ok_or_else(|| {
+                    CommitError::OtherError(Error::invalid_input(format!(
+                        "column group {} has no definition in the split root",
+                        group.group_id
+                    )))
+                })?;
+                let Some(group_base) = definition.base_id else {
                     continue;
                 };
-                let group_fields: HashSet<i32> = group.field_ids.iter().copied().collect();
+                let group_fields: HashSet<i32> =
+                    definition.field_ids.iter().copied().collect();
                 let mut retained = Vec::with_capacity(indices.len());
                 for index in indices.drain(..) {
                     if index.base_id == Some(group_base)
@@ -848,8 +880,15 @@ async fn publish_manifest(
             .iter_mut()
             .zip(split.groups.iter_mut())
         {
+            let definition = split_groups_by_id.get(&group.group_id).ok_or_else(|| {
+                CommitError::OtherError(Error::invalid_input(format!(
+                    "column group {} has no definition in the split root",
+                    group.group_id
+                )))
+            })?;
             if let Some(previous) = previous_group_indices.get(&group.group_id) {
-                let group_fields: HashSet<i32> = group.field_ids.iter().copied().collect();
+                let group_fields: HashSet<i32> =
+                    definition.field_ids.iter().copied().collect();
                 for index in previous {
                     // Only carry forward an index the current operation still
                     // carries and whose fields still belong to this group.
@@ -872,10 +911,18 @@ async fn publish_manifest(
             reference.has_indices = Some(!group.indices.is_empty());
             let path = column_manifest_path(group).map_err(CommitError::OtherError)?;
             reference.manifest_path = path.to_string();
-            let unchanged = manifest.column_manifests.iter().any(|previous| {
+            // The object is unchanged only when the same group (identity,
+            // members and data base) already had an object at this content
+            // address. Compare against the authoritative previous definition,
+            // not the temporary ref fields.
+            let group_base = definition.base_id;
+            let unchanged = manifest.group_by_id(group.group_id)?.is_some_and(
+                |previous_definition| {
+                    previous_definition.field_ids == definition.field_ids
+                        && previous_definition.base_id == group_base
+                },
+            ) && manifest.column_manifests.iter().any(|previous| {
                 previous.group_id == group.group_id
-                    && previous.field_ids == group.field_ids
-                    && previous.base_id == reference.base_id
                     && previous.manifest_path == reference.manifest_path
             });
             if unchanged {
@@ -883,12 +930,12 @@ async fn publish_manifest(
                     .column_manifests
                     .iter()
                     .find(|previous| {
-                        previous.base_id == reference.base_id
+                        previous.group_id == group.group_id
                             && previous.manifest_path == reference.manifest_path
                     })
                     .and_then(|previous| previous.manifest_size);
             } else {
-                let (written, size) = match reference.base_id {
+                let (written, size) = match group_base {
                     Some(base_id) => {
                         let (group_store, group_base) = storage
                             .group_base_location(&manifest.base_paths, base_id)

@@ -136,9 +136,22 @@ fn manifest_references(
         let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
         files.shard(&path).tx_paths.push(path);
     }
+    // The group's data base is authoritative in its definition; the reference
+    // names the object path relative to that base's root.
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     for reference in &manifest.column_manifests {
         let group_path = Path::from(reference.manifest_path.as_str());
-        if let Some(base_id) = reference.base_id {
+        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {} has no definition to resolve its data base",
+                reference.group_id
+            ))
+        })?;
+        if let Some(base_id) = base_id {
             let data_only = manifest
                 .base_paths
                 .get(&base_id)
@@ -400,19 +413,30 @@ async fn reassemble_cleanup_groups(
     if manifest.column_manifests.is_empty() {
         return Ok(manifest);
     }
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let (store, group_path) = match (reference.base_id, storage) {
+        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {} has no definition to resolve its data base",
+                reference.group_id
+            ))
+        })?;
+        let (store, group_path) = match (base_id, storage) {
             (Some(_), Some(storage)) => {
                 storage
-                    .group_manifest_location(&manifest.base_paths, reference)
+                    .group_manifest_location(&manifest, reference)
                     .await?
             }
             _ => {
                 crate::dataset::group_manifest_location(
                     object_store,
                     base,
-                    &manifest.base_paths,
+                    &manifest,
                     reference,
                 )
                 .await?
@@ -972,7 +996,7 @@ impl<'a> CleanupTask<'a> {
         let storage = self.dataset.table_state.to_storage();
         for reference in &manifest.column_manifests {
             let (store, path) = storage
-                .group_manifest_location(&manifest.base_paths, reference)
+                .group_manifest_location(manifest, reference)
                 .await?;
             let group = match read_column_manifest_checked(
                 store.as_ref(),

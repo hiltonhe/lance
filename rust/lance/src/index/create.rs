@@ -1615,20 +1615,24 @@ fn ensure_index_base_matches_group(
     target_base: u32,
 ) -> Result<()> {
     dataset.ensure_writable_group_base(target_base)?;
-    for reference in &dataset.manifest.column_manifests {
+    // Group membership and base come from the authoritative definitions; the
+    // temporary ref fields are not consulted. TODO(column-group B): WP6
+    // replaces this field-subset inference with the explicit
+    // `column_group_id` owner on the index metadata.
+    for definition in dataset.manifest.effective_column_groups()? {
         if field_ids
             .iter()
-            .all(|field| reference.field_ids.contains(field))
+            .all(|field| definition.field_ids.contains(field))
         {
-            if let Some(group_base) = reference.base_id
+            if let Some(group_base) = definition.base_id
                 && group_base != target_base
             {
                 return Err(Error::invalid_input(format!(
                     "index target base {target_base} does not match column group {} base {group_base};                      a group-owned index must live on the group's base",
-                    reference.group_id
+                    definition.group_id
                 )));
             }
-            if let Some(group_base) = reference.base_id {
+            if let Some(group_base) = definition.base_id {
                 dataset.ensure_writable_group_base(group_base)?;
             }
             return Ok(());

@@ -1076,7 +1076,7 @@ async fn named_groups_can_use_different_bases() {
         let (group_store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
-            &dataset.manifest.base_paths,
+            &dataset.manifest,
             reference,
         )
         .await
@@ -1367,7 +1367,7 @@ async fn move_an_existing_group_to_another_base() {
     let (group_store, path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
         &reopened.table_state.base,
-        &reopened.manifest.base_paths,
+        &reopened.manifest,
         moved_ref,
     )
     .await
@@ -1724,7 +1724,7 @@ async fn group_manifest_owns_colocated_index() {
     let (store, path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
         &reopened.table_state.base,
-        &reopened.manifest.base_paths,
+        &reopened.manifest,
         reference,
     )
     .await
@@ -1830,7 +1830,7 @@ async fn group_manifest_owns_colocated_index() {
     let (group_store, group_path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
         &reopened.table_state.base,
-        &reopened.manifest.base_paths,
+        &reopened.manifest,
         moved_reference,
     )
     .await
@@ -6825,7 +6825,7 @@ async fn add_columns_creates_multiple_groups_atomically() {
         let (store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
-            &dataset.manifest.base_paths,
+            &dataset.manifest,
             &reference,
         )
         .await
@@ -6903,7 +6903,7 @@ async fn group_index_hint_skips_unindexed_group_manifest_reads() {
         let (store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
-            &dataset.manifest.base_paths,
+            &dataset.manifest,
             &reference,
         )
         .await
@@ -7127,7 +7127,7 @@ async fn append_without_base_id_stays_on_the_group_base() {
     let (store, path) = crate::dataset::group_manifest_location(
         dataset.table_state.object_store.as_ref(),
         &dataset.table_state.base,
-        &dataset.manifest.base_paths,
+        &dataset.manifest,
         reference,
     )
     .await
@@ -7222,7 +7222,7 @@ async fn indexed_group_commit_reuses_metadata_cache() {
         let (store, path) = crate::dataset::group_manifest_location(
             cached.table_state.object_store.as_ref(),
             &cached.table_state.base,
-            &cached.manifest.base_paths,
+            &cached.manifest,
             &reference,
         )
         .await
@@ -7348,7 +7348,7 @@ async fn compact_preserves_groups_on_multiple_bases() {
         let (store, path) = crate::dataset::group_manifest_location(
             dataset.table_state.object_store.as_ref(),
             &dataset.table_state.base,
-            &dataset.manifest.base_paths,
+            &dataset.manifest,
             reference,
         )
         .await
@@ -7732,7 +7732,7 @@ async fn mb_e15_historical_etl_100_labels() {
         let (store, path) = crate::dataset::group_manifest_location(
             reopened.table_state.object_store.as_ref(),
             &reopened.table_state.base,
-            &reopened.manifest.base_paths,
+            &reopened.manifest,
             reference,
         )
         .await
@@ -7777,7 +7777,7 @@ async fn mb_e15_historical_etl_100_labels() {
         let (store, path) = crate::dataset::group_manifest_location(
             reopened.table_state.object_store.as_ref(),
             &reopened.table_state.base,
-            &reopened.manifest.base_paths,
+            &reopened.manifest,
             reference,
         )
         .await
@@ -7986,7 +7986,7 @@ async fn create_index_builder_base_id_routes_to_group_base() {
     let (store, path) = crate::dataset::group_manifest_location(
         reopened.table_state.object_store.as_ref(),
         &reopened.table_state.base,
-        &reopened.manifest.base_paths,
+        &reopened.manifest,
         reference,
     )
     .await
@@ -8737,4 +8737,87 @@ async fn composite_drop_index_does_not_revive_group_owned_index() {
     assert_eq!(reopened_ref.has_indices, Some(false));
     assert!(reopened.manifest().column_manifests.len() == before.manifest().column_manifests.len());
     assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+}
+
+/// The persisted definitions are the authoritative group state: identity,
+/// members and data base come from `Manifest.column_groups`, not from the
+/// temporary `ColumnManifestRef` fields, and write-path changes (naming) update
+/// the definitions rather than only the legacy field metadata.
+#[tokio::test]
+async fn definitions_are_authoritative_for_group_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = write_grouped(uri, 16, 2).await;
+
+    let definitions = {
+        let manifest = dataset.manifest();
+        assert_eq!(manifest.column_groups.len(), 2);
+        assert_eq!(
+            manifest.column_groups.len(),
+            manifest.column_manifests.len()
+        );
+        let effective = manifest.effective_column_groups().unwrap();
+        assert_eq!(effective, manifest.column_groups);
+        for definition in &manifest.column_groups {
+            assert_eq!(
+                manifest.group_field_ids(definition.group_id).unwrap(),
+                definition.field_ids
+            );
+            assert_eq!(
+                manifest.group_base_id(definition.group_id).unwrap(),
+                definition.base_id
+            );
+            let reference = manifest
+                .column_manifests
+                .iter()
+                .find(|reference| reference.group_id == definition.group_id)
+                .unwrap();
+            assert_eq!(reference.field_ids, definition.field_ids);
+            assert_eq!(reference.base_id, definition.base_id);
+        }
+        manifest.column_groups.clone()
+    };
+    let group_id = definitions[0].group_id;
+
+    // The wire carries the definitions and listing reads them after a reopen.
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_groups, definitions);
+    let listed = reopened.list_column_groups().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .all(|group| group.name.is_none() && group.version.is_none())
+    );
+
+    // Naming updates the definition (and the legacy field metadata), and the
+    // key survives a reopen even if a later writer regenerates refs.
+    dataset
+        .name_column_group(group_id, "price", "v1")
+        .await
+        .unwrap();
+    let named = dataset.manifest().group_by_id(group_id).unwrap().unwrap();
+    assert_eq!(
+        (named.name.as_str(), named.version.as_str()),
+        ("price", "v1")
+    );
+    assert_eq!(named.field_ids, definitions[0].field_ids);
+    let reopened = Dataset::open(uri).await.unwrap();
+    let listed = reopened.list_column_groups().unwrap();
+    let group = listed
+        .iter()
+        .find(|group| group.group_id == group_id)
+        .unwrap();
+    assert_eq!(group.name.as_deref(), Some("price"));
+    assert_eq!(group.version.as_deref(), Some("v1"));
+    assert_eq!(group.field_ids, definitions[0].field_ids);
+    assert_eq!(
+        reopened
+            .manifest()
+            .group_by_id(group_id)
+            .unwrap()
+            .unwrap()
+            .name,
+        "price"
+    );
 }

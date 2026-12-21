@@ -137,7 +137,7 @@ fn planned_write_groups(
             && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
     };
     let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
-        if dataset.manifest.column_manifests.is_empty() {
+        if dataset.manifest.column_manifests.is_empty() && dataset.manifest.column_groups.is_empty() {
             // A table that has never held data has no refs yet: derive the
             // layout from the width it was configured with.
             if !dataset.manifest.fragments.is_empty() {
@@ -161,13 +161,13 @@ fn planned_write_groups(
             )
         } else {
             // Keep the persisted layout: appends and rewrites add files to the
-            // groups the table already has.
-            let groups = dataset
-                .manifest
-                .column_manifests
+            // groups the table already has. Membership comes from the
+            // authoritative definitions, not the temporary ref fields.
+            let definitions = dataset.manifest.effective_column_groups()?;
+            let groups = definitions
                 .iter()
-                .map(|reference| {
-                    reference
+                .map(|definition| {
+                    definition
                         .field_ids
                         .iter()
                         .copied()
@@ -1399,24 +1399,28 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     // group's output file on its owning base while the writer emits the
     // per-group files for this fragment.
     let group_base_ids = match (dataset, write_groups.as_ref()) {
-        (Some(dataset), Some(groups)) => Some(
-            groups
-                .iter()
-                .map(|group| {
-                    group
-                        .first()
-                        .and_then(|first| {
-                            dataset
-                                .manifest()
-                                .column_manifests
-                                .iter()
-                                .find(|reference| reference.field_ids.contains(first))
-                                .map(|reference| reference.base_id)
-                        })
-                        .unwrap_or(None)
-                })
-                .collect::<Vec<_>>(),
-        ),
+        (Some(dataset), Some(groups)) => {
+            // A group's base is authoritative in its definition; a group that
+            // does not exist yet (new named group) stays on the root target and
+            // is placed by its explicit write target instead.
+            let definitions = dataset.manifest.effective_column_groups()?;
+            Some(
+                groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .first()
+                            .and_then(|first| {
+                                definitions
+                                    .iter()
+                                    .find(|definition| definition.field_ids.contains(first))
+                                    .map(|definition| definition.base_id)
+                            })
+                            .unwrap_or(None)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
         (None, Some(groups)) => Some(vec![None; groups.len()]),
         _ => None,
     };

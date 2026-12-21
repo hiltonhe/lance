@@ -1181,10 +1181,18 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
         let sharded = layout_reader
             && (manifest.schema.fields.is_empty() || !manifest.schema_directory.is_empty());
         if !sharded {
-            crate::format::column_manifest::validate_refs(
-                &manifest.schema,
-                &manifest.column_manifests,
-            )?;
+            if has_definitions {
+                crate::format::column_manifest::validate_ref_pointers(
+                    &manifest.column_manifests,
+                )?;
+            } else {
+                // TODO(column-group B): transitional refs-only validation;
+                // remove with the temporary ref fields in WP2b-3.
+                crate::format::column_manifest::validate_refs(
+                    &manifest.schema,
+                    &manifest.column_manifests,
+                )?;
+            }
         }
     }
     Ok(())

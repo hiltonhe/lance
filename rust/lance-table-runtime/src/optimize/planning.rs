@@ -2168,7 +2168,8 @@ impl DefaultCompactionPlanner {
         let Some(limit) = self.options.max_data_files_per_column_group else {
             return Ok(Vec::new());
         };
-        if dataset.manifest.column_manifests.is_empty() {
+        let definitions = dataset.manifest.effective_column_groups()?;
+        if definitions.is_empty() {
             return Ok(Vec::new());
         }
         let schema_ids: HashSet<i32> = dataset
@@ -2179,12 +2180,10 @@ impl DefaultCompactionPlanner {
         // Use the persisted group definitions. `column_group_field_sets_for_regroup`
         // would split oversized groups, which would rewrite the base data into
         // many small files instead of consolidating the current groups.
-        let groups: Vec<Vec<i32>> = dataset
-            .manifest
-            .column_manifests
+        let groups: Vec<Vec<i32>> = definitions
             .iter()
-            .map(|reference| {
-                reference
+            .map(|definition| {
+                definition
                     .field_ids
                     .iter()
                     .copied()

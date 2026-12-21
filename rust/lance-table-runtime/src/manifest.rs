@@ -100,17 +100,20 @@ pub async fn group_base_location(
 
 /// Resolve a column-group manifest reference to its object store and path.
 ///
-/// A group may live on a registered base (`reference.base_id`): its object
-/// path is relative to that base's root, not the primary dataset directory.
+/// A group may live on a registered base (its definition's `base_id`): its
+/// object path is relative to that base's root, not the primary dataset
+/// directory. The definition is authoritative for the base; a group without a
+/// definition is refused instead of falling back to the root.
 pub async fn group_manifest_location(
     object_store: &ObjectStore,
     base: &Path,
-    base_paths: &HashMap<u32, BasePath>,
+    manifest: &Manifest,
     reference: &ColumnManifestRef,
 ) -> Result<(Arc<ObjectStore>, Path)> {
-    match reference.base_id {
+    match manifest.group_base_id(reference.group_id)? {
         Some(base_id) => {
-            let (store, base_dir) = group_base_location(base_paths, base_id).await?;
+            let (store, base_dir) =
+                group_base_location(&manifest.base_paths, base_id).await?;
             let manifest_path =
                 resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str());
             Ok((store, manifest_path))
@@ -137,15 +140,16 @@ pub async fn reassemble_column_groups(
     }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
+        let base_id = manifest.group_base_id(reference.group_id)?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
-            base_id: reference.base_id,
+            base_id,
         };
         let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
             let (store, path) = storage
-                .group_manifest_location(&manifest.base_paths, reference)
+                .group_manifest_location(&manifest, reference)
                 .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
@@ -223,28 +227,32 @@ pub async fn load_root_manifest(
 
 async fn load_column_groups_for_fields(
     storage: &TableStorage,
-    base_paths: &HashMap<u32, BasePath>,
-    references: &[ColumnManifestRef],
+    manifest: &Manifest,
     wanted: &HashSet<i32>,
 ) -> Result<Vec<ColumnManifest>> {
+    // Pick the groups to load from the authoritative definitions, never from
+    // the temporary ref member fields.
+    let selected: HashSet<u32> = manifest
+        .effective_column_groups()?
+        .into_iter()
+        .filter(|definition| definition.field_ids.iter().any(|field| wanted.contains(field)))
+        .map(|definition| definition.group_id)
+        .collect();
     let mut groups = Vec::new();
-    for reference in references {
-        if !reference
-            .field_ids
-            .iter()
-            .any(|field| wanted.contains(field))
-        {
+    for reference in &manifest.column_manifests {
+        if !selected.contains(&reference.group_id) {
             continue;
         }
+        let base_id = manifest.group_base_id(reference.group_id)?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
-            base_id: reference.base_id,
+            base_id,
         };
         let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
             let (store, path) = storage
-                .group_manifest_location(base_paths, reference)
+                .group_manifest_location(manifest, reference)
                 .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
@@ -291,13 +299,7 @@ async fn assemble_projected_manifest(
         wanted.insert(field_id);
     }
 
-    let groups = load_column_groups_for_fields(
-        storage,
-        &manifest.base_paths,
-        &manifest.column_manifests,
-        &wanted,
-    )
-    .await?;
+    let groups = load_column_groups_for_fields(storage, &manifest, &wanted).await?;
     let partial = manifest.assemble_projected(&groups, &wanted)?;
     ensure_can_read_manifest(&partial)?;
     Ok(partial)

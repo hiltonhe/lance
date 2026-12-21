@@ -283,12 +283,11 @@ impl ColumnManifest {
                 "column manifest must list at least one field id",
             ));
         }
-        if self.group_id != min_field_id(&self.field_ids).unwrap_or(self.group_id) {
-            return Err(Error::invalid_input(format!(
-                "column manifest group id {} does not match its smallest field id",
-                self.group_id
-            )));
-        }
+        // `group_id` is an opaque group identity assigned by the writer and
+        // checked against the root definition; it is deliberately not derived
+        // from the member field ids (zero is valid, ids need not be the
+        // smallest member). The root's definitions/refs validation owns that
+        // cross-check.
         for pair in self.fragments.windows(2) {
             if pair[0].fragment_id >= pair[1].fragment_id {
                 return Err(Error::invalid_input(format!(
@@ -439,11 +438,22 @@ impl Manifest {
             .map(|(_, id)| *id)
     }
 
-    /// Validate the group refs against the schema: every field id belongs to at
-    /// most one group, exists as a top-level schema field, and no two refs
-    /// share a path.
+    /// Validate the manifest's persisted group state.
+    ///
+    /// Definitions are authoritative for identity, membership and data base:
+    /// when present they must match the refs one-to-one and their members must
+    /// be top-level schema fields. Pointer fields (`group_id`, path) are always
+    /// checked. Only a legacy refs-only manifest falls back to validating
+    /// members and business keys from the temporary ref fields.
     pub fn validate_column_group_refs(&self) -> Result<()> {
-        validate_refs(&self.schema, &self.column_manifests)
+        validate_ref_pointers(&self.column_manifests)?;
+        validate_column_group_state(self)?;
+        if self.column_groups.is_empty() {
+            // TODO(column-group B): transitional refs-only validation; remove
+            // together with the temporary ref fields in WP2b-3.
+            validate_refs(&self.schema, &self.column_manifests)?;
+        }
+        Ok(())
     }
 
     /// The field sets a rewrite/regroup should produce.
@@ -459,25 +469,33 @@ impl Manifest {
                 "column group pack size must be at least 1",
             ));
         }
-        let groups = if !self.column_manifests.is_empty() {
-            groups_from_refs(self, pack_size)?
+        let planned = if !self.column_manifests.is_empty() || !self.column_groups.is_empty() {
+            groups_from_definitions(self, pack_size)?
         } else {
             let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
             fields.sort_unstable();
-            fields.chunks(pack_size).map(<[i32]>::to_vec).collect()
+            fields
+                .chunks(pack_size)
+                .map(|chunk| PlannedGroup::new(chunk.to_vec()))
+                .collect()
         };
         // A base group can be larger than the target because the initial split
         // cannot break an existing data file. A regroup pass can, so split
         // oversized anonymous groups here. A named group is a user-visible
         // identity: splitting it by width would produce two refs with the same
         // (name, version), which the name-based APIs cannot address
-        // consistently. Keep named groups intact.
-        let mut result = Vec::with_capacity(groups.len());
-        for group in groups {
-            if group_business_key(&self.schema, &group).is_some() {
-                result.push(group);
+        // consistently. Keep named groups intact; the name/version pair comes
+        // from the definition when there is one.
+        let mut result = Vec::with_capacity(planned.len());
+        for group in planned {
+            let named = match &group.definition {
+                Some(definition) => !definition.is_anonymous(),
+                None => group_business_key(&self.schema, &group.fields).is_some(),
+            };
+            if named {
+                result.push(group.fields);
             } else {
-                for chunk in group.chunks(pack_size) {
+                for chunk in group.fields.chunks(pack_size) {
                     result.push(chunk.to_vec());
                 }
             }
@@ -502,8 +520,11 @@ impl Manifest {
                 "column group pack size must be at least 1",
             ));
         }
-        if !self.column_manifests.is_empty() {
-            return groups_from_refs(self, pack_size);
+        if !self.column_manifests.is_empty() || !self.column_groups.is_empty() {
+            return Ok(groups_from_definitions(self, pack_size)?
+                .into_iter()
+                .map(|group| group.fields)
+                .collect());
         }
         let mut fields: Vec<i32> = self.schema.fields.iter().map(|field| field.id).collect();
         fields.sort_unstable();
@@ -522,10 +543,15 @@ impl Manifest {
         pack_size: usize,
         new_top_level_field_ids: &[i32],
     ) -> Result<Vec<Vec<i32>>> {
-        if self.column_manifests.is_empty() {
+        if self.column_manifests.is_empty() && self.column_groups.is_empty() {
             return Ok(Vec::new());
         }
-        groups_from_refs_with(self, pack_size, new_top_level_field_ids)
+        Ok(
+            groups_from_definitions_with(self, pack_size, new_top_level_field_ids)?
+                .into_iter()
+                .map(|group| group.fields)
+                .collect(),
+        )
     }
 
     /// Split this manifest into a persistable root plus per-group manifests.
@@ -542,16 +568,22 @@ impl Manifest {
                 "column group pack size must be at least 1",
             ));
         }
-        let mut groups = if self.column_manifests.is_empty() {
+        let mut planned = if self.column_manifests.is_empty() && self.column_groups.is_empty() {
             initial_groups(self, pack_size)?
+                .into_iter()
+                .map(PlannedGroup::new)
+                .collect()
         } else {
-            groups_from_refs(self, pack_size)?
+            groups_from_definitions(self, pack_size)?
         };
         // A top-level field with no data file (an all-null column added as
         // metadata) has no anchor and no single file to pack, but a sharded
         // root still lists it in `schema_directory` and needs a group that
         // carries its definition. Give every uncovered field a slot.
-        let covered: HashSet<i32> = groups.iter().flatten().copied().collect();
+        let covered: HashSet<i32> = planned
+            .iter()
+            .flat_map(|group| group.fields.iter().copied())
+            .collect();
         let mut missing: Vec<i32> = self
             .schema
             .fields
@@ -561,23 +593,23 @@ impl Manifest {
             .collect();
         if !missing.is_empty() {
             missing.sort_unstable();
-            pack_fields_into_groups(&mut groups, &missing, pack_size);
-            groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+            pack_fields_into_planned_groups(&mut planned, &missing, pack_size);
+            planned.sort_by_key(|group| min_field_id(&group.fields).unwrap_or(u32::MAX));
         }
-        if groups.is_empty() {
+        if planned.is_empty() {
             return Ok(None);
         }
-        self.split_with_groups(groups)
+        self.split_with_groups(planned)
     }
 
-    fn split_with_groups(&self, groups: Vec<Vec<i32>>) -> Result<Option<ColumnGroupSplit>> {
+    fn split_with_groups(&self, groups: Vec<PlannedGroup>) -> Result<Option<ColumnGroupSplit>> {
         let schema_ids = top_level_field_ids(&self.schema);
         let mut seen = HashSet::new();
         for group in &groups {
-            if group.is_empty() {
+            if group.fields.is_empty() {
                 return Err(Error::invalid_input("column group must not be empty"));
             }
-            for field in group {
+            for field in &group.fields {
                 if !schema_ids.contains(field) {
                     return Err(Error::invalid_input(format!(
                         "column group lists field {field} which is not a top-level schema field"
@@ -593,7 +625,7 @@ impl Manifest {
 
         let mut field_to_group: HashMap<i32, usize> = HashMap::new();
         for (group_idx, group) in groups.iter().enumerate() {
-            for field in group {
+            for field in &group.fields {
                 field_to_group.insert(*field, group_idx);
             }
         }
@@ -626,14 +658,21 @@ impl Manifest {
         let mut models: Vec<ColumnManifest> = groups
             .iter()
             .map(|group| ColumnManifest {
-                group_id: min_field_id(group).unwrap_or(0),
-                field_ids: group.clone(),
+                // TODO(column-group B): a new group still takes the legacy
+                // min-field-id value; WP3 moves allocation to the V2
+                // `AddColumnGroup` action. A carried group keeps its
+                // definition's id.
+                group_id: group.definition.as_ref().map_or_else(
+                    || min_field_id(&group.fields).unwrap_or(0),
+                    |definition| definition.group_id,
+                ),
+                field_ids: group.fields.clone(),
                 fragments: Vec::new(),
-                fields: if carry_definitions(group) {
+                fields: if carry_definitions(&group.fields) {
                     self.schema
                         .fields
                         .iter()
-                        .filter(|field| group.contains(&field.id))
+                        .filter(|field| group.fields.contains(&field.id))
                         .cloned()
                         .collect()
                 } else {
@@ -716,40 +755,90 @@ impl Manifest {
 
         let mut root = self.clone();
         root.fragments = Arc::new(new_fragments);
-        root.column_manifests = models
-            .iter()
-            .map(|model| {
-                // A group whose files all live on one registered base stores
-                // its manifest there too. Mixed-base or root-only groups keep
-                // the manifest at the dataset root.
-                let mut bases = HashSet::new();
-                for fragment in &model.fragments {
-                    for file in &fragment.files {
-                        bases.insert(file.base_id);
+        let mut definitions = Vec::with_capacity(groups.len());
+        let mut references = Vec::with_capacity(groups.len());
+        for (group, model) in groups.iter().zip(models.iter()) {
+            let inherited = group.definition.as_ref();
+            // The data base is resolved once and written to both the
+            // authoritative definition and the temporary ref field, so the two
+            // views agree by construction. A carried group with no data files
+            // in this split keeps its definition's base.
+            let mut file_bases: HashSet<Option<u32>> = HashSet::new();
+            for fragment in &model.fragments {
+                for file in &fragment.files {
+                    file_bases.insert(file.base_id);
+                }
+            }
+            let file_base = if file_bases.len() == 1 {
+                file_bases.iter().next().copied().flatten()
+            } else {
+                None
+            };
+            let base_id = if file_bases.is_empty() {
+                inherited.map_or(None, |definition| definition.base_id)
+            } else {
+                // TODO(column-group B): a legacy relocation (move_column_group)
+                // moves the data files without updating the definition. Follow
+                // the write target until `UpdateColumnGroup` owns base changes;
+                // mixed-base groups keep the legacy root placement.
+                file_base
+            };
+            // The definition identity comes from the inherited definition; a
+            // brand-new group derives its name/version from the members'
+            // business metadata until the V2 group actions own naming.
+            let (group_id, name, version) = match inherited {
+                Some(definition) => {
+                    // A carried group may only change members when a field was
+                    // dropped from the schema or a new field joined the group;
+                    // a schema field silently disappearing would be a bug.
+                    for field in &definition.field_ids {
+                        if self.schema.field_by_id(*field).is_some()
+                            && !group.fields.contains(field)
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "column group {} lost schema field {field} while being split; \
+                                 its definition and planned members disagree",
+                                definition.group_id
+                            )));
+                        }
                     }
+                    (
+                        definition.group_id,
+                        definition.name.clone(),
+                        definition.version.clone(),
+                    )
                 }
-                let base_id = if bases.len() == 1 {
-                    bases.into_iter().next().flatten()
-                } else {
-                    None
-                };
-                ColumnManifestRef {
-                    group_id: model.group_id,
-                    field_ids: model.field_ids.clone(),
-                    // The caller writes the object and fills the path.
-                    manifest_path: String::new(),
-                    base_id,
-                    manifest_size: None,
-                    has_indices: None,
+                None => {
+                    let (name, version) =
+                        group_business_key(&self.schema, &group.fields).unwrap_or_default();
+                    (
+                        min_field_id(&group.fields).unwrap_or(0),
+                        name,
+                        version,
+                    )
                 }
-            })
-            .collect::<Vec<_>>();
-        // Definitions are the authoritative group state. Until WP2b/WP3 move
-        // allocation to the V2 actions, the id stays the legacy min-field-id
-        // value and the name/version pair is derived from the members'
-        // business metadata. The data base is the one the ref resolved to, so
-        // the two views agree by construction.
-        root.column_groups = definitions_for_refs(&self.schema, &root.column_manifests)?;
+            };
+            let definition = ColumnGroupDefinition {
+                group_id,
+                name,
+                version,
+                field_ids: group.fields.clone(),
+                base_id,
+            };
+            definition.validate()?;
+            definitions.push(definition);
+            references.push(ColumnManifestRef {
+                group_id,
+                field_ids: group.fields.clone(),
+                // The caller writes the object and fills the path.
+                manifest_path: String::new(),
+                base_id,
+                manifest_size: None,
+                has_indices: None,
+            });
+        }
+        root.column_groups = definitions;
+        root.column_manifests = references;
         // Carry the inherited mark forward: the new mark is the maximum of the
         // previous mark and every group id in this split, so it never decreases.
         root.max_column_group_id = root.column_group_high_water();
@@ -771,6 +860,10 @@ impl Manifest {
         groups: &[ColumnManifest],
         field_ids: &HashSet<i32>,
     ) -> Result<Self> {
+        // The definitions are the membership authority for loaded group
+        // objects too; a projection must not read an object that describes a
+        // different group than the root definitions.
+        self.validate_loaded_group_definitions(groups)?;
         // Resolve physical column ids to their top-level owner: a struct or
         // list file carries leaf ids, not the projected field id. A sharded
         // root has no schema of its own, so the loaded groups supply it.
@@ -894,6 +987,14 @@ impl Manifest {
         // Match objects to refs by group id and require a one-to-one cover: a
         // duplicate group id in `groups` would otherwise leave one reference
         // unserved even though the counts agree.
+        // Definitions are the membership authority: every loaded object must
+        // describe the same members as its definition (for a legacy refs-only
+        // root the effective definitions were synthesized from the refs).
+        let definitions = root.effective_column_groups()?;
+        let defs_by_id: HashMap<u32, &ColumnGroupDefinition> = definitions
+            .iter()
+            .map(|definition| (definition.group_id, definition))
+            .collect();
         let mut loaded: HashMap<u32, &ColumnManifest> = HashMap::with_capacity(groups.len());
         for group in groups {
             if loaded.insert(group.group_id, group).is_some() {
@@ -923,9 +1024,15 @@ impl Manifest {
                     reference.group_id
                 )));
             };
-            if reference.field_ids != group.field_ids {
+            let Some(definition) = defs_by_id.get(&reference.group_id) else {
                 return Err(Error::invalid_input(format!(
-                    "column-group manifest {} field ids do not match the root reference",
+                    "column group {} has no column-group definition",
+                    reference.group_id
+                )));
+            };
+            if definition.field_ids != group.field_ids {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} field ids do not match its definition",
                     group.group_id
                 )));
             }
@@ -968,6 +1075,7 @@ impl Manifest {
 
     /// Rebuild the full schema from the group manifests and the root directory.
     fn assemble_schema_from_groups(&self, groups: &[ColumnManifest]) -> Result<Schema> {
+        self.validate_loaded_group_definitions(groups)?;
         let mut fields = Vec::with_capacity(self.schema_directory.len());
         for (name, id) in &self.schema_directory {
             let field = Self::group_field(groups, *id).ok_or_else(|| {
@@ -990,69 +1098,49 @@ impl Manifest {
         schema.validate()?;
         Ok(schema)
     }
-}
 
-/// Build the authoritative definitions matching `refs` for a publish split.
-///
-/// The id, members and data base come from the reference (which resolved them
-/// from the group's files); the name/version pair is derived from the members'
-/// business metadata, so an anonymous group gets an empty pair.
-///
-/// TODO(column-group B): group ids are still the legacy min-field-id value and
-/// names still come from field metadata. WP2b/WP3 move ids to the allocator and
-/// make `ColumnGroupDefinition` itself the name/version authority (design §9.5).
-fn definitions_for_refs(
-    schema: &Schema,
-    refs: &[ColumnManifestRef],
-) -> Result<Vec<ColumnGroupDefinition>> {
-    let mut definitions = Vec::with_capacity(refs.len());
-    for reference in refs {
-        let (name, version) = group_business_key(schema, &reference.field_ids).unwrap_or_default();
-        let definition = ColumnGroupDefinition {
-            group_id: reference.group_id,
-            name,
-            version,
-            field_ids: reference.field_ids.clone(),
-            base_id: reference.base_id,
-        };
-        definition.validate()?;
-        definitions.push(definition);
-    }
-    Ok(definitions)
-}
-
-/// Validate a set of refs against the schema. Paths may be empty here: this is
-/// also used for the in-memory split before the objects are written.
-pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> {
-    let schema_ids = top_level_field_ids(schema);
-    let mut group_ids = HashSet::new();
-    let mut field_ids = HashSet::new();
-    let mut paths = HashSet::new();
-    let mut business_keys: HashMap<(String, String), u32> = HashMap::new();
-    for reference in refs {
-        if reference.field_ids.is_empty() {
-            return Err(Error::invalid_input(
-                "column manifest ref must list at least one field id",
-            ));
+    /// Validate that every loaded group object describes the group its root
+    /// definition declares.
+    fn validate_loaded_group_definitions(&self, groups: &[ColumnManifest]) -> Result<()> {
+        let definitions = self.effective_column_groups()?;
+        for group in groups {
+            let Some(definition) = definitions
+                .iter()
+                .find(|definition| definition.group_id == group.group_id)
+            else {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} has no root definition",
+                    group.group_id
+                )));
+            };
+            if definition.field_ids != group.field_ids {
+                return Err(Error::invalid_input(format!(
+                    "column-group manifest {} field ids do not match its definition",
+                    group.group_id
+                )));
+            }
         }
+        Ok(())
+    }
+}
+
+/// Validate the pointer fields of the group references: unique group ids and
+/// safe, distinct manifest paths. Paths may be empty here because this is also
+/// used for the in-memory split before the objects are written.
+///
+/// Membership, names and bases are not read from the refs here: definitions
+/// own them (see [`super::column_group::validate_column_group_state`]). The
+/// legacy refs-only fallback in [`validate_refs`] adds the temporary field
+/// checks.
+pub fn validate_ref_pointers(refs: &[ColumnManifestRef]) -> Result<()> {
+    let mut group_ids = HashSet::new();
+    let mut paths = HashSet::new();
+    for reference in refs {
         if !group_ids.insert(reference.group_id) {
             return Err(Error::invalid_input(format!(
                 "duplicate column group id {}",
                 reference.group_id
             )));
-        }
-        for field_id in &reference.field_ids {
-            if !schema_ids.contains(field_id) {
-                return Err(Error::invalid_input(format!(
-                    "column group {} lists field {field_id} which is not a top-level schema field",
-                    reference.group_id
-                )));
-            }
-            if !field_ids.insert(*field_id) {
-                return Err(Error::invalid_input(format!(
-                    "field {field_id} is listed in more than one column group"
-                )));
-            }
         }
         if !reference.manifest_path.is_empty() {
             if !is_safe_group_path(&reference.manifest_path) {
@@ -1065,6 +1153,43 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
                 return Err(Error::invalid_input(format!(
                     "duplicate column-group manifest path '{}'",
                     reference.manifest_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate legacy refs against the schema. Paths may be empty here: this is
+/// also used for the in-memory split before the objects are written.
+///
+/// TODO(column-group B): this reads the temporary `ColumnManifestRef`
+/// `field_ids` as the membership source. Production manifests carry
+/// definitions and are validated by [`validate_ref_pointers`] plus
+/// [`super::column_group::validate_column_group_state`]; only the refs-only
+/// transitional fallback still needs this function, and WP2b-3 removes it with
+/// the temporary fields.
+pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> {
+    validate_ref_pointers(refs)?;
+    let schema_ids = top_level_field_ids(schema);
+    let mut field_ids = HashSet::new();
+    let mut business_keys: HashMap<(String, String), u32> = HashMap::new();
+    for reference in refs {
+        if reference.field_ids.is_empty() {
+            return Err(Error::invalid_input(
+                "column manifest ref must list at least one field id",
+            ));
+        }
+        for field_id in &reference.field_ids {
+            if !schema_ids.contains(field_id) {
+                return Err(Error::invalid_input(format!(
+                    "column group {} lists field {field_id} which is not a top-level schema field",
+                    reference.group_id
+                )));
+            }
+            if !field_ids.insert(*field_id) {
+                return Err(Error::invalid_input(format!(
+                    "field {field_id} is listed in more than one column group"
                 )));
             }
         }
@@ -1237,50 +1362,81 @@ fn initial_groups(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>
     Ok(groups)
 }
 
-/// Extend persisted groups with fields added since the last commit.
-fn groups_from_refs(manifest: &Manifest, pack_size: usize) -> Result<Vec<Vec<i32>>> {
-    groups_from_refs_with(manifest, pack_size, &[])
+/// A planned group for a storage split: its members and, when the manifest
+/// already has a definition for it, the definition it continues.
+struct PlannedGroup {
+    fields: Vec<i32>,
+    definition: Option<ColumnGroupDefinition>,
+}
+
+impl PlannedGroup {
+    fn new(fields: Vec<i32>) -> Self {
+        Self {
+            fields,
+            definition: None,
+        }
+    }
 }
 
 /// Fill groups that have room with `fields`, then open new groups for the rest.
-fn pack_fields_into_groups(groups: &mut Vec<Vec<i32>>, fields: &[i32], pack_size: usize) {
+///
+/// Only the member list changes; the inherited definition (when any) keeps its
+/// identity and base, and the split rewrites its `field_ids` to the final
+/// members.
+fn pack_fields_into_planned_groups(
+    groups: &mut Vec<PlannedGroup>,
+    fields: &[i32],
+    pack_size: usize,
+) {
     let mut cursor = 0usize;
     while cursor < fields.len() {
         let candidate = groups
             .iter()
             .enumerate()
-            .filter(|(_, group)| group.len() < pack_size)
-            .max_by_key(|(_, group)| min_field_id(group).unwrap_or(u32::MIN))
+            .filter(|(_, group)| group.fields.len() < pack_size)
+            .max_by_key(|(_, group)| min_field_id(&group.fields).unwrap_or(u32::MIN))
             .map(|(idx, _)| idx);
         if let Some(idx) = candidate {
-            let room = pack_size - groups[idx].len();
+            let room = pack_size - groups[idx].fields.len();
             let take = room.min(fields.len() - cursor);
-            groups[idx].extend_from_slice(&fields[cursor..cursor + take]);
+            groups[idx]
+                .fields
+                .extend_from_slice(&fields[cursor..cursor + take]);
             cursor += take;
         } else {
             let take = pack_size.min(fields.len() - cursor);
-            groups.push(fields[cursor..cursor + take].to_vec());
+            groups.push(PlannedGroup::new(fields[cursor..cursor + take].to_vec()));
             cursor += take;
         }
     }
 }
 
-/// Like [`groups_from_refs`], but `extra_top_level_field_ids` count as part of
-/// the schema. Writers use this to reserve the group a new column will land in
-/// before the field is committed.
-fn groups_from_refs_with(
+/// Extend persisted groups with fields added since the last commit.
+///
+/// Groups, their order and their identity come from the manifest's effective
+/// definitions (authoritative definitions, or the refs-only transitional
+/// fallback). Dropped fields disappear from the members.
+fn groups_from_definitions(manifest: &Manifest, pack_size: usize) -> Result<Vec<PlannedGroup>> {
+    groups_from_definitions_with(manifest, pack_size, &[])
+}
+
+/// Like [`groups_from_definitions`], but `extra_top_level_field_ids` count as
+/// part of the schema. Writers use this to reserve the group a new column will
+/// land in before the field is committed.
+fn groups_from_definitions_with(
     manifest: &Manifest,
     pack_size: usize,
     extra_top_level_field_ids: &[i32],
-) -> Result<Vec<Vec<i32>>> {
+) -> Result<Vec<PlannedGroup>> {
     let mut schema_ids = top_level_field_ids(&manifest.schema);
     schema_ids.extend(extra_top_level_field_ids.iter().copied());
     let mut covered: HashSet<i32> = HashSet::new();
-    let mut groups: Vec<Vec<i32>> = Vec::new();
+    let definitions = manifest.effective_column_groups()?;
+    let mut groups: Vec<PlannedGroup> = Vec::with_capacity(definitions.len());
 
-    for reference in &manifest.column_manifests {
-        let mut fields = Vec::with_capacity(reference.field_ids.len());
-        for field in &reference.field_ids {
+    for definition in definitions {
+        let mut fields = Vec::with_capacity(definition.field_ids.len());
+        for field in &definition.field_ids {
             // A dropped field disappears from the schema; its remaining data
             // files stay in the root until a rewrite removes them.
             if !schema_ids.contains(field) {
@@ -1294,37 +1450,26 @@ fn groups_from_refs_with(
             fields.push(*field);
         }
         if !fields.is_empty() {
-            groups.push(fields);
+            groups.push(PlannedGroup {
+                fields,
+                definition: Some(definition),
+            });
         }
     }
 
-    // Named groups are matched by the business key stored in their fields'
-    // metadata. A group whose fields disagree, or that predates the metadata,
-    // stays anonymous and can only be grown by the legacy width packing.
+    // Named groups are addressed by the business key of their definition. New
+    // fields carry the key they were added under in their metadata; a key that
+    // matches a definition joins that group, any other key opens a new group
+    // whose definition the split derives from the metadata.
     let mut keyed_groups: HashMap<(String, String), usize> = HashMap::new();
     for (index, group) in groups.iter().enumerate() {
-        let mut key: Option<(String, String)> = None;
-        let mut consistent = true;
-        for field_id in group {
-            let Some(field) = manifest.schema.field_by_id(*field_id) else {
-                consistent = false;
-                break;
-            };
-            let Some(field_key) = field_column_group(field) else {
-                consistent = false;
-                break;
-            };
-            match &key {
-                Some(existing) if existing != &field_key => {
-                    consistent = false;
-                    break;
-                }
-                None => key = Some(field_key),
-                _ => {}
-            }
-        }
-        if consistent && let Some(key) = key {
-            keyed_groups.insert(key, index);
+        if let Some(definition) = &group.definition
+            && !definition.is_anonymous()
+        {
+            keyed_groups.insert(
+                (definition.name.clone(), definition.version.clone()),
+                index,
+            );
         }
     }
 
@@ -1346,10 +1491,10 @@ fn groups_from_refs_with(
         {
             Some(key) => {
                 if let Some(index) = keyed_groups.get(&key).copied() {
-                    groups[index].push(field_id);
+                    groups[index].fields.push(field_id);
                 } else {
                     let index = groups.len();
-                    groups.push(vec![field_id]);
+                    groups.push(PlannedGroup::new(vec![field_id]));
                     keyed_groups.insert(key, index);
                 }
             }
@@ -1359,18 +1504,18 @@ fn groups_from_refs_with(
     if keyed_groups.is_empty() {
         // Legacy tables without business groups keep filling anonymous groups
         // with room, preserving the existing width behavior.
-        pack_fields_into_groups(&mut groups, &unkeyed, pack_size);
+        pack_fields_into_planned_groups(&mut groups, &unkeyed, pack_size);
     } else {
         // Once business groups exist, an unkeyed column must not land in one
         // of them by accident. Give it fresh anonymous groups instead.
         for chunk in unkeyed.chunks(pack_size) {
             if !chunk.is_empty() {
-                groups.push(chunk.to_vec());
+                groups.push(PlannedGroup::new(chunk.to_vec()));
             }
         }
     }
-    groups.retain(|group| !group.is_empty());
-    groups.sort_by_key(|group| min_field_id(group).unwrap_or(u32::MAX));
+    groups.retain(|group| !group.fields.is_empty());
+    groups.sort_by_key(|group| min_field_id(&group.fields).unwrap_or(u32::MAX));
     Ok(groups)
 }
 
@@ -2291,5 +2436,118 @@ mod tests {
         assert_eq!(decoded.column_groups[0].name, "wide");
         assert_eq!(decoded.column_groups[0].version, "v2");
         assert_eq!(decoded.max_column_group_id, Some(0));
+    }
+
+    #[test]
+    fn column_manifest_group_id_need_not_match_smallest_field() {
+        // The group id is an opaque identity assigned by the writer: zero is
+        // valid and it need not be the smallest member (WP3 allocator).
+        let group = ColumnManifest {
+            group_id: 7,
+            field_ids: vec![0, 1],
+            fragments: Vec::new(),
+            fields: Vec::new(),
+            indices: Vec::new(),
+        };
+        group.validate().unwrap();
+        let proto: pb::ColumnManifest = (&group).into();
+        assert_eq!(ColumnManifest::try_from(proto).unwrap(), group);
+    }
+
+    #[test]
+    fn split_carries_definition_identity_members_and_base() {
+        // Definitions are authoritative for identity, name/version and data
+        // base: the schema metadata disagrees with the definition, and group 5
+        // has no data file in this split so its registered base must survive.
+        let mut manifest = manifest(3, vec![fragment(0, vec![file("ab.lance", &[0, 1])])]);
+        for field in manifest.schema.fields.iter_mut().take(2) {
+            field
+                .metadata
+                .insert(COLUMN_GROUP_NAME_KEY.to_string(), "legacy".to_string());
+            field
+                .metadata
+                .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v0".to_string());
+        }
+        let mut remote = ColumnGroupDefinition::anonymous(5, vec![2]);
+        remote.base_id = Some(7);
+        manifest.column_groups = vec![
+            ColumnGroupDefinition::named(4, "price", "v1", vec![0, 1]),
+            remote,
+        ];
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 4,
+                field_ids: vec![0, 1],
+                manifest_path: "_column_manifests/old4.manifest".to_string(),
+                base_id: None,
+                manifest_size: Some(1),
+                has_indices: Some(false),
+            },
+            ColumnManifestRef {
+                group_id: 5,
+                field_ids: vec![2],
+                manifest_path: "_column_manifests/old5.manifest".to_string(),
+                base_id: Some(7),
+                manifest_size: Some(1),
+                has_indices: Some(false),
+            },
+        ];
+        manifest.max_column_group_id = Some(7);
+
+        let split = manifest.split_for_storage(8).unwrap().unwrap();
+        let definition4 = split
+            .root
+            .column_groups
+            .iter()
+            .find(|definition| definition.group_id == 4)
+            .expect("carried definition 4");
+        assert_eq!(
+            (definition4.name.as_str(), definition4.version.as_str()),
+            ("price", "v1")
+        );
+        assert_eq!(definition4.field_ids, vec![0, 1]);
+        let definition5 = split
+            .root
+            .column_groups
+            .iter()
+            .find(|definition| definition.group_id == 5)
+            .expect("carried definition 5");
+        assert_eq!(definition5.base_id, Some(7));
+        assert_eq!(definition5.field_ids, vec![2]);
+        let reference5 = split
+            .root
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == 5)
+            .expect("reference 5");
+        assert_eq!(reference5.base_id, Some(7));
+        assert_eq!(reference5.field_ids, vec![2]);
+        assert_eq!(split.root.max_column_group_id, Some(7));
+        validate_column_group_state(&split.root).unwrap();
+    }
+
+    #[test]
+    fn projected_assembly_validates_objects_against_definitions() {
+        let manifest = manifest(
+            3,
+            vec![fragment(
+                0,
+                vec![file("ab.lance", &[0, 1]), file("c.lance", &[2])],
+            )],
+        );
+        let split = manifest.split_for_storage(2).unwrap().unwrap();
+        let mut groups = split.groups;
+        groups[1].field_ids = vec![2, 0];
+        let wanted: HashSet<i32> = [2].into_iter().collect();
+        let error = split
+            .root
+            .assemble_projected(&groups, &wanted)
+            .unwrap_err();
+        assert!(error.to_string().contains("field ids do not match"), "{error}");
+
+        groups[1].field_ids = vec![2];
+        let partial = split.root.assemble_projected(&groups, &wanted).unwrap();
+        assert_eq!(partial.fragments[0].files.len(), 1);
+        assert_eq!(partial.fragments[0].files[0].path, "c.lance");
     }
 }

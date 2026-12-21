@@ -1562,7 +1562,13 @@ impl TryFrom<pb::Manifest> for Manifest {
         // assembly.
         if !shard_schema {
             super::column_group::validate_definitions_against_schema(&schema, &column_groups)?;
-            super::column_manifest::validate_refs(&schema, &column_manifests)?;
+            if column_groups.is_empty() {
+                // TODO(column-group B): transitional refs-only validation;
+                // remove with the temporary ref fields in WP2b-3.
+                super::column_manifest::validate_refs(&schema, &column_manifests)?;
+            } else {
+                super::column_manifest::validate_ref_pointers(&column_manifests)?;
+            }
         }
 
         Ok(Self {

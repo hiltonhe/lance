@@ -51,15 +51,28 @@ pub(super) async fn append_group_indices(
     {
         return Ok(());
     }
+    // Resolve each group's data base from its authoritative definition; the
+    // temporary ref field is not a base authority.
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
     let storage = state.to_storage();
     for reference in &manifest.column_manifests {
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
+        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group {} has no definition to resolve its data base",
+                reference.group_id
+            ))
+        })?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
-            base_id: reference.base_id,
+            base_id,
         };
         let cached = state
             .metadata_cache
@@ -70,7 +83,7 @@ pub(super) async fn append_group_indices(
             group
         } else {
             let (store, path) = storage
-                .group_manifest_location(&manifest.base_paths, reference)
+                .group_manifest_location(manifest, reference)
                 .await?;
             let group = Arc::new(
                 read_column_manifest_checked(

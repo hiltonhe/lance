@@ -4730,10 +4730,10 @@ impl DatasetTakeRows for Dataset {
 pub(crate) async fn group_manifest_location(
     object_store: &ObjectStore,
     base: &Path,
-    base_paths: &HashMap<u32, lance_table::format::BasePath>,
+    manifest: &Manifest,
     reference: &lance_table::format::ColumnManifestRef,
 ) -> Result<(Arc<ObjectStore>, Path)> {
-    lance_table_runtime::group_manifest_location(object_store, base, base_paths, reference).await
+    lance_table_runtime::group_manifest_location(object_store, base, manifest, reference).await
 }
 
 #[cfg(test)]
