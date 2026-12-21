@@ -1536,11 +1536,14 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
             path: "opaque.bin".into(),
             size_bytes: 41,
             file_metadata_size_bytes: None,
+            digest: None,
         }]),
         clustering_id: None,
         metadata: HashMap::from([("writer".to_string(), "example".to_string())]),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 
@@ -2541,6 +2544,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
                 path: "index.idx".into(),
                 size_bytes: 1,
                 file_metadata_size_bytes: None,
+                digest: None,
             }],
             base: None,
             created_at: None,

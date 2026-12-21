@@ -6209,6 +6209,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let mut prefilter = DatasetPreFilter::new(dataset, &[index], None);
         if let Some(mask) = mask {
@@ -6385,6 +6387,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let new_segment = IndexMetadata {
             uuid: Uuid::new_v4(),
@@ -6402,6 +6406,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         assert!(
             !appended_fragments.is_empty(),
@@ -6655,6 +6661,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         fn key<'a>(
             segment: &'a IndexMetadata,
@@ -8547,6 +8555,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

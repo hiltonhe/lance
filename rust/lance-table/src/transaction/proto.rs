@@ -495,8 +495,7 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
                             path: f.path.clone(),
                             size_bytes: f.size_bytes,
                             file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
-                            // TODO(column-group layout): keep `f.digest` once
-                            // `IndexFile` carries a content digest.
+                            digest: f.digest.clone(),
                         })
                         .collect(),
                 )
@@ -833,9 +832,7 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                             file_metadata_size_bytes: f
                                 .file_metadata_size_bytes
                                 .map_or(0, NonZero::get),
-                            // TODO(column-group layout): emit the file digest
-                            // once `IndexFile` carries it.
-                            digest: None,
+                            digest: f.digest.clone(),
                         })
                         .collect()
                 })
@@ -1255,17 +1252,24 @@ mod tests {
                     path: "index.idx".to_string(),
                     size_bytes: 4_096,
                     file_metadata_size_bytes: NonZero::new(256),
+                    digest: Some(vec![0x5A; crate::format::CONTENT_DIGEST_LEN]),
                 },
                 IndexFile {
                     path: "auxiliary.idx".to_string(),
                     size_bytes: 1_024,
                     file_metadata_size_bytes: None,
+                    digest: None,
                 },
             ]),
             new_minor_version: Some(2),
         };
 
         let message = pb::transaction::rewrite::RewrittenIndex::from(&rewritten_index);
+        assert_eq!(
+            message.new_index_files[0].digest,
+            Some(vec![0x5A; crate::format::CONTENT_DIGEST_LEN])
+        );
+        assert_eq!(message.new_index_files[1].digest, None);
         assert_eq!(RewrittenIndex::try_from(&message).unwrap(), rewritten_index);
     }
 

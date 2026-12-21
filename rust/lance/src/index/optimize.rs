@@ -1371,6 +1371,8 @@ async fn train_model_segment(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     })
 }
 
@@ -1883,6 +1885,8 @@ async fn merge_vector_segments(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     merged.minor_version = merged_minor_version(&inputs);
     Ok(merged)

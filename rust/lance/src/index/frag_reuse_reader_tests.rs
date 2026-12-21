@@ -2134,6 +2134,8 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     });
     persist_fixture(&mut dataset, indices).await;
 
@@ -3976,6 +3978,8 @@ async fn install_history(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     indices.push(fri.clone());
     Arc::make_mut(&mut dataset.manifest).fragments = live.into();

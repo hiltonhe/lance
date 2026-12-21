@@ -261,6 +261,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             IndexMetadata {
                 created_at: curr_index_meta.created_at,
                 clustering_id: curr_index_meta.clustering_id,
+                column_group_id: curr_index_meta.column_group_id,
                 metadata: curr_index_meta.metadata.clone(),
                 ..rebuilt
             }
@@ -281,6 +282,11 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
             minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+            // A remap rewrites the segment under a new UUID and inherits its
+            // column-group owner; the new content digest is computed by the
+            // write path.
+            column_group_id: curr_index_meta.column_group_id,
+            content_digest: None,
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -301,6 +307,8 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: Default::default(),
             minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+            column_group_id: curr_index_meta.column_group_id,
+            content_digest: None,
         },
     };
 
@@ -1018,6 +1026,8 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -1035,6 +1045,8 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         },
     };
     new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);

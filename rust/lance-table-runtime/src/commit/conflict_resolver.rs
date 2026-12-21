@@ -267,7 +267,12 @@ fn is_ordered_subsequence(sub: &[FragReuseVersion], sup: &[FragReuseVersion]) ->
 }
 
 /// Whether two segments describe the same logical index: the same keyed and
-/// covering fields and the same index type.
+/// covering fields, the same column-group owner and base, and the same index
+/// type.
+///
+/// A group-owned logical index keeps every segment under one owner and on one
+/// base; root/global segments (`column_group_id == None`) may live on
+/// different bases.
 fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
     let type_url = |index: &IndexMetadata| {
         index
@@ -275,7 +280,7 @@ fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
             .as_ref()
             .map(|details| details.type_url.clone())
     };
-    a.declares_same_fields(b) && type_url(a) == type_url(b)
+    a.same_owner_and_base(b) && a.declares_same_fields(b) && type_url(a) == type_url(b)
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a

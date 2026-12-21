@@ -5156,6 +5156,8 @@ pub async fn build_legacy_v1_segment(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 

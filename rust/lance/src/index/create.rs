@@ -1302,6 +1302,8 @@ impl<'a> CreateIndexBuilder<'a> {
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             };
             metadata.minor_version = written_minor_version(&metadata);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
@@ -1379,6 +1381,8 @@ impl<'a> CreateIndexBuilder<'a> {
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             };
             segment.minor_version = written_minor_version(&segment);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;

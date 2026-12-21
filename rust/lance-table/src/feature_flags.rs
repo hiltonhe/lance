@@ -3196,6 +3196,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 2,
+            column_group_id: None,
+            content_digest: None,
         };
         let mut manifest = empty_manifest();
         let mut indices = [segment()];

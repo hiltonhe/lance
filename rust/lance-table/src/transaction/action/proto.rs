@@ -345,6 +345,7 @@ mod tests {
                         path: "index.idx".into(),
                         size_bytes: 512,
                         file_metadata_size_bytes: std::num::NonZero::new(128),
+                        digest: None,
                     }],
                     base: Some(Ref::Local(1)),
                     created_at: DateTime::from_timestamp_millis(1_700_000_000_000),

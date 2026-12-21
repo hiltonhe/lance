@@ -399,6 +399,8 @@ async fn test_describe_indices_tolerates_missing_index_details() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let desc = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
@@ -446,6 +448,8 @@ async fn test_describe_indices_fragment_coverage_unions_segments() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     // Query-time fragment reuse can make two segment masks overlap. Union
@@ -505,6 +509,8 @@ async fn test_describe_indices_derives_type_from_url_without_plugin() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let desc = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
@@ -548,6 +554,8 @@ async fn test_describe_indices_unknown_type_empty_bitmap_has_unknown_coverage() 
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let description = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
@@ -583,6 +591,8 @@ async fn test_describe_indices_empty_vector_bitmap_has_known_zero_coverage() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let expected_bitmap_size =
         u64::try_from(metadata.fragment_bitmap_serialized_size().unwrap()).unwrap();
@@ -2002,6 +2012,8 @@ async fn test_index_scan_statistics_fragment_union_and_overlay_slots() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let segments = vec![segment(&[0, 1, 99]), segment(&[1])];
     dataset.delete("id = 9").await.unwrap();
@@ -2783,6 +2795,8 @@ async fn test_index_scan_statistics_partial_configuration_and_open_failure() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let first = vector_segment("mixed", DistanceType::L2, Some(512));
     let second = vector_segment("mixed", DistanceType::Cosine, Some(1024));
@@ -2795,6 +2809,7 @@ async fn test_index_scan_statistics_partial_configuration_and_open_failure() {
         path: INDEX_FILE_NAME.into(),
         size_bytes: 123,
         file_metadata_size_bytes: None,
+        digest: None,
     }]);
     persist_fixture(&mut dataset, vec![first, second, legacy, broken]).await;
 
@@ -2918,6 +2933,7 @@ async fn test_index_scan_statistics_json_target_metadata() {
             path: "zonemap.lance".into(),
             size_bytes: 123,
             file_metadata_size_bytes: None,
+            digest: None,
         }]),
         ..prototype.clone()
     };
@@ -3404,6 +3420,7 @@ async fn test_index_scan_statistics_unsupported_scalar_version() {
                 path: "invert.lance".into(),
                 size_bytes,
                 file_metadata_size_bytes: None,
+                digest: None,
             }]),
             ..prototype.clone()
         };

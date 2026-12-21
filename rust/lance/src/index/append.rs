@@ -94,6 +94,8 @@ impl IndexMergeResults<'_> {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let generation = self
             .copied_minor_version
@@ -3150,6 +3152,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let frag_reuse_index = CompactFragReuseIndex::from_row_id_maps(
             Uuid::new_v4(),

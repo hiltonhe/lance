@@ -371,6 +371,7 @@ impl IndexSegment {
                         path,
                         size_bytes,
                         file_metadata_size_bytes: Some(meta_size),
+                        digest: None,
                     })
                     .collect()
             })
@@ -391,6 +392,8 @@ impl IndexSegment {
             metadata: self.metadata,
             local_fragment_aliases: Default::default(),
             minor_version: self.minor_version,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 }
@@ -800,6 +803,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let segment = metadata.into_index_segment().unwrap();
@@ -860,6 +865,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let segment = metadata.into_index_segment().unwrap();

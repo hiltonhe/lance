@@ -3364,6 +3364,8 @@ async fn test_create_index_commits_independent_covering_fields(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let transaction = Transaction::new(
@@ -3440,6 +3442,8 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     dataset
         .apply_commit(
@@ -3622,6 +3626,8 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let uuid = index.uuid;
 
@@ -3904,6 +3910,8 @@ mod composite {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         dataset
             .apply_commit(

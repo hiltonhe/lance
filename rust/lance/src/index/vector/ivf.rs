@@ -1349,6 +1349,7 @@ async fn optimize_ivf_pq_indices(
             path: INDEX_FILE_NAME.to_string(),
             size_bytes,
             file_metadata_size_bytes: None,
+            digest: None,
         },
     ))
 }
@@ -2622,6 +2623,7 @@ pub(crate) async fn remap_index_file(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes,
         file_metadata_size_bytes: None,
+        digest: None,
     })
 }
 
@@ -2691,6 +2693,7 @@ async fn write_ivf_pq_file(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes,
         file_metadata_size_bytes: None,
+        digest: None,
     })
 }
 
@@ -3172,6 +3175,7 @@ async fn write_root_vector_index_from_auxiliary(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes: result.summary().size_bytes,
         file_metadata_size_bytes: Some(result.metadata_size_bytes()),
+        digest: None,
     })
 }
 
@@ -6897,6 +6901,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         // We need to commit this index to the dataset so that it can be found
@@ -6941,6 +6947,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let prefilter = Arc::new(DatasetPreFilter::new(dataset.clone(), &[index_meta], None));
@@ -7005,6 +7013,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         // We need to commit this new index to the dataset so it can be found

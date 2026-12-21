@@ -192,6 +192,8 @@ pub(super) async fn build_index_metadata_from_segments(
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
         .validate_covering_fields()?;
         if !segment.declares_same_fields(expected) {
@@ -285,6 +287,8 @@ pub(super) async fn build_index_metadata_from_segments(
             metadata,
             local_fragment_aliases: Default::default(),
             minor_version,
+            column_group_id: None,
+            content_digest: None,
         })
     }))
     .buffered(dataset.table_state.object_store.io_parallelism())
@@ -2559,6 +2563,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

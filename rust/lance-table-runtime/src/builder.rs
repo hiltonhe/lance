@@ -1283,6 +1283,8 @@ mod tests {
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         write_manifest_file_to_path(
             &store,

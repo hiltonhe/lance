@@ -2236,11 +2236,13 @@ async fn merge_partitions(
             path: INDEX_AUXILIARY_FILE_NAME.to_string(),
             size_bytes: storage_result.summary().size_bytes,
             file_metadata_size_bytes: Some(storage_result.metadata_size_bytes()),
+            digest: None,
         },
         IndexFile {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: index_result.summary().size_bytes,
             file_metadata_size_bytes: Some(index_result.metadata_size_bytes()),
+            digest: None,
         },
     ])
 }

@@ -718,6 +718,8 @@ mod tests {
             ]),
             local_fragment_aliases: BTreeMap::from([(1, 11), (2, 22)]),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         ColumnManifest {
             group_id: 1,

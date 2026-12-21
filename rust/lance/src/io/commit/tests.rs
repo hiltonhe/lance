@@ -3320,6 +3320,8 @@ fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMet
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 
@@ -3370,6 +3372,8 @@ fn test_frag_reuse_rewrite_own_commit_comparison_uses_durable_form() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let transaction = Transaction::new(
         42,

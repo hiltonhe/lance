@@ -141,6 +141,9 @@ impl AddIndexSegment {
     /// come with no `fields` to key on.
     pub fn try_new_unchecked(mut parts: AddIndexSegmentParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AddIndexSegment.name")?;
+        for file in &parts.files {
+            file.validate_digest(&parts.name)?;
+        }
         if parts.covered_fragments.is_none() && parts.name != MEM_WAL_INDEX_NAME {
             return Err(Error::invalid_input(format!(
                 "AddIndexSegment for index '{}' leaves covered_fragments unset; only the system \
@@ -231,6 +234,8 @@ impl AddIndexSegment {
             created_at: self.parts.created_at,
             base_id,
             files: (!self.parts.files.is_empty()).then(|| self.parts.files.clone()),
+            column_group_id: None,
+            content_digest: None,
             clustering_id: self
                 .parts
                 .clustering_id
@@ -244,6 +249,11 @@ impl AddIndexSegment {
         // fields, and distinct references resolve to distinct fields.
         metadata
             .validate_covering_fields()
+            .map_err(ApplyError::Internal)?;
+        // File digests were checked when the action was constructed; this
+        // keeps the apply path from losing or bypassing that check.
+        metadata
+            .validate_content_digests()
             .map_err(ApplyError::Internal)?;
         state.check_index_beside_tagged_history("AddIndexSegment", &metadata)?;
 
@@ -470,9 +480,7 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                     path: file.path.clone(),
                     size_bytes: file.size_bytes,
                     file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
-                    // TODO(column-group layout): emit the file digest once
-                    // `IndexFile` carries it.
-                    digest: None,
+                    digest: file.digest.clone(),
                 })
                 .collect(),
             data_unchanged: !value.parts.data_change,
@@ -485,8 +493,10 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
             clustering_id: value.parts.clustering_id.map(Into::into),
             metadata: value.parts.metadata.as_ref().clone(),
-            // TODO(column-group layout): emit the group owner once
-            // `AddIndexSegment` carries `column_group`.
+            // TODO(column-group layout): `AddIndexSegmentParts` has no owner
+            // field yet; group ownership lands in WP3. Until then `try_from`
+            // refuses a message that sets `column_group`, so this stays `None`
+            // and never drops an owner.
             column_group: None,
         }
     }
@@ -496,10 +506,17 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
-        // TODO(column-group layout): resolve and store `message.column_group`
-        // once `AddIndexSegment` carries group ownership. Until then the field
-        // is ignored, so legacy actions are unchanged; a writer must not send
-        // it before this layer is extended.
+        // Group ownership is not modeled by this action yet. Refuse it rather
+        // than dropping it: a segment whose owner is silently lost would land
+        // in the root index section.
+        if message.column_group.is_some() {
+            return Err(Error::not_supported(format!(
+                "AddIndexSegment.column_group is not supported yet for index '{}'; \
+                 column-group ownership is wired into AddIndexSegment in WP3, and \
+                 dropping the group owner is refused",
+                message.name
+            )));
+        }
         let created_at = message
             .created_at
             .map(|millis| {
@@ -546,9 +563,8 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
                 .map(|file| IndexFile {
                     path: file.path,
                     size_bytes: file.size_bytes,
-                    // TODO(column-group layout): keep `file.digest` once
-                    // `IndexFile` carries a content digest.
                     file_metadata_size_bytes: NonZero::new(file.file_metadata_size_bytes),
+                    digest: file.digest,
                 })
                 .collect(),
             base: message.base.map(Ref::try_from).transpose()?,
@@ -573,7 +589,26 @@ impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
                 metadata.uuid
             )));
         }
+        // Refuse to drop column-group ownership or the segment digest, which
+        // this action does not carry yet. WP3 adds `AddIndexSegment.column_group`
+        // and computes `content_digest` at apply; until then the conversion is
+        // lossless only for legacy/global segments without a content digest.
+        if metadata.column_group_id.is_some() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} is owned by column group {:?}, which AddIndexSegment cannot \
+                 carry yet; dropping the group owner is refused",
+                metadata.uuid, metadata.column_group_id
+            )));
+        }
+        if metadata.content_digest.is_some() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} records a content_digest, which AddIndexSegment does not carry \
+                 yet; dropping the digest is refused",
+                metadata.uuid
+            )));
+        }
         metadata.validate_covering_fields()?;
+        metadata.validate_content_digests()?;
         let fields = metadata
             .keyed_fields()
             .iter()
@@ -695,6 +730,7 @@ mod tests {
                 path: "index.idx".into(),
                 size_bytes: 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             }],
             ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
         })
@@ -725,6 +761,154 @@ mod tests {
             clustering_id.is_some() || has_metadata
         );
         assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+    }
+
+    /// Column-group ownership is not modeled by this action yet, so a wire
+    /// message naming an owner is refused rather than silently landing in the
+    /// root index section without one.
+    #[test]
+    fn test_add_index_segment_column_group_is_rejected() {
+        let base =
+            pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]));
+        assert!(base.column_group.is_none());
+
+        for kind in [
+            pb_actions::r#ref::Kind::Committed(3),
+            pb_actions::r#ref::Kind::Local(0),
+        ] {
+            let message = pb_actions::AddIndexSegment {
+                column_group: Some(pb_actions::Ref { kind: Some(kind) }),
+                ..pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]))
+            };
+            let error = AddIndexSegment::try_from(message).unwrap_err();
+
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("AddIndexSegment.column_group"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("not supported"), "{error}");
+            assert!(error.to_string().contains("WP3"), "{error}");
+        }
+    }
+
+    /// Per-file digests now survive the action wire and apply. The segment
+    /// digest is still absent because this action does not carry one yet.
+    #[test]
+    fn test_add_index_segment_preserves_file_digests() {
+        let file = |digest: Option<Vec<u8>>| IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 1024,
+            file_metadata_size_bytes: None,
+            digest,
+        };
+        let digest = vec![0x5A; crate::format::CONTENT_DIGEST_LEN];
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![file(Some(digest.clone())), file(None)],
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        let message = pb_actions::AddIndexSegment::from(&action);
+        assert_eq!(message.files[0].digest, Some(digest.clone()));
+        assert_eq!(message.files[1].digest, None);
+        let decoded = AddIndexSegment::try_from(message).unwrap();
+        assert_eq!(decoded, action);
+        assert_eq!(decoded.parts().files[0].digest, Some(digest));
+
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::AddIndexSegment(decoded)],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].files, Some(action.parts().files.clone()));
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(indices[0].content_digest, None);
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::short(31)]
+    #[case::long(33)]
+    fn test_add_index_segment_rejects_malformed_file_digests(#[case] len: usize) {
+        let bad = IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 1024,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0xAB; len]),
+        };
+        let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![bad],
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("file 'index.idx' digest"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("{len} bytes")),
+            "{error}"
+        );
+
+        // The wire path reaches the same check when the action is constructed.
+        let message = pb_actions::AddIndexSegment {
+            files: vec![pb::IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 1024,
+                file_metadata_size_bytes: 0,
+                digest: Some(vec![0xAB; len]),
+            }],
+            ..pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]))
+        };
+        let error = AddIndexSegment::try_from(message).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("file 'index.idx' digest"),
+            "{error}"
+        );
+    }
+
+    /// Converting an `IndexMetadata` to this action must not drop ownership or
+    /// a segment digest. Per-file digests are carried by `files` and preserved.
+    #[test]
+    fn test_metadata_with_owner_or_digest_cannot_convert_to_add_index_segment() {
+        let mut owned = sample_index_metadata("by_a");
+        owned.column_group_id = Some(3);
+        let error = AddIndexSegment::from_metadata_unchecked(&owned).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("column group Some(3)"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("dropping the group owner is refused"),
+            "{error}"
+        );
+
+        let mut digested = sample_index_metadata("by_a");
+        digested.content_digest = Some(vec![0x11; crate::format::CONTENT_DIGEST_LEN]);
+        let error = AddIndexSegment::from_metadata_unchecked(&digested).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("content_digest"), "{error}");
+        assert!(
+            error.to_string().contains("dropping the digest is refused"),
+            "{error}"
+        );
+
+        let mut with_file_digest = sample_index_metadata("by_a");
+        with_file_digest.files = Some(vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0x22; crate::format::CONTENT_DIGEST_LEN]),
+        }]);
+        let action = AddIndexSegment::from_metadata_unchecked(&with_file_digest).unwrap();
+        assert_eq!(action.parts().files, with_file_digest.files.unwrap());
     }
 
     /// The stated minor version is recorded on a table that tracks minor

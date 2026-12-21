@@ -27,6 +27,13 @@ use lance_core::{Error, Result};
 // even if the postings contain physical addresses. It preserves segment metadata.
 const FTS_V4_INDEXED_FRAGMENTS: &str = "lance.fts.v4_indexed_fragments";
 
+/// Length in bytes of the BLAKE3-256 content digest an index segment or one of
+/// its files may record.
+///
+/// A present digest must have exactly this length; `None` marks legacy or
+/// imported data whose content identity was not recorded.
+pub const CONTENT_DIGEST_LEN: usize = 32;
+
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFile {
@@ -41,12 +48,43 @@ pub struct IndexFile {
     /// footer as authoritative. `None` also represents legacy (0.1) Lance files
     /// and index files that use another format.
     pub file_metadata_size_bytes: Option<NonZero<u64>>,
+    /// Digest of this file's raw bytes (BLAKE3-256, 32 bytes), when recorded.
+    ///
+    /// A column-group layout writer records it for every file it writes;
+    /// `None` marks a legacy or imported file whose content is not pinned.
+    pub digest: Option<Vec<u8>>,
 }
 
 impl DeepSizeOf for IndexFile {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.path.deep_size_of_children(context)
+        self.path.deep_size_of_children(context) + self.digest.deep_size_of_children(context)
     }
+}
+
+impl IndexFile {
+    /// Check the content digest this file records, if any.
+    ///
+    /// A present digest must be 32 bytes (BLAKE3-256). `None` is allowed for
+    /// legacy and imported files that carry no content identity.
+    pub fn validate_digest(&self, index_name: &str) -> Result<()> {
+        match &self.digest {
+            Some(digest) if digest.len() != CONTENT_DIGEST_LEN => {
+                Err(Error::invalid_input(content_digest_length_error(
+                    index_name,
+                    &format!("file '{}' digest", self.path),
+                    digest.len(),
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn content_digest_length_error(index_name: &str, subject: &str, len: usize) -> String {
+    format!(
+        "index '{index_name}' {subject} is {len} bytes; a content digest must be \
+         {CONTENT_DIGEST_LEN} bytes (BLAKE3-256)"
+    )
 }
 
 /// Index metadata
@@ -123,6 +161,23 @@ pub struct IndexMetadata {
     /// This is None if the file sizes are unknown. This happens for indices created
     /// before this field was added.
     pub files: Option<Vec<IndexFile>>,
+
+    /// The column group that owns this segment, or `None` for a root/global
+    /// segment.
+    ///
+    /// The owner is explicit and independent of [`Self::base_id`], which says
+    /// where the index files live. `Some(0)` is a valid group id, so presence
+    /// is carried by the `Option` rather than by the number. A group-owned
+    /// segment's keyed and covered fields all belong to that group.
+    pub column_group_id: Option<u32>,
+
+    /// Digest of this segment's files (BLAKE3-256, 32 bytes), when recorded.
+    ///
+    /// Covers the canonical, domain-separated encoding of the segment's file
+    /// entries sorted by path. `None` marks legacy or imported segments that
+    /// carry no content identity; a column-group layout writer records it for
+    /// every segment it writes or rebuilds.
+    pub content_digest: Option<Vec<u8>>,
 
     /// The clustering definition this segment was built under, by
     /// `Manifest::clustering` id. Changes to the same segment keep it; a
@@ -395,7 +450,10 @@ impl IndexMetadata {
     /// A relocation may materialize `files` when the previous entry did not
     /// record them. Everything else, including coverage and build version, must
     /// be unchanged; coverage validation must not treat such a move as a new
-    /// index build.
+    /// index build. Ownership and content digests are part of that comparison:
+    /// a relocation keeps `column_group_id` and `content_digest`. A digest-less
+    /// entry only relocates to another digest-less entry; requiring a digest
+    /// for new column-group writes is enforced by the write paths.
     pub fn is_relocated_from(&self, previous: &Self) -> bool {
         if self.uuid != previous.uuid || self.base_id == previous.base_id {
             return false;
@@ -406,6 +464,51 @@ impl IndexMetadata {
             expected.files = self.files.clone();
         }
         expected == *self
+    }
+
+    /// Whether a column group owns this segment.
+    ///
+    /// `None` is a root/global segment; `Some(g)` names the owning group, and
+    /// `Some(0)` is a valid group id.
+    pub fn is_group_owned(&self) -> bool {
+        self.column_group_id.is_some()
+    }
+
+    /// The column group that owns this segment, or `None` for a root/global
+    /// segment.
+    pub fn owner(&self) -> Option<u32> {
+        self.column_group_id
+    }
+
+    /// Whether `other` may be another segment of the same logical index under
+    /// the column-group ownership rule.
+    ///
+    /// A group-owned logical index keeps all of its segments on one base and
+    /// under one owner. Root/global segments (`column_group_id == None`) may
+    /// live on different bases, matching imported and global index behavior.
+    pub fn same_owner_and_base(&self, other: &Self) -> bool {
+        self.column_group_id == other.column_group_id
+            && (self.column_group_id.is_none() || self.base_id == other.base_id)
+    }
+
+    /// Check the optional content digests this segment records.
+    ///
+    /// A present `content_digest` or `files[*].digest` must be 32 bytes
+    /// (BLAKE3-256). `None` is allowed for legacy and imported segments.
+    pub fn validate_content_digests(&self) -> Result<()> {
+        if let Some(digest) = &self.content_digest {
+            if digest.len() != CONTENT_DIGEST_LEN {
+                return Err(Error::invalid_input(content_digest_length_error(
+                    &self.name,
+                    "content_digest",
+                    digest.len(),
+                )));
+            }
+        }
+        for file in self.files.iter().flatten() {
+            file.validate_digest(&self.name)?;
+        }
+        Ok(())
     }
 
     /// Returns the run-optimized serialized size of this fragment bitmap.
@@ -614,6 +717,8 @@ impl IndexMetadata {
     ///     created_at: None,
     ///     base_id: None,
     ///     files: None,
+    ///     column_group_id: None,
+    ///     content_digest: None,
     ///     clustering_id: None,
     ///     metadata: Default::default(),
     ///     local_fragment_aliases: Default::default(),
@@ -650,6 +755,8 @@ impl IndexMetadata {
     ///     created_at: None,
     ///     base_id: None,
     ///     files: None,
+    ///     column_group_id: None,
+    ///     content_digest: None,
     ///     clustering_id: None,
     ///     metadata: Default::default(),
     ///     local_fragment_aliases: Default::default(),
@@ -856,6 +963,7 @@ impl IndexMetadata {
                 suffix_layout_key_count(&self.fields, &self.covering_fields)
             }
         };
+        self.validate_content_digests()?;
         let mut proto = pb::IndexMetadata::from(self);
         if self.stores_fts_fragment_membership() {
             proto.metadata.insert(
@@ -877,6 +985,7 @@ impl IndexMetadata {
     /// entry back with the same keys and carried fields.
     pub(crate) fn to_transaction_proto(&self) -> Result<pb::IndexMetadata> {
         self.validate_covering_fields()?;
+        self.validate_content_digests()?;
         let mut proto = pb::IndexMetadata::from(self);
         proto.fields = [self.keyed_fields(), &self.covering_fields].concat();
         Ok(proto)
@@ -913,6 +1022,7 @@ impl DeepSizeOf for IndexMetadata {
                 .map(|fragment_bitmap| fragment_bitmap.serialized_size())
                 .unwrap_or(0)
             + self.files.deep_size_of_children(context)
+            + self.content_digest.deep_size_of_children(context)
             + self
                 .index_details
                 .as_ref()
@@ -966,17 +1076,11 @@ impl IndexMetadata {
                         path: f.path,
                         size_bytes: f.size_bytes,
                         file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
-                        // TODO(column-group layout): keep `f.digest` once
-                        // `IndexFile` carries a content digest.
+                        digest: f.digest,
                     })
                     .collect(),
             )
         };
-
-        // TODO(column-group layout): validate and store `proto.column_group_id`
-        // and `proto.content_digest` once ownership and digests are modeled.
-        // Until then both new fields are ignored so legacy segments are
-        // unchanged.
 
         let out_of_range = |ts: u64| {
             Error::corrupt_file_named(
@@ -1009,7 +1113,7 @@ impl IndexMetadata {
             )));
         }
 
-        Ok(Self {
+        let metadata = Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
             })??,
@@ -1023,11 +1127,38 @@ impl IndexMetadata {
             created_at,
             base_id: proto.base_id,
             files,
+            column_group_id: proto.column_group_id,
+            content_digest: proto.content_digest,
             clustering_id: proto.clustering_id,
             metadata: proto.metadata,
             local_fragment_aliases,
             minor_version: proto.minor_version.unwrap_or_default(),
-        })
+        };
+        // A persisted digest of the wrong length is corrupt data, not a caller
+        // mistake, so report it as a corrupt file rather than dropping it.
+        if let Some(digest) = &metadata.content_digest {
+            if digest.len() != CONTENT_DIGEST_LEN {
+                return Err(Error::corrupt_file_named(
+                    "index metadata",
+                    content_digest_length_error(&metadata.name, "content_digest", digest.len()),
+                ));
+            }
+        }
+        for file in metadata.files.iter().flatten() {
+            if let Some(digest) = &file.digest {
+                if digest.len() != CONTENT_DIGEST_LEN {
+                    return Err(Error::corrupt_file_named(
+                        "index metadata",
+                        content_digest_length_error(
+                            &metadata.name,
+                            &format!("file '{}' digest", file.path),
+                            digest.len(),
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(metadata)
     }
 }
 
@@ -1133,9 +1264,7 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
                         file_metadata_size_bytes: f
                             .file_metadata_size_bytes
                             .map_or(0, NonZero::get),
-                        // TODO(column-group layout): emit the file digest once
-                        // `IndexFile` carries it.
-                        digest: None,
+                        digest: f.digest.clone(),
                     })
                     .collect()
             })
@@ -1158,16 +1287,13 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             created_at: idx.created_at.map(|dt| dt.timestamp_millis() as u64),
             base_id: idx.base_id,
             files,
+            column_group_id: idx.column_group_id,
+            content_digest: idx.content_digest.clone(),
             local_fragment_aliases: idx.local_fragment_aliases.clone().into_iter().collect(),
             // No segment this build produces declares requirements, and
             // `from_manifest_proto` refuses one that does.
             index_feature_flags: 0,
             minor_version: (idx.minor_version != 0).then_some(idx.minor_version),
-            // TODO(column-group layout): emit `column_group_id` and
-            // `content_digest` once `IndexMetadata` carries ownership and
-            // digests.
-            column_group_id: None,
-            content_digest: None,
         }
     }
 }
@@ -1241,6 +1367,9 @@ pub async fn list_index_files_with_sizes(
             path: relative_path,
             size_bytes: meta.size,
             file_metadata_size_bytes: None,
+            // Listing a directory does not read file contents; a writer that
+            // computes file digests fills them where the bytes are written.
+            digest: None,
         });
     }
     Ok(files)
@@ -1374,6 +1503,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let proto = pb::IndexMetadata::from(&metadata);
@@ -1431,6 +1562,249 @@ mod tests {
         assert_eq!(recovered.created_at, metadata.created_at);
     }
 
+    /// Column-group ownership and content digests survive every conversion an
+    /// index entry takes: manifest, transaction file, stored shape and cache.
+    #[test]
+    fn test_column_group_owner_and_content_digests_roundtrip() {
+        let mut metadata = index_metadata_with(vec![7, 11], vec![11]);
+        metadata.column_group_id = Some(0);
+        metadata.content_digest = Some(vec![0xA5; CONTENT_DIGEST_LEN]);
+        metadata.files = Some(vec![
+            IndexFile {
+                path: "index.idx".to_string(),
+                size_bytes: 128,
+                file_metadata_size_bytes: NonZero::new(64),
+                digest: Some(vec![1; CONTENT_DIGEST_LEN]),
+            },
+            IndexFile {
+                path: "auxiliary.idx".to_string(),
+                size_bytes: 64,
+                file_metadata_size_bytes: None,
+                digest: None,
+            },
+        ]);
+
+        let proto = metadata
+            .to_manifest_proto(CoveringContract::Independent)
+            .unwrap();
+        assert_eq!(proto.column_group_id, Some(0));
+        assert_eq!(proto.content_digest, Some(vec![0xA5; CONTENT_DIGEST_LEN]));
+        assert_eq!(proto.files[0].digest, Some(vec![1; CONTENT_DIGEST_LEN]));
+        assert_eq!(proto.files[1].digest, None);
+
+        let decoded =
+            IndexMetadata::from_manifest_proto(proto, CoveringContract::Independent).unwrap();
+        assert_eq!(decoded.column_group_id, Some(0));
+        assert_eq!(decoded.content_digest, metadata.content_digest);
+        assert_eq!(decoded.files, metadata.files);
+        // The independent contract stores only the keyed fields in `fields`;
+        // the stored shape is what a reader sees back.
+        assert_eq!(
+            decoded,
+            metadata
+                .clone()
+                .into_stored_shape(CoveringContract::Independent)
+        );
+
+        let transaction_proto = metadata.to_transaction_proto().unwrap();
+        assert_eq!(transaction_proto.column_group_id, Some(0));
+        assert_eq!(transaction_proto.content_digest, metadata.content_digest);
+        assert_eq!(
+            IndexMetadata::from_transaction_proto(transaction_proto).unwrap(),
+            metadata
+        );
+
+        assert_eq!(
+            metadata
+                .clone()
+                .into_stored_shape(CoveringContract::Independent),
+            decoded
+        );
+        assert_eq!(
+            IndexMetadata::try_from(pb::IndexMetadata::from(&metadata)).unwrap(),
+            metadata
+        );
+    }
+
+    /// Absent ownership and digests must not add wire fields, so entries written
+    /// before the column-group layout keep their exact encoding.
+    #[test]
+    fn test_absent_owner_and_digests_do_not_emit_wire_fields() {
+        let legacy = index_metadata_with(vec![0], vec![]);
+        let proto = pb::IndexMetadata::from(&legacy);
+        assert_eq!(proto.column_group_id, None);
+        assert_eq!(proto.content_digest, None);
+        assert!(proto.files.is_empty());
+
+        let mut with_file = legacy.clone();
+        with_file.files = Some(vec![IndexFile {
+            path: "index.idx".to_string(),
+            size_bytes: 8,
+            file_metadata_size_bytes: None,
+            digest: None,
+        }]);
+        let proto = pb::IndexMetadata::from(&with_file);
+        assert_eq!(proto.files.len(), 1);
+        assert_eq!(proto.files[0].digest, None);
+
+        // Decoding a legacy encoding and writing it again adds no new fields.
+        let encoded = proto.encode_to_vec();
+        let decoded = pb::IndexMetadata::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.column_group_id, None);
+        assert_eq!(decoded.content_digest, None);
+        assert_eq!(decoded.files[0].digest, None);
+        let reencoded = pb::IndexMetadata::from(&IndexMetadata::try_from(decoded).unwrap());
+        assert_eq!(reencoded.column_group_id, None);
+        assert_eq!(reencoded.content_digest, None);
+        assert_eq!(reencoded.files[0].digest, None);
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::one_byte(1)]
+    #[case::short(31)]
+    #[case::long(33)]
+    fn test_invalid_content_digest_lengths_are_rejected(#[case] len: usize) {
+        // A segment digest of any length but 32 is rejected by writers ...
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.content_digest = Some(vec![0xAB; len]);
+        let err = metadata.validate_content_digests().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("content_digest"), "got: {err}");
+        assert!(
+            err.to_string().contains(&format!("{len} bytes")),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("32"), "got: {err}");
+        for err in [
+            metadata
+                .to_manifest_proto(CoveringContract::Suffix)
+                .expect_err("a bad digest must not be written to a manifest"),
+            metadata
+                .to_transaction_proto()
+                .expect_err("a bad digest must not be written to a transaction"),
+        ] {
+            assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+            assert!(err.to_string().contains("content_digest"), "got: {err}");
+        }
+
+        // ... and by readers, as corrupt persisted data.
+        for err in [
+            IndexMetadata::try_from(pb::IndexMetadata::from(&metadata))
+                .expect_err("a bad persisted digest must be rejected"),
+            IndexMetadata::from_manifest_proto(
+                pb::IndexMetadata::from(&metadata),
+                CoveringContract::Suffix,
+            )
+            .expect_err("a bad persisted digest must be rejected"),
+        ] {
+            assert!(matches!(err, Error::CorruptFile { .. }), "got: {err:?}");
+            assert!(err.to_string().contains("content_digest"), "got: {err}");
+            assert!(
+                err.to_string().contains(&format!("{len} bytes")),
+                "got: {err}"
+            );
+        }
+
+        // Per-file digests follow the same rule.
+        let mut with_file = index_metadata_with(vec![0], vec![]);
+        with_file.files = Some(vec![IndexFile {
+            path: "index.idx".to_string(),
+            size_bytes: 8,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0xCD; len]),
+        }]);
+        let err = with_file.validate_content_digests().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("file 'index.idx' digest"),
+            "got: {err}"
+        );
+        assert!(
+            err.to_string().contains(&format!("{len} bytes")),
+            "got: {err}"
+        );
+        let err = IndexMetadata::try_from(pb::IndexMetadata::from(&with_file)).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("file 'index.idx' digest"),
+            "got: {err}"
+        );
+        let err = with_file
+            .to_manifest_proto(CoveringContract::Suffix)
+            .expect_err("a bad file digest must not be written");
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("file 'index.idx' digest"),
+            "got: {err}"
+        );
+    }
+
+    /// Legacy and imported entries carry no digest. `None` must stay valid so
+    /// every existing manifest and imported segment still decodes.
+    #[test]
+    fn test_absent_content_digests_are_valid_legacy_entries() {
+        let legacy = index_metadata_with(vec![0], vec![]);
+        legacy.validate_content_digests().unwrap();
+        IndexMetadata::try_from(pb::IndexMetadata::from(&legacy)).unwrap();
+
+        let mut legacy_files = legacy.clone();
+        legacy_files.files = Some(vec![
+            IndexFile {
+                path: "index.idx".to_string(),
+                size_bytes: 8,
+                file_metadata_size_bytes: None,
+                digest: None,
+            },
+            IndexFile {
+                path: "auxiliary.idx".to_string(),
+                size_bytes: 16,
+                file_metadata_size_bytes: NonZero::new(4),
+                digest: None,
+            },
+        ]);
+        legacy_files.validate_content_digests().unwrap();
+        IndexMetadata::try_from(pb::IndexMetadata::from(&legacy_files)).unwrap();
+    }
+
+    #[test]
+    fn test_group_ownership_helpers() {
+        let root = index_metadata_with(vec![0], vec![]);
+        assert!(!root.is_group_owned());
+        assert_eq!(root.owner(), None);
+
+        let mut group_zero = root.clone();
+        group_zero.column_group_id = Some(0);
+        assert!(group_zero.is_group_owned());
+        assert_eq!(group_zero.owner(), Some(0));
+        assert_eq!(group_zero.column_group_id, Some(0));
+
+        let mut group_seven = root.clone();
+        group_seven.column_group_id = Some(7);
+        group_seven.base_id = Some(2);
+        assert!(group_seven.is_group_owned());
+        assert_eq!(group_seven.owner(), Some(7));
+
+        // Root/global segments may sit on different bases; group-owned ones
+        // must agree on owner and base.
+        let mut root_on_base = root.clone();
+        root_on_base.base_id = Some(2);
+        assert!(root.same_owner_and_base(&root_on_base));
+        assert!(root_on_base.same_owner_and_base(&root));
+        assert!(group_seven.same_owner_and_base(&group_seven.clone()));
+        assert!(!group_seven.same_owner_and_base(&group_zero));
+        assert!(!group_zero.same_owner_and_base(&group_seven));
+
+        let mut group_seven_other_base = group_seven.clone();
+        group_seven_other_base.base_id = Some(3);
+        assert!(!group_seven.same_owner_and_base(&group_seven_other_base));
+        assert!(!group_seven_other_base.same_owner_and_base(&group_seven));
+
+        let mut root_at_group_base = group_seven.clone();
+        root_at_group_base.column_group_id = None;
+        assert!(!root_at_group_base.same_owner_and_base(&group_seven));
+    }
+
     #[test]
     fn test_deep_size_counts_index_details() {
         // Spare capacity on both buffers, so counting `len()` instead of `capacity()` fails.
@@ -1461,6 +1835,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let with = |details: Arc<prost_types::Any>| IndexMetadata {
             index_details: Some(details),
@@ -1507,11 +1883,14 @@ mod tests {
                     path: "index.idx".to_string(),
                     size_bytes: 1024,
                     file_metadata_size_bytes: NonZero::new(256),
+                    digest: Some(vec![0x24; CONTENT_DIGEST_LEN]),
                 }]),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: Some(vec![0x42; CONTENT_DIGEST_LEN]),
             },
             IndexMetadata {
                 uuid: Uuid::new_v4(),
@@ -1529,6 +1908,8 @@ mod tests {
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: Some(0),
+                content_digest: None,
             },
             index_metadata_with(vec![3], vec![3, 4]),
         ];
@@ -1564,6 +1945,8 @@ mod tests {
             assert_eq!(orig.index_version, rec.index_version);
             assert_eq!(orig.base_id, rec.base_id);
             assert_eq!(orig.files, rec.files);
+            assert_eq!(orig.column_group_id, rec.column_group_id);
+            assert_eq!(orig.content_digest, rec.content_digest);
         }
     }
 
@@ -1588,6 +1971,7 @@ mod tests {
                     path: "lookup.lance".to_owned(),
                     size_bytes: 4096,
                     file_metadata_size_bytes: NonZero::new(1024),
+                    digest: None,
                 };
                 count
             ]
@@ -1817,6 +2201,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 
@@ -2086,6 +2472,7 @@ mod tests {
             path: path.to_string(),
             size_bytes: 8,
             file_metadata_size_bytes: None,
+            digest: None,
         };
 
         let mut moved = previous.clone();
@@ -2119,5 +2506,44 @@ mod tests {
             !moved_with_files.is_relocated_from(&with_files),
             "a recorded file list may only be materialized, not replaced"
         );
+
+        // Ownership and content digest are part of the relocated identity.
+        let digest = vec![0x11; CONTENT_DIGEST_LEN];
+        let mut owned = previous.clone();
+        owned.base_id = Some(1);
+        owned.column_group_id = Some(3);
+        owned.content_digest = Some(digest.clone());
+        let mut owned_moved = owned.clone();
+        owned_moved.base_id = Some(2);
+        assert!(owned_moved.is_relocated_from(&owned));
+
+        let mut changed_digest = owned_moved.clone();
+        changed_digest.content_digest = Some(vec![0x22; CONTENT_DIGEST_LEN]);
+        assert!(!changed_digest.is_relocated_from(&owned));
+
+        let mut changed_owner = owned_moved.clone();
+        changed_owner.column_group_id = Some(4);
+        assert!(!changed_owner.is_relocated_from(&owned));
+
+        // A legacy digest-less entry cannot become digest-bearing through a
+        // move: adding a digest changes content identity, not location.
+        let mut legacy_moved = previous.clone();
+        legacy_moved.base_id = Some(2);
+        legacy_moved.content_digest = Some(digest.clone());
+        assert!(!legacy_moved.is_relocated_from(&previous));
+
+        // Per-file digests are compared as part of the materialization.
+        let file_digest = |digest: u8| IndexFile {
+            digest: Some(vec![digest; CONTENT_DIGEST_LEN]),
+            ..file("index.idx")
+        };
+        let mut with_file_digest = with_files.clone();
+        with_file_digest.files = Some(vec![file_digest(0x33)]);
+        let mut moved_file_digest = with_file_digest.clone();
+        moved_file_digest.base_id = Some(2);
+        assert!(moved_file_digest.is_relocated_from(&with_file_digest));
+        let mut replaced_file_digest = moved_file_digest.clone();
+        replaced_file_digest.files = Some(vec![file_digest(0x44)]);
+        assert!(!replaced_file_digest.is_relocated_from(&with_file_digest));
     }
 }

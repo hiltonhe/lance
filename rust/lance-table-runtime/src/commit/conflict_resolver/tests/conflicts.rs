@@ -23,6 +23,8 @@ fn test_conflicts() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let fragment0 = Fragment::new(0);
     let fragment1 = Fragment::new(1);
@@ -1547,6 +1549,8 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let mut rebase = TransactionRebase {
         row_history: None,
@@ -1633,6 +1637,8 @@ impl CoveringShape {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 }
@@ -1705,6 +1711,8 @@ impl CoveringConflictSite {
                     metadata: Default::default(),
                     local_fragment_aliases: Default::default(),
                     minor_version: 0,
+                    column_group_id: None,
+                    content_digest: None,
                 };
                 if matches!(self, Self::IndexOverCast) {
                     rebase.current_lineage = Some(TaggedLineage::new(&history, None));
@@ -1902,6 +1910,8 @@ fn index_on_fields(fields: Vec<i32>) -> IndexMetadata {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 
@@ -2192,6 +2202,8 @@ async fn test_conflicts_data_replacement() {
                     metadata: Default::default(),
                     local_fragment_aliases: Default::default(),
                     minor_version: 0,
+                    column_group_id: None,
+                    content_digest: None,
                 }],
                 removed_indices: vec![],
             },

@@ -3227,6 +3227,8 @@ pub async fn initialize_vector_index(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     new_idx.minor_version = crate::index::segment::written_minor_version(&new_idx);
 
