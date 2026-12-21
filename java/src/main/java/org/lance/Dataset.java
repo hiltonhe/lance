@@ -206,7 +206,9 @@ public class Dataset implements Closeable {
               params.getTargetBases(),
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions());
+              params.getFileWriteOptions(),
+              params.getColumnGroups().map(ColumnGroupMode::toRustString),
+              params.getRegroupColumnGroups());
       dataset.allocator = allocator;
       return dataset;
     }
@@ -256,7 +258,9 @@ public class Dataset implements Closeable {
       Optional<List<String>> targetBases,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      FileWriteOptions fileWriteOptions);
+      FileWriteOptions fileWriteOptions,
+      Optional<String> columnGroups,
+      Optional<Boolean> regroupColumnGroups);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -298,7 +302,9 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      Optional<String> columnGroups,
+      Optional<Boolean> regroupColumnGroups);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
@@ -351,7 +357,9 @@ public class Dataset implements Closeable {
             params.getFileWriteOptions(),
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            params.getColumnGroups().map(ColumnGroupMode::toRustString),
+            params.getRegroupColumnGroups());
     dataset.allocator = allocator;
     return dataset;
   }
@@ -1016,6 +1024,154 @@ public class Dataset implements Closeable {
   private native void nativeAddColumnsBySchema(long schemaPtr);
 
   /**
+   * Add new columns into several business column groups in one atomic commit.
+   *
+   * <p>Every new column produced by {@code sqlExpressions} must be listed in exactly one group
+   * spec's columns. New columns are appended in expression order. Each group can select its own
+   * registered base via {@link ColumnGroupSpec#getBaseId()}.
+   *
+   * @param sqlExpressions SQL expressions for the new columns
+   * @param groupSpecs group specifications covering every new column exactly once
+   * @param batchSize rows read at a time when applying the expressions
+   */
+  public void addColumnsWithGroupSpecs(
+      SqlExpressions sqlExpressions, List<ColumnGroupSpec> groupSpecs, Optional<Long> batchSize) {
+    Preconditions.checkArgument(sqlExpressions != null, "sqlExpressions must not be null");
+    Preconditions.checkArgument(
+        groupSpecs != null && !groupSpecs.isEmpty(), "groupSpecs must not be null or empty");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeAddColumnsBySqlExpressionsWithGroups(sqlExpressions, groupSpecs, batchSize);
+    }
+  }
+
+  private native void nativeAddColumnsBySqlExpressionsWithGroups(
+      SqlExpressions sqlExpressions, List<ColumnGroupSpec> groupSpecs, Optional<Long> batchSize);
+
+  /**
+   * Add new columns into one business column group in one commit.
+   *
+   * <p>Convenience overload for a single {@link ColumnGroupSpec}; every column produced by {@code
+   * sqlExpressions} must be listed in the spec's columns.
+   */
+  public void addColumnsWithGroups(
+      SqlExpressions sqlExpressions, ColumnGroupSpec groupSpec, Optional<Long> batchSize) {
+    Preconditions.checkArgument(groupSpec != null, "groupSpec must not be null");
+    addColumnsWithGroupSpecs(sqlExpressions, List.of(groupSpec), batchSize);
+  }
+
+  /**
+   * Add new columns read from an Arrow stream into several business column groups in one commit.
+   *
+   * <p>Every column in the stream must be listed in exactly one group spec's columns. The reader is
+   * aligned with the current dataset rows in the same order as {@link #addColumns(ArrowArrayStream,
+   * Optional)}.
+   *
+   * @param stream Arrow array stream carrying the new columns
+   * @param groupSpecs group specifications covering every new column exactly once
+   * @param batchSize rows read at a time while applying the new columns
+   */
+  public void addColumnsWithGroupSpecs(
+      ArrowArrayStream stream, List<ColumnGroupSpec> groupSpecs, Optional<Long> batchSize) {
+    Preconditions.checkArgument(stream != null, "stream must not be null");
+    Preconditions.checkArgument(
+        groupSpecs != null && !groupSpecs.isEmpty(), "groupSpecs must not be null or empty");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeAddColumnsByReaderWithGroups(stream.memoryAddress(), groupSpecs, batchSize);
+    }
+  }
+
+  private native void nativeAddColumnsByReaderWithGroups(
+      long arrowStreamMemoryAddress, List<ColumnGroupSpec> groupSpecs, Optional<Long> batchSize);
+
+  /**
+   * Add new columns read from an Arrow stream into one business column group in one commit.
+   *
+   * <p>Convenience overload for a single {@link ColumnGroupSpec}; every column in the stream must
+   * be listed in the spec's columns.
+   */
+  public void addColumnsWithGroups(
+      ArrowArrayStream stream, ColumnGroupSpec groupSpec, Optional<Long> batchSize) {
+    Preconditions.checkArgument(groupSpec != null, "groupSpec must not be null");
+    addColumnsWithGroupSpecs(stream, List.of(groupSpec), batchSize);
+  }
+
+  /**
+   * List persisted column groups.
+   *
+   * <p>Named groups report their business name/version; groups created by width packing report
+   * empty name/version. Each group reports the registered base holding its data/manifest, or empty
+   * for primary storage, along with field ids/names and manifest location.
+   */
+  public List<ColumnGroupInfo> listColumnGroups() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeListColumnGroups();
+    }
+  }
+
+  private native List<ColumnGroupInfo> nativeListColumnGroups();
+
+  /** Drop every field of a business-named column group. */
+  public void dropColumnGroup(String name, String version) {
+    Preconditions.checkArgument(name != null, "name must not be null");
+    Preconditions.checkArgument(version != null, "version must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeDropColumnGroup(name, version);
+    }
+  }
+
+  private native void nativeDropColumnGroup(String name, String version);
+
+  /** Give an anonymous group a business name/version. */
+  public void nameColumnGroup(int groupId, String name, String version) {
+    Preconditions.checkArgument(name != null, "name must not be null");
+    Preconditions.checkArgument(version != null, "version must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeNameColumnGroup(groupId, name, version);
+    }
+  }
+
+  private native void nativeNameColumnGroup(int groupId, String name, String version);
+
+  /**
+   * Move an existing group's data and co-located indices to another registered base.
+   *
+   * <p>Data and index relocation are two idempotent commits; old versions keep reading the old
+   * base, and root/global indices stay in place. If the process is interrupted between the two
+   * commits, call this method again to finish the index relocation.
+   */
+  public void moveColumnGroup(String name, String version, int targetBase) {
+    Preconditions.checkArgument(name != null, "name must not be null");
+    Preconditions.checkArgument(version != null, "version must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeMoveColumnGroup(name, version, targetBase);
+    }
+  }
+
+  private native void nativeMoveColumnGroup(String name, String version, int targetBase);
+
+  /**
+   * Rewrite fragments that span column groups into one file per group.
+   *
+   * <p>A fresh dataset can be given {@code lance.column_groups.pack_size} via a config update and
+   * then grouped with this method. Returns empty when no rewrite was needed, otherwise the
+   * fragment/file counts of the rewrite.
+   */
+  public Optional<RegroupMetrics> regroupColumnGroups() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeRegroupColumnGroups());
+    }
+  }
+
+  private native RegroupMetrics nativeRegroupColumnGroups();
+
+  /**
    * Drop columns from the dataset.
    *
    * @param columns The columns to drop
@@ -1652,7 +1808,8 @@ public class Dataset implements Closeable {
               options.isTrain(),
               options.getFragmentIds(),
               options.getIndexUUID(),
-              options.getPreprocessedData().map(ArrowArrayStream::memoryAddress));
+              options.getPreprocessedData().map(ArrowArrayStream::memoryAddress),
+              options.getBaseId());
         }
         return nativeCreateIndexWithProgress(
             options.getColumns(),
@@ -1664,7 +1821,8 @@ public class Dataset implements Closeable {
             options.getFragmentIds(),
             options.getIndexUUID(),
             options.getPreprocessedData().map(ArrowArrayStream::memoryAddress),
-            new ContextIndexBuildProgress(this, progress));
+            new ContextIndexBuildProgress(this, progress),
+            options.getBaseId());
       } finally {
         if (commits) {
           indexBuildLock.unlock();
@@ -1696,7 +1854,8 @@ public class Dataset implements Closeable {
       boolean train,
       Optional<List<Integer>> fragments,
       Optional<String> indexUUID,
-      Optional<Long> arrowStreamMemoryAddress);
+      Optional<Long> arrowStreamMemoryAddress,
+      Optional<Integer> baseId);
 
   private native Index nativeCreateIndexWithProgress(
       List<String> columns,
@@ -1708,7 +1867,8 @@ public class Dataset implements Closeable {
       Optional<List<Integer>> fragments,
       Optional<String> indexUUID,
       Optional<Long> arrowStreamMemoryAddress,
-      IndexBuildProgress progress);
+      IndexBuildProgress progress,
+      Optional<Integer> baseId);
 
   /**
    * Drop an index by name.

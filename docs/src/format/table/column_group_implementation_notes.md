@@ -247,6 +247,27 @@ dataset only affects groups created later, not the already-materialized ones.
 - `LanceDataset.regroup_column_groups()` rewrites fragments that span groups and
   returns `None` or `{"fragments", "files_added", "files_removed"}`.
 
+## Java entry points
+
+- `Dataset.write()` / `WriteParams.Builder` accept `columnGroups(ColumnGroupMode)`
+  (`disabled`, `auto`, or `fixed(width)`) for CREATE and
+  `regroupColumnGroups(boolean)` for the post-write regroup pass.
+- `Dataset.addColumnsWithGroupSpecs(SqlExpressions | ArrowArrayStream,
+  List<ColumnGroupSpec>, Optional<Long>)` writes several groups in one atomic
+  commit. `ColumnGroupSpec` carries `name`, `version`, mode
+  (`NEW_GENERATION`/`APPEND`/`ENSURE`) and an optional `baseId`; every new
+  column must be assigned to exactly one group.
+- `Dataset.listColumnGroups()` returns `ColumnGroupInfo` objects (with optional
+  `name`, `version`, `baseId`, field names/ids, manifest path/size).
+  `dropColumnGroup`, `nameColumnGroup`, `moveColumnGroup` and
+  `regroupColumnGroups()` expose the lifecycle operations; the latter returns
+  `Optional<RegroupMetrics>`. Moving a group to another base performs data and
+  index relocation as two idempotent commits; if interrupted, call
+  `moveColumnGroup` again, and note that root/global indices stay in place.
+- `IndexOptions.Builder.withBaseId(int)` writes index files and metadata to a
+  registered base, mirroring Rust `create_index_on_base`; for a grouped column
+  the base must match the group's base.
+
 ## Defaults
 
 Two defaults are intentionally not enabled:

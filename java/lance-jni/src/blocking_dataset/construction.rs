@@ -246,6 +246,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    column_groups: JObject,                     // Optional<String>
+    regroup_column_groups: JObject,             // Optional<Boolean>
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -267,6 +269,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             allow_external_blob_outside_bases,
             blob_pack_file_size_threshold,
             file_write_options,
+            column_groups,
+            regroup_column_groups,
         )
     )
 }
@@ -290,6 +294,8 @@ fn inner_create_with_ffi_schema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    column_groups: JObject,                     // Optional<String>
+    regroup_column_groups: JObject,             // Optional<Boolean>
 ) -> Result<JObject<'local>> {
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
@@ -313,6 +319,8 @@ fn inner_create_with_ffi_schema<'local>(
         allow_external_blob_outside_bases,
         blob_pack_file_size_threshold,
         file_write_options,
+        column_groups,
+        regroup_column_groups,
         reader,
         false, // Schema only, no Java-produced data to narrow or reject
         None,  // No namespace for schema-only creation
@@ -448,6 +456,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     namespace_obj: JObject,                        // LanceNamespace (can be null)
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    column_groups: JObject,                        // Optional<String>
+    regroup_column_groups: JObject,                // Optional<Boolean>
 ) -> JObject<'local> {
     // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
     let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
@@ -472,6 +482,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             namespace_obj,
             table_id_obj,
             namespace_client_managed_versioning != 0,
+            column_groups,
+            regroup_column_groups,
         )
     });
     ok_or_throw!(env, result)
@@ -499,6 +511,8 @@ fn inner_create_with_ffi_stream<'local>(
     namespace_obj: JObject,                     // LanceNamespace (can be null)
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    column_groups: JObject,                     // Optional<String>
+    regroup_column_groups: JObject,             // Optional<Boolean>
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -523,6 +537,8 @@ fn inner_create_with_ffi_stream<'local>(
         allow_external_blob_outside_bases,
         blob_pack_file_size_threshold,
         file_write_options,
+        column_groups,
+        regroup_column_groups,
         reader,
         true,
         namespace_info,
@@ -599,6 +615,8 @@ fn create_dataset<'local>(
     allow_external_blob_outside_bases: JObject,
     blob_pack_file_size_threshold: JObject,
     file_write_options: JObject,
+    column_groups: JObject,
+    regroup_column_groups: JObject,
     reader: impl RecordBatchReader + Send + 'static,
     is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
@@ -622,6 +640,8 @@ fn create_dataset<'local>(
         &allow_external_blob_outside_bases,
         &blob_pack_file_size_threshold,
         &file_write_options,
+        Some(&column_groups),
+        Some(&regroup_column_groups),
     )?;
 
     // Set up namespace commit handler and storage options provider if namespace is provided

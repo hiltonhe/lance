@@ -12,7 +12,7 @@ use jni::sys::{jboolean, jfloat, jlong};
 use lance::dataset::optimize::{
     CompactionMode, CompactionOptions, CompactionScope, SourceBudgetMode,
 };
-use lance::dataset::{WriteMode, WriteParams};
+use lance::dataset::{ColumnGroupMode, WriteMode, WriteParams};
 use lance::index::vector::{IndexFileVersion, StageParams, VectorIndexParams};
 use lance::io::ObjectStoreParams;
 use lance_file::version::LanceFileVersion;
@@ -127,6 +127,8 @@ pub fn extract_write_params(
     allow_external_blob_outside_bases: &JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: &JObject,     // Optional<Long>
     file_write_options: &JObject,                // FileWriteOptions
+    column_groups: Option<&JObject>,             // Optional<String>
+    regroup_column_groups: Option<&JObject>,     // Optional<Boolean>
 ) -> Result<WriteParams> {
     let mut write_params = WriteParams::default();
 
@@ -180,6 +182,16 @@ pub fn extract_write_params(
     if let Some(max_bytes) = env.get_long_opt(blob_pack_file_size_threshold)? {
         write_params.blob_pack_file_size_threshold = Some(max_bytes as usize);
     }
+    if let Some(column_groups) = column_groups
+        && let Some(value) = env.get_string_opt(column_groups)?
+    {
+        write_params.column_groups = parse_column_group_mode(&value)?;
+    }
+    if let Some(regroup_column_groups) = regroup_column_groups
+        && let Some(value) = env.get_boolean_opt(regroup_column_groups)?
+    {
+        write_params.regroup_column_groups = value;
+    }
     write_params.file_writer_options = extract_file_writer_options(env, file_write_options)?;
 
     // Create storage options accessor from static storage_options
@@ -199,6 +211,23 @@ pub fn extract_write_params(
         write_params = write_params.with_base_store_params(base_path, store_params);
     }
     Ok(write_params)
+}
+
+fn parse_column_group_mode(value: &str) -> Result<ColumnGroupMode> {
+    match value {
+        "disabled" => Ok(ColumnGroupMode::Disabled),
+        "auto" => Ok(ColumnGroupMode::Auto),
+        _ => value
+            .strip_prefix("fixed:")
+            .and_then(|width| width.parse::<usize>().ok())
+            .filter(|width| *width > 0)
+            .map(ColumnGroupMode::Fixed)
+            .ok_or_else(|| {
+                Error::input_error(
+                    "columnGroups must be disabled, auto, or fixed:<positive width>".to_string(),
+                )
+            }),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
