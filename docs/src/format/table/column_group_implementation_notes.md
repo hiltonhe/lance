@@ -234,8 +234,18 @@ dataset only affects groups created later, not the already-materialized ones.
 - `LanceDataset.add_columns_with_groups` accepts SQL-expression dicts, batch
   UDFs, or `ReaderLike` inputs (the reader path uses `add_columns_from_reader`
   with a `ColumnGroupSpec`); `base_id` selects a registered target base.
+- `LanceDataset.add_columns_with_group_specs` accepts `ColumnGroupSpec` objects
+  (or mappings) and writes several groups in one commit, preserving the input
+  schema order. Every new column must be assigned to exactly one group.
 - `LanceDataset.list_column_groups()` reports each group's `base_id` (`None`
   for primary storage) in addition to names, fields, and manifest location.
+- `LanceDataset.create_index(..., base_id=N)` and
+  `LanceDataset.create_scalar_index(..., base_id=N)` write index files and
+  metadata to a registered base (the Python equivalent of
+  `create_index_on_base`). If the indexed column belongs to a column group,
+  `base_id` must match the group's base.
+- `LanceDataset.regroup_column_groups()` rewrites fragments that span groups and
+  returns `None` or `{"fragments", "files_added", "files_removed"}`.
 
 ## Defaults
 
