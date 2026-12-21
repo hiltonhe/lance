@@ -7900,3 +7900,102 @@ async fn mb_e15_historical_etl_100_labels() {
         }
     }
 }
+
+#[tokio::test]
+async fn create_index_builder_base_id_routes_to_group_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base_dir = tempfile::tempdir().unwrap();
+    let base_path = format!("file://{}", base_dir.path().display());
+    let (schema, batches) = bench_batches(16, 2);
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(8),
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                base_path,
+                Some("builder-base".into()),
+                false,
+            )]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns_with_groups(
+            NewColumnTransform::SqlExpressions(vec![("tl_red".into(), "col_0".into())]),
+            None,
+            None,
+            ColumnGroupSpec {
+                key: ColumnGroupKey {
+                    name: "traffic_light".to_string(),
+                    version: "v1".to_string(),
+                },
+                mode: ColumnGroupWriteMode::NewGeneration,
+                columns: vec!["tl_red".to_string()],
+                base_id: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    dataset
+        .create_index_builder(&["tl_red"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("tl_red_idx".to_string())
+        .replace(true)
+        .base_id(Some(1))
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let reference = reopened
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| {
+            reference.field_ids.iter().any(|id| {
+                reopened
+                    .schema()
+                    .field_by_id(*id)
+                    .is_some_and(|field| field.name == "tl_red")
+            })
+        })
+        .unwrap();
+    assert_eq!(reference.base_id, Some(1));
+    assert_eq!(reference.has_indices, Some(true));
+    let (store, path) = crate::dataset::group_manifest_location(
+        reopened.table_state.object_store.as_ref(),
+        &reopened.table_state.base,
+        &reopened.manifest.base_paths,
+        reference,
+    )
+    .await
+    .unwrap();
+    let group = read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(group.indices.len(), 1);
+    assert_eq!(group.indices[0].name, "tl_red_idx");
+    assert_eq!(group.indices[0].base_id, Some(1));
+    assert!(!base_index_dir_entries(&reopened, 1).await.is_empty());
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(root_indices.iter().all(|index| index.name != "tl_red_idx"));
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+}

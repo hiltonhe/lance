@@ -5,7 +5,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Literal,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import pyarrow as pa
 import pyarrow.dataset
@@ -74,6 +83,37 @@ def _casting_recordbatch_iter(
                     f"Got:\n{batch.schema}"
                 )
         yield batch
+
+
+@dataclass(frozen=True)
+class ColumnGroupSpec:
+    """Specification for one business column group in a multi-group write.
+
+    Every new column added by
+    :meth:`LanceDataset.add_columns_with_group_specs` must be listed in exactly
+    one spec's ``columns``.
+
+    Parameters
+    ----------
+    name : str
+        Business group name, e.g. ``"traffic_light"``.
+    version : str
+        Version or generation of the group, e.g. ``"2026-12"``.
+    columns : sequence of str
+        New columns added by the same call that belong to this group.
+    mode : {"ensure", "new_generation", "append"}, default "ensure"
+        Whether to create the group, append to an existing group, or create if
+        missing.
+    base_id : int, optional
+        Registered base on which to store the group's data files and
+        co-located indices. ``None`` keeps the group on the primary storage.
+    """
+
+    name: str
+    version: str
+    columns: Sequence[str]
+    mode: str = "ensure"
+    base_id: Optional[int] = None
 
 
 @dataclass(frozen=True)

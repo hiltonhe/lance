@@ -179,10 +179,55 @@ impl<'a> CreateIndexBuilder<'a> {
     }
 
     /// Store the index files on a registered base and stamp `base_id` into the
-    /// index metadata.
+    /// index metadata. The build routes its writers to that base and validates
+    /// that it matches the owning column group's base when the indexed fields
+    /// belong to a group.
     pub fn base_id(mut self, base_id: Option<u32>) -> Self {
         self.index_base = base_id;
         self
+    }
+
+    /// Install the temporary index write target for a base-local build.
+    ///
+    /// Returns the previous target to restore after the build. When the target
+    /// is already installed for the same base (for example, from
+    /// `Dataset::create_index_on_base`), leaves it in place.
+    async fn install_base_write_target(
+        &mut self,
+    ) -> Result<Option<Option<(u32, Arc<ObjectStore>, Path)>>> {
+        let Some(base_id) = self.index_base else {
+            return Ok(None);
+        };
+        if !self.dataset.manifest.base_paths.contains_key(&base_id) {
+            return Err(Error::invalid_input(format!(
+                "index base id {base_id} is not registered on this dataset"
+            )));
+        }
+        let field_ids = self
+            .columns
+            .iter()
+            .map(|column| {
+                self.dataset
+                    .schema()
+                    .field(column.as_str())
+                    .map(|field| field.id)
+                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure_index_base_matches_group(self.dataset, &field_ids, base_id)?;
+        if self
+            .dataset
+            .index_write_target
+            .as_ref()
+            .is_some_and(|(current, _, _)| *current == base_id)
+        {
+            return Ok(None);
+        }
+        let store = self.dataset.object_store(Some(base_id)).await?;
+        let dir = self.dataset.index_dir_for_base(Some(base_id))?;
+        let previous = self.dataset.index_write_target.take();
+        self.dataset.index_write_target = Some((base_id, store, dir));
+        Ok(Some(previous))
     }
 
     pub fn train(mut self, train: bool) -> Self {
@@ -262,6 +307,7 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        let previous_target = self.install_base_write_target().await?;
         let mut cleanup = IndexBuildCleanup::new(self.dataset);
         let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
         let result = async {
@@ -274,6 +320,9 @@ impl<'a> CreateIndexBuilder<'a> {
         .await;
         if result.is_err() {
             cleanup.cleanup().await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         let (index_metadata, observed) = result?;
         observed.finish();
@@ -833,10 +882,14 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
         self.dataset.ensure_published()?;
+        let previous_target = self.install_base_write_target().await?;
         let mut cleanup = IndexBuildCleanup::new(self.dataset);
         let result = self.execute_impl(&mut cleanup).await;
         if result.is_err() {
             cleanup.cleanup().await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         result
     }

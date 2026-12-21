@@ -12,6 +12,7 @@ import re
 import time
 import warnings
 from contextlib import nullcontext
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -103,7 +105,13 @@ from .lance import (
 from .lance import __version__ as __version__
 from .lance import _Session as Session
 from .query import DocumentGranularity, FullTextQuery, MinHashQuery
-from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
+from .types import (
+    ColumnGroupSpec,
+    _coerce_merge_reader,
+    _coerce_reader,
+    _coerce_source,
+    _WriteSource,
+)
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
@@ -2752,8 +2760,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         The group key is stored in the new fields' metadata. ``mode`` is
         ``new_generation`` (the group must not exist), ``append`` (it must
-        exist), or ``ensure`` (create if missing, append otherwise). Only one
-        group per call is supported for now.
+        exist), or ``ensure`` (create if missing, append otherwise). Use
+        :meth:`add_columns_with_group_specs` to add several groups in one
+        commit.
 
         Parameters
         ----------
@@ -2803,6 +2812,50 @@ class LanceDataset(pa.dataset.Dataset):
             batch_size,
         )
 
+    def add_columns_with_group_specs(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        group_specs: Sequence[Union[ColumnGroupSpec, Mapping[str, Any]]],
+        read_columns: List[str] | None = None,
+        batch_size: Optional[int] = None,
+        reader_schema: Optional[pa.Schema] = None,
+    ):
+        """Add new columns into several business-named groups in one commit.
+
+        This is the multi-group counterpart of
+        :meth:`add_columns_with_groups`. Every new column produced by
+        ``transforms`` must be listed in exactly one spec's ``columns``; the
+        call is committed atomically and the new column order follows the
+        reader / transform output, not the order of ``group_specs``.
+
+        Parameters
+        ----------
+        transforms : dict, BatchUDF, or ReaderLike
+            New column names and their SQL expressions, a batch UDF, or a
+            reader providing the new column values from an external source.
+        group_specs : sequence of ColumnGroupSpec or dict
+            Groups to create or append. Each spec requires ``name``,
+            ``version``, and ``columns``; ``mode`` defaults to ``"ensure"`` and
+            ``base_id`` defaults to ``None`` (primary storage).
+        read_columns : list of str, optional
+            Columns a UDF reads; inferred for SQL expressions.
+        batch_size : int, optional
+            Batch size for the backfill.
+        reader_schema : pa.Schema, optional
+            Only valid when ``transforms`` is a ``ReaderLike`` object. Used to
+            determine the reader schema when it cannot be inferred.
+        """
+        specs = _normalize_column_group_specs(group_specs)
+        transforms = normalize_transform(transforms, self, read_columns, reader_schema)
+        if isinstance(transforms, pa.RecordBatchReader):
+            self._ds.add_columns_from_reader_with_group_specs(
+                transforms, specs, batch_size
+            )
+            return
+        self._ds.add_columns_with_group_specs(
+            transforms, specs, read_columns, batch_size
+        )
+
     def list_column_groups(self):
         """List persisted column groups.
 
@@ -2832,6 +2885,22 @@ class LanceDataset(pa.dataset.Dataset):
         by the normal cleanup path; rows and field ids do not change.
         """
         self._ds.move_column_group(name, version, target_base)
+
+    def regroup_column_groups(self) -> Optional[Dict[str, int]]:
+        """Rewrite fragments that span column groups into per-group files.
+
+        A fresh dataset can be given ``lance.column_groups.pack_size`` via
+        :meth:`update_config` and grouped with this method. The operation
+        commits at most once and is a no-op when the table has no column
+        groups or every fragment already has one file per group.
+
+        Returns
+        -------
+        dict or None
+            ``None`` when no rewrite was needed; otherwise a dict with
+            ``fragments``, ``files_added``, and ``files_removed``.
+        """
+        return self._ds.regroup_column_groups()
 
     def add_columns(
         self,
@@ -4060,6 +4129,7 @@ class LanceDataset(pa.dataset.Dataset):
         train: bool = True,
         fragment_ids: Optional[List[int]] = None,
         index_uuid: Optional[str] = None,
+        base_id: Optional[int] = None,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
@@ -4175,6 +4245,11 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid : str, optional
             A UUID to use for the index written by this call. If omitted,
             Lance generates one.
+        base_id : int, optional
+            Registered base on which to write the index files. The index
+            metadata records the same ``base_id``. If the indexed column belongs
+            to a column group, this must match the group's base. ``None`` keeps
+            the default root placement.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -4363,7 +4438,9 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["progress_callback"] = progress_callback
         if format_version is not None:
             kwargs["format_version"] = format_version
-        self._ds.create_index([column], index_type, name, replace, train, None, kwargs)
+        self._ds.create_index(
+            [column], index_type, name, replace, train, None, kwargs, base_id
+        )
 
     def _create_index_impl(
         self,
@@ -4400,6 +4477,7 @@ class LanceDataset(pa.dataset.Dataset):
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
+        base_id: Optional[int] = None,
         **kwargs,
     ) -> Index:
         if not require_commit and fragment_ids is None:
@@ -4854,7 +4932,14 @@ class LanceDataset(pa.dataset.Dataset):
 
             timers["final_create_index:start"] = time.time()
             index = native_dataset.create_index(
-                column, index_type, name, replace, train, storage_options, kwargs
+                column,
+                index_type,
+                name,
+                replace,
+                train,
+                storage_options,
+                kwargs,
+                base_id,
             )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
@@ -4907,6 +4992,7 @@ class LanceDataset(pa.dataset.Dataset):
         kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
+        base_id: Optional[int] = None,
         **kwargs,
     ) -> LanceDataset:
         """Create index on column.
@@ -5006,6 +5092,11 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid : str, optional
             A UUID to use for the segment written by this call.
             If not provided, a new UUID will be generated.
+        base_id : int, optional
+            Registered base on which to write the index files and record
+            ``base_id`` in the index metadata. If the indexed column belongs to
+            a column group, this must match the group's base. ``None`` keeps the
+            default root placement.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -5180,6 +5271,7 @@ class LanceDataset(pa.dataset.Dataset):
             kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
+            base_id=base_id,
             **kwargs,
         )
         return self
@@ -5270,12 +5362,19 @@ class LanceDataset(pa.dataset.Dataset):
           rotation so every segment rotates vectors the same way. If omitted, each
           call generates its own random rotation, which is only safe for a single,
           non-merged segment.
+        - ``base_id`` is not supported by this uncommitted-segment API; segments
+          are written under the dataset root.
 
         Returns
         -------
         Index
             Metadata for the segment that was written by this call.
         """
+        if "base_id" in kwargs:
+            raise ValueError(
+                "base_id is not supported by create_index_uncommitted; "
+                "use create_index or create_scalar_index for a base-local index"
+            )
         if covering_columns is not None:
             if not self._is_segment_native_scalar_index_type(index_type):
                 raise ValueError("covering_columns requires an FTS index")
@@ -5306,6 +5405,7 @@ class LanceDataset(pa.dataset.Dataset):
                 train,
                 storage_options,
                 kwargs,
+                None,
             )
 
         return self._create_index_impl(
@@ -6765,6 +6865,68 @@ def _normalize_column_groups(
     raise TypeError(
         "column_groups must be 'auto', 'disabled', or a positive integer width"
     )
+
+
+def _normalize_column_group_specs(
+    group_specs: Sequence[Union[ColumnGroupSpec, Mapping[str, Any]]],
+) -> List[Dict[str, Any]]:
+    if isinstance(group_specs, (ColumnGroupSpec, Mapping, str, bytes)):
+        raise TypeError(
+            "group_specs must be a sequence of ColumnGroupSpec or mapping objects"
+        )
+    try:
+        raw_specs = list(group_specs)
+    except TypeError as exc:
+        raise TypeError(
+            "group_specs must be a sequence of ColumnGroupSpec or mapping objects"
+        ) from exc
+    if not raw_specs:
+        raise ValueError("group_specs must not be empty")
+
+    allowed = {"name", "version", "mode", "columns", "base_id"}
+    normalized_specs = []
+    for index, spec in enumerate(raw_specs):
+        if isinstance(spec, ColumnGroupSpec):
+            spec_dict = asdict(spec)
+        elif isinstance(spec, Mapping):
+            spec_dict = dict(spec)
+        else:
+            raise TypeError(
+                f"group_specs[{index}] must be a ColumnGroupSpec or mapping, "
+                f"got {type(spec).__name__}"
+            )
+        unknown = sorted(set(spec_dict) - allowed)
+        if unknown:
+            raise ValueError(
+                f"group_specs[{index}] has unknown field(s): {', '.join(unknown)}"
+            )
+        missing = [
+            key for key in ("name", "version", "columns") if key not in spec_dict
+        ]
+        if missing:
+            raise ValueError(
+                f"group_specs[{index}] is missing required field(s): "
+                f"{', '.join(missing)}"
+            )
+        for key in ("name", "version", "mode"):
+            if key in spec_dict and not isinstance(spec_dict[key], str):
+                raise TypeError(f"group_specs[{index}].{key} must be a string")
+        columns = spec_dict["columns"]
+        if isinstance(columns, (str, bytes)) or not isinstance(columns, Sequence):
+            raise TypeError(
+                f"group_specs[{index}].columns must be a sequence of column names"
+            )
+        if not all(isinstance(column, str) for column in columns):
+            raise TypeError(f"group_specs[{index}].columns must contain only strings")
+        base_id = spec_dict.get("base_id")
+        if base_id is not None and (
+            isinstance(base_id, bool) or not isinstance(base_id, int)
+        ):
+            raise TypeError(f"group_specs[{index}].base_id must be an integer or None")
+        spec_dict["columns"] = list(columns)
+        spec_dict.setdefault("mode", "ensure")
+        normalized_specs.append(spec_dict)
+    return normalized_specs
 
 
 def write_dataset(

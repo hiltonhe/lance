@@ -71,6 +71,7 @@ from .mem_wal import (
 )
 from .progress import IndexProgress
 from .schema import json_to_schema, schema_to_json
+from .types import ColumnGroupSpec
 from .util import sanitize_ts
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ __all__ = [
     "CleanupExplanation",
     "CleanupReferencedBranch",
     "CleanupStats",
+    "ColumnGroupSpec",
     "CleanupPolicy",
     "CleanupRule",
     "AutoCleanupConfig",
