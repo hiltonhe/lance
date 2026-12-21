@@ -14,9 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
+use lance_table::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
 use lance_table::format::{
-    COLUMN_GROUPS_PACK_SIZE_KEY, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, Fragment,
-    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
+    COLUMN_GROUPS_PACK_SIZE_KEY, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE, DataFile,
+    Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
 };
 
 use super::{
@@ -136,7 +137,9 @@ async fn regroup_columns_with_mode(
     }
 
     let owners = top_level_owner_map(&dataset.schema().fields);
-    let mut planned: Vec<(Fragment, Vec<Vec<i32>>)> = Vec::new();
+    let previous_refs = dataset.manifest.column_manifests.clone();
+    let carried_refs = carried_refs(&previous_refs, &groups);
+    let mut planned: Vec<(Fragment, Vec<(usize, Vec<i32>)>)> = Vec::new();
     for fragment in dataset.manifest.fragments.iter() {
         let Some(file_groups) = fragment_group_sets(fragment, &field_to_group, &groups, &owners)
         else {
@@ -161,7 +164,25 @@ async fn regroup_columns_with_mode(
         if aligned {
             continue;
         }
-        planned.push((fragment.clone(), file_groups));
+        // Map each split back to the group it belongs to so the repack spec can
+        // keep writing to the base that owns the group's files.
+        let mut mapped = Vec::with_capacity(file_groups.len());
+        let mut all_groups_found = true;
+        for file_group in file_groups {
+            match groups
+                .iter()
+                .position(|group| file_group.iter().all(|field| group.contains(field)))
+            {
+                Some(group_idx) => mapped.push((group_idx, file_group)),
+                None => {
+                    all_groups_found = false;
+                    break;
+                }
+            }
+        }
+        if all_groups_found {
+            planned.push((fragment.clone(), mapped));
+        }
     }
 
     if planned.is_empty() {
@@ -185,15 +206,40 @@ async fn regroup_columns_with_mode(
     // root rather than failing the whole maintenance pass.
     let mut requests = Vec::with_capacity(planned.len());
     for (fragment, files) in planned {
+        let fragment_files: Vec<(DataFile, Vec<i32>)> = fragment
+            .files
+            .iter()
+            .filter_map(|file| {
+                file_top_level_fields(file, &owners).map(|tops| (file.clone(), tops))
+            })
+            .collect();
+        let mut specs = Vec::with_capacity(files.len());
+        let mut preserves_base_placement = true;
+        for (group_idx, columns) in files {
+            let Some(output_base_id) = group_output_base(
+                &groups[group_idx],
+                carried_refs[group_idx].as_ref(),
+                &fragment_files,
+            ) else {
+                preserves_base_placement = false;
+                break;
+            };
+            specs.push(RepackFileSpec {
+                columns,
+                output_base_id,
+            });
+        }
+        if !preserves_base_placement {
+            log::warn!(
+                "regroup: leaving fragment {} in the root manifest: its files span bases and \
+                 the group placement cannot be preserved",
+                fragment.id
+            );
+            continue;
+        }
         let request = RepackFragmentRequest {
             fragment_id: fragment.id,
-            files: files
-                .into_iter()
-                .map(|columns| RepackFileSpec {
-                    columns,
-                    output_base_id: None,
-                })
-                .collect(),
+            files: specs,
         };
         match plan_repack_columns_with_output_bases(
             dataset,
@@ -220,31 +266,66 @@ async fn regroup_columns_with_mode(
 
     // The commit's storage split derives its groups from the refs on the
     // manifest it starts with. Publish the regrouped field sets first so the
-    // commit does not fall back to the old (possibly oversized) groups.
+    // commit does not fall back to the old (possibly oversized) groups. A group
+    // that kept all of its previous fields carries its old ref (path, base, and
+    // index hint) so publish can find the previous group manifest and carry its
+    // owned indices forward; a split or new group starts fresh.
     let planned_refs = groups
         .iter()
-        .map(|group| ColumnManifestRef {
-            group_id: group
+        .enumerate()
+        .map(|(group_idx, group)| {
+            let carried = carried_refs[group_idx].as_ref();
+            let group_id = group
                 .iter()
                 .copied()
                 .min()
                 .and_then(|field| u32::try_from(field).ok())
-                .unwrap_or(0),
-            field_ids: group.clone(),
-            manifest_path: String::new(),
-            base_id: None,
-            manifest_size: None,
-            has_indices: None,
+                .unwrap_or(0);
+            ColumnManifestRef {
+                group_id,
+                field_ids: group.clone(),
+                // A brand-new or split group has no committed object yet. Give
+                // it a unique placeholder path so the pre-commit manifest is a
+                // structurally valid grouped manifest; `has_indices=false` lets
+                // publish skip reading it, and publish overwrites the path with
+                // the content address of the object it writes.
+                manifest_path: carried.map_or_else(
+                    || format!("_column_manifests/planned/{group_id}.manifest"),
+                    |reference| reference.manifest_path.clone(),
+                ),
+                base_id: carried.and_then(|reference| reference.base_id),
+                manifest_size: carried.and_then(|reference| reference.manifest_size),
+                has_indices: match carried {
+                    Some(reference) => reference.has_indices,
+                    None => Some(false),
+                },
+            }
         })
         .collect::<Vec<_>>();
-    let previous_refs = dataset.manifest.column_manifests.clone();
-    Arc::make_mut(&mut dataset.manifest).column_manifests = planned_refs;
+    // The commit entry checks validate the manifest they are given, so the
+    // pre-commit manifest must be structurally sound: a previous all-spanning
+    // fallback may have cleared the group flags, while the planned refs now
+    // require them. Put the caller's refs *and* flags back if the commit does
+    // not land.
+    let previous_flags = (
+        dataset.manifest.reader_feature_flags,
+        dataset.manifest.writer_feature_flags,
+    );
+    {
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        manifest.column_manifests = planned_refs;
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
+    }
     let metrics = match execute_repack_plan_with_output_bases(dataset, plan).await {
         Ok(metrics) => metrics,
         Err(error) => {
             // The planned refs were only an input to the storage split; put the
             // caller's manifest back if the commit did not land.
-            Arc::make_mut(&mut dataset.manifest).column_manifests = previous_refs;
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            manifest.column_manifests = previous_refs;
+            manifest.reader_feature_flags = previous_flags.0;
+            manifest.writer_feature_flags = previous_flags.1;
             return Err(error);
         }
     };
@@ -254,6 +335,65 @@ async fn regroup_columns_with_mode(
         files_added: metrics.files_added,
         files_removed: metrics.files_removed,
     }))
+}
+
+/// Match each regrouped field set to the previous group ref it continues.
+///
+/// A group keeps its identity only when every field of the previous ref is
+/// still in the group (the group kept or grew its fields). A group that was
+/// split into smaller parts, or a new group, has no previous ref: inheriting
+/// the old path would make publish carry the old group's indices into one of
+/// the new groups and point the ref at a manifest describing different fields.
+fn carried_refs(
+    previous: &[ColumnManifestRef],
+    groups: &[Vec<i32>],
+) -> Vec<Option<ColumnManifestRef>> {
+    groups
+        .iter()
+        .map(|group| {
+            let group_id = group
+                .iter()
+                .copied()
+                .min()
+                .and_then(|field| u32::try_from(field).ok());
+            previous
+                .iter()
+                .find(|reference| {
+                    Some(reference.group_id) == group_id
+                        && reference
+                            .field_ids
+                            .iter()
+                            .all(|field| group.contains(field))
+                })
+                .cloned()
+        })
+        .collect()
+}
+
+/// The base a group's repacked files must be written to.
+///
+/// Returns `None` when the base cannot be preserved: an existing base-owned
+/// group keeps its base even when the rewritten fragment's files came from the
+/// root; a new group follows the base of the fragment files that supply its
+/// fields, and refuses to guess when those files live on different bases.
+fn group_output_base(
+    group: &[i32],
+    carried: Option<&ColumnManifestRef>,
+    files: &[(DataFile, Vec<i32>)],
+) -> Option<Option<u32>> {
+    if let Some(reference) = carried {
+        return Some(reference.base_id);
+    }
+    let mut bases = HashSet::new();
+    for (file, tops) in files {
+        if tops.iter().any(|field| group.contains(field)) {
+            bases.insert(file.base_id);
+        }
+    }
+    match bases.len() {
+        1 => bases.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// The column sets a fragment should be split into, or `None` when the

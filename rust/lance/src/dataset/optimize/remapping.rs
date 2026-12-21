@@ -218,6 +218,17 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         dataset.manifest.version
     };
 
+    // Freshly remapped files on a true dataset-root base (branch or shallow
+    // clone source) live in this dataset's own index directory, so the new
+    // segment drops the inherited base stamp. Writable data-only bases keep
+    // their placement (and any group ownership).
+    let preserved_base_id = curr_index_meta.base_id.filter(|base_id| {
+        dataset
+            .manifest
+            .base_paths
+            .get(base_id)
+            .is_some_and(|base| !base.is_dataset_root)
+    });
     let new_index_meta = match remap_result {
         RemapResult::Drop => {
             let can_rebuild = dataset.manifest.uses_stable_row_ids()
@@ -281,7 +292,10 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             index_details: Some(Arc::new(remapped_index.index_details)),
             index_version: remapped_index.index_version as i32,
             created_at: curr_index_meta.created_at,
-            base_id: None,
+            // The remap wrote the new segment onto the same writable base as
+            // the segment it replaces, so placement (and group ownership) is
+            // preserved; a true-base inherited segment moves to the root.
+            base_id: preserved_base_id,
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
@@ -959,6 +973,16 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     };
 
+    // See the v0 path: a fresh segment keeps a writable data-only base, but
+    // drops a true dataset-root base so its files live in this dataset's own
+    // index directory.
+    let preserved_base_id = curr_index_meta.base_id.filter(|base_id| {
+        dataset
+            .manifest
+            .base_paths
+            .get(base_id)
+            .is_some_and(|base| !base.is_dataset_root)
+    });
     let mut new_index_meta = match remap_result {
         // The index type cannot be remapped (or the segment is otherwise
         // withdrawn by `remap_index`). On a tagged table that is not a drop:
@@ -986,9 +1010,8 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             created_at: curr_index_meta.created_at,
             // The files are reused as-is; for a segment inherited through a
             // shallow clone they live in the source base, so the storage
-            // base is carried along with them. (The Remapped arm below
-            // correctly resets to None: its files are freshly written into
-            // this dataset's own index directory.)
+            // base is carried along with them. The Remapped arm below keeps
+            // writable data-only bases and drops true-base stamps.
             base_id: curr_index_meta.base_id,
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
@@ -1006,7 +1029,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             index_details: Some(Arc::new(remapped_index.index_details)),
             index_version: remapped_index.index_version as i32,
             created_at: curr_index_meta.created_at,
-            base_id: None,
+            base_id: preserved_base_id,
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),

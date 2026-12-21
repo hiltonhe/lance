@@ -3246,9 +3246,19 @@ def test_pickle_grouped_column_manifest(tmp_path: Path):
     dataset.update_config({"lance.column_groups.pack_size": "1"})
     dataset.add_columns({"c": "a + 1"})
 
-    pickled = pickle.dumps(dataset)
-    unpickled = pickle.loads(pickled)
-    assert dataset.to_table() == unpickled.to_table()
+    # A grouped manifest cannot be stripped to a group-free serialized form
+    # without losing group identity/schema sharding/group-owned indices, so
+    # serialization for pickle/IPC fails explicitly instead of producing bytes
+    # that unpickle into an incomplete manifest.
+    with pytest.raises(NotImplementedError, match="column groups"):
+        pickle.dumps(dataset)
+    with pytest.raises(NotImplementedError, match="column groups"):
+        dataset._ds.serialized_manifest()
+
+    # A dataset without column groups still round-trips through pickle.
+    plain = lance.write_dataset(table, str(tmp_path / "plain.lance"))
+    unpickled = pickle.loads(pickle.dumps(plain))
+    assert plain.to_table() == unpickled.to_table()
 
 
 def test_nested_projection(tmp_path: Path):

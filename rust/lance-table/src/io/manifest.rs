@@ -15,6 +15,8 @@ use object_store::path::Path;
 use prost::Message;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::{ops::Range, sync::Arc};
 use tokio::io::AsyncWriteExt;
 use tracing::instrument;
@@ -28,10 +30,13 @@ use lance_io::{
 
 use crate::feature_flags::CoveringContract;
 use crate::format::{
-    DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction, pb,
-    pb_manifest_without_fragments,
+    BasePath, ColumnManifest, ColumnManifestRef, DataStorageFormat, Fragment, IndexMetadata, MAGIC,
+    Manifest, Transaction, pb, pb_manifest_without_fragments,
 };
 
+use super::column_manifest::{
+    read_column_manifest_checked, resolve_column_manifest_path,
+};
 use super::commit::ManifestLocation;
 
 /// Read the raw Manifest protobuf from a URI.
@@ -355,9 +360,116 @@ pub struct ManifestIndex {
     pub metadata: Option<IndexMetadata>,
 }
 
-/// Read a manifest and reassemble its column-group files. Unlike
-/// [`read_manifest`], this is the group-aware path for utilities such as GC and
-/// file enumeration that must see every data file.
+/// Resolves a registered base id to its authorized object store and root
+/// directory.
+///
+/// Readers must resolve group objects on a base through the same authorized
+/// binding as data files (explicit `base_store_params`, the primary storage
+/// authority, the session store registry and any wrappers). The runtime
+/// implements this for its storage handles; `lance-table` itself has no
+/// storage-authority context and only requires this interface.
+pub trait GroupManifestResolver: Send + Sync {
+    /// Return the authorized store and root directory for `base_id`.
+    fn resolve_base<'a>(
+        &'a self,
+        base_paths: &'a HashMap<u32, BasePath>,
+        base_id: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a>>;
+}
+
+/// A root manifest reassembled with its immutable column-group manifests.
+pub struct ManifestWithGroups {
+    /// The reassembled manifest: data files from every group merged back in.
+    pub manifest: Manifest,
+    /// The decoded group manifests, in `column_manifests` order.
+    pub groups: Vec<ColumnManifest>,
+    /// Index metadata owned by the group manifests, in group order.
+    pub group_indices: Vec<IndexMetadata>,
+}
+
+async fn resolve_group_manifest_location(
+    object_store: &ObjectStore,
+    base: &Path,
+    base_paths: &HashMap<u32, BasePath>,
+    reference: &ColumnManifestRef,
+    resolver: &dyn GroupManifestResolver,
+) -> Result<(Arc<ObjectStore>, Path)> {
+    match reference.base_id {
+        Some(base_id) => {
+            let (store, base_dir) = resolver.resolve_base(base_paths, base_id).await?;
+            Ok((
+                store,
+                resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str()),
+            ))
+        }
+        None => Ok((
+            Arc::new(object_store.clone()),
+            resolve_column_manifest_path(base, reference.manifest_path.as_str()),
+        )),
+    }
+}
+
+/// Read a manifest and reassemble its column-group files, resolving each group
+/// object on its registered base through `resolver`.
+///
+/// Unlike [`read_manifest`], this is the group-aware path for utilities such as
+/// GC, restore, commit verification and file enumeration that must see every
+/// data file. It also returns the decoded group manifests and their
+/// group-owned index metadata, so callers do not have to read them twice.
+pub async fn read_manifest_with_groups_on_bases(
+    object_store: &ObjectStore,
+    path: &Path,
+    base: &Path,
+    known_size: Option<u64>,
+    resolver: &dyn GroupManifestResolver,
+) -> Result<ManifestWithGroups> {
+    let manifest = read_manifest_root(object_store, path, known_size).await?;
+    if manifest.column_manifests.is_empty() {
+        return Ok(ManifestWithGroups {
+            manifest,
+            groups: Vec::new(),
+            group_indices: Vec::new(),
+        });
+    }
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let (store, group_path) = resolve_group_manifest_location(
+            object_store,
+            base,
+            &manifest.base_paths,
+            reference,
+            resolver,
+        )
+        .await?;
+        groups.push(
+            read_column_manifest_checked(
+                store.as_ref(),
+                &group_path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    let group_indices = groups
+        .iter()
+        .flat_map(|group| group.indices.iter().cloned())
+        .collect();
+    let manifest = manifest.reassemble_column_groups(&groups)?;
+    Ok(ManifestWithGroups {
+        manifest,
+        groups,
+        group_indices,
+    })
+}
+
+/// Read a manifest and reassemble its column-group files without an authorized
+/// base resolver.
+///
+/// Kept for callers that predate base-aware group reads: it only resolves
+/// groups stored under the dataset root. A manifest with any group on a
+/// registered base is refused instead of being read from the wrong directory;
+/// use [`read_manifest_with_groups_on_bases`] for those.
 pub async fn read_manifest_with_groups(
     object_store: &ObjectStore,
     path: &Path,
@@ -368,14 +480,23 @@ pub async fn read_manifest_with_groups(
     if manifest.column_manifests.is_empty() {
         return Ok(manifest);
     }
+    if manifest
+        .column_manifests
+        .iter()
+        .any(|reference| reference.base_id.is_some())
+    {
+        return Err(Error::not_supported_source(
+            "this manifest stores column groups on a registered base; read it through \
+             read_manifest_with_groups_on_bases with an authorized base resolver"
+                .into(),
+        ));
+    }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let group_path = crate::io::column_manifest::resolve_column_manifest_path(
-            base,
-            reference.manifest_path.as_str(),
-        );
+        let group_path =
+            resolve_column_manifest_path(base, reference.manifest_path.as_str());
         groups.push(
-            crate::io::column_manifest::read_column_manifest_checked(
+            read_column_manifest_checked(
                 object_store,
                 &group_path,
                 &reference.manifest_path,
@@ -1554,5 +1675,147 @@ mod test {
         let read_back = read_manifest(&store, &warm, None).await.unwrap();
         assert!(read_back.encoded_fragments().is_none());
         assert_eq!(read_back, manifest);
+    }
+
+    /// Resolves every base to one fixed directory, so a group object written
+    /// under a registered base can only be read through the resolver.
+    struct FixedBaseResolver {
+        store: ObjectStore,
+        base_dir: Path,
+        expected_base_id: u32,
+    }
+
+    impl GroupManifestResolver for FixedBaseResolver {
+        fn resolve_base<'a>(
+            &'a self,
+            base_paths: &'a HashMap<u32, BasePath>,
+            base_id: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a>> {
+            let is_expected = base_id == self.expected_base_id && base_paths.contains_key(&base_id);
+            let store = self.store.clone();
+            let base_dir = self.base_dir.clone();
+            Box::pin(async move {
+                if !is_expected {
+                    return Err(Error::invalid_input(format!(
+                        "unexpected base id {base_id} in resolver"
+                    )));
+                }
+                Ok((Arc::new(store), base_dir))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_manifest_with_groups_resolves_registered_bases() {
+        let store = ObjectStore::memory();
+        let dataset_base = Path::from("dataset");
+        let external_base = Path::from("external_base");
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let a_file = crate::format::DataFile::new_legacy_from_fields("a.lance", vec![0], None);
+        let mut b_file =
+            crate::format::DataFile::new_legacy_from_fields("b.lance", vec![1], None);
+        b_file.base_id = Some(7);
+        let mut fragment = Fragment::new(0);
+        fragment.files = vec![a_file, b_file];
+        let logical = Manifest::new(
+            schema,
+            Arc::new(vec![fragment]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        let mut split = logical.split_for_storage(1).unwrap().unwrap();
+
+        let index_uuid = uuid::Uuid::new_v4();
+        let mut groups = Vec::with_capacity(split.groups.len());
+        for (reference, group) in split
+            .root
+            .column_manifests
+            .iter_mut()
+            .zip(split.groups.iter_mut())
+        {
+            let base_dir = match reference.base_id {
+                Some(7) => external_base.clone(),
+                None => dataset_base.clone(),
+                other => panic!("unexpected group base {other:?}"),
+            };
+            if reference.base_id == Some(7) {
+                group.indices.push(IndexMetadata {
+                    uuid: index_uuid,
+                    name: "idx_b".to_string(),
+                    fields: vec![1],
+                    covering_fields: vec![],
+                    dataset_version: 1,
+                    fragment_bitmap: None,
+                    index_details: None,
+                    index_version: 0,
+                    created_at: None,
+                    base_id: Some(7),
+                    files: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    local_fragment_aliases: Default::default(),
+                    minor_version: 0,
+                });
+            }
+            let (relative, size) =
+                crate::io::column_manifest::write_column_manifest(&store, &base_dir, group)
+                    .await
+                    .unwrap();
+            reference.manifest_path = relative.as_ref().to_string();
+            reference.manifest_size = Some(size);
+            reference.has_indices = Some(!group.indices.is_empty());
+            groups.push(group.clone());
+        }
+        split.root.base_paths.insert(
+            7,
+            BasePath {
+                id: 7,
+                name: None,
+                is_dataset_root: false,
+                path: "memory://external_base".to_string(),
+            },
+        );
+        crate::feature_flags::apply_feature_flags(&mut split.root, false, false).unwrap();
+        for flags in [
+            &mut split.root.reader_feature_flags,
+            &mut split.root.writer_feature_flags,
+        ] {
+            *flags |= crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
+        }
+        let expected = split.root.clone().reassemble_column_groups(&groups).unwrap();
+        let root_path = Path::from("dataset/_versions/1.manifest");
+        write_manifest_file(&store, &root_path, &mut split.root).await;
+
+        let resolver = FixedBaseResolver {
+            store: store.clone(),
+            base_dir: external_base,
+            expected_base_id: 7,
+        };
+        let read = read_manifest_with_groups_on_bases(
+            &store,
+            &root_path,
+            &dataset_base,
+            None,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.manifest.schema, expected.schema);
+        assert_eq!(read.manifest.fragments, expected.fragments);
+        assert_eq!(read.groups.len(), 2);
+        assert_eq!(read.group_indices.len(), 1);
+        assert_eq!(read.group_indices[0].uuid, index_uuid);
+        assert_eq!(read.group_indices[0].base_id, Some(7));
+
+        // The resolver-less compatibility helper must refuse base-resident
+        // groups instead of reading the wrong directory.
+        let error = read_manifest_with_groups(&store, &root_path, &dataset_base, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     }
 }

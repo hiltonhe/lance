@@ -25,7 +25,8 @@ import java.util.Optional;
  * <p>Every new column added by {@link
  * Dataset#addColumnsWithGroupSpecs(org.lance.schema.SqlExpressions, List, Optional)} or {@link
  * Dataset#addColumnsWithGroupSpecs(org.apache.arrow.c.ArrowArrayStream, List, Optional)} must be
- * listed in exactly one spec's {@code columns}.
+ * listed in exactly one spec's {@code columns}. For the single-group convenience overloads, an
+ * empty {@code columns} list is accepted and means every new column produced by the call.
  */
 public final class ColumnGroupSpec {
   private final String name;
@@ -82,7 +83,6 @@ public final class ColumnGroupSpec {
       this.name = Preconditions.checkNotNull(name, "name must not be null");
       this.version = Preconditions.checkNotNull(version, "version must not be null");
       this.columns = List.copyOf(Preconditions.checkNotNull(columns, "columns must not be null"));
-      Preconditions.checkArgument(!this.columns.isEmpty(), "columns must not be empty");
     }
 
     public Builder mode(ColumnGroupWriteMode mode) {

@@ -22,8 +22,9 @@ use uuid::Uuid;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, ColumnManifestRef, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{
-    COVERING_FLAGS, FLAG_COLUMN_GROUP_MANIFEST, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
-    STICKY_READER_FLAGS, STICKY_WRITER_FLAGS, has_deprecated_v2_feature_flag,
+    COVERING_FLAGS, FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, FLAG_COLUMN_GROUP_SCHEMA,
+    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS,
+    has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -741,19 +742,32 @@ impl Manifest {
         self.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0
     }
 
-    /// Creates a serialized copy of the manifest, suitable for IPC or temp storage
-    /// and can be used to create a dataset
-    /// Return a storage-complete copy with the column-group refs removed.
+    /// Whether this manifest carries any column-group state: group references,
+    /// any of the column-group feature flags, or a sharded schema directory.
+    pub fn has_column_groups(&self) -> bool {
+        !self.column_manifests.is_empty()
+            || !self.schema_directory.is_empty()
+            || (self.reader_feature_flags | self.writer_feature_flags)
+                & (FLAG_COLUMN_GROUP_MANIFEST | FLAG_COLUMN_GROUP_SCHEMA | FLAG_COLUMN_GROUP_INDEX)
+                != 0
+    }
+
+    /// Return a copy with column-group state removed, for transports that cannot
+    /// resolve group objects (column-group design v3.4 §9.6).
     ///
-    /// This is for byte-oriented transports (bindings, IPC) that receive the
-    /// fully reassembled manifest: the group objects are a storage detail and
-    /// the receiver cannot resolve them. The copy keeps every fragment file.
-    pub fn without_column_groups(&self) -> Self {
-        let mut manifest = self.clone();
-        manifest.column_manifests.clear();
-        manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
-        manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
-        manifest
+    /// Dropping the group refs from a grouped table would lose the group
+    /// definitions, group-owned indices, schema directory and high-water state,
+    /// and could turn a grouped root into an unreadable or dangling manifest.
+    /// A grouped manifest is therefore refused instead of silently degraded; an
+    /// ungrouped (L0) manifest is returned unchanged.
+    pub fn without_column_groups(&self) -> Result<Self> {
+        if self.has_column_groups() {
+            return Err(Error::not_supported(
+                "cannot drop column groups from a grouped table: this would lose column-group \
+                 state. Serialize the table with a group-aware path or write a new table instead.",
+            ));
+        }
+        Ok(self.clone())
     }
 
     pub fn serialized(&self) -> Vec<u8> {
@@ -2818,7 +2832,7 @@ mod tests {
     }
 
     #[test]
-    fn without_column_groups_keeps_files_but_drops_refs() {
+    fn without_column_groups_rejects_grouped_manifest() {
         let mut manifest = Manifest::new(
             Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
                 "col_0",
@@ -2841,16 +2855,44 @@ mod tests {
         manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
         manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
 
-        let stripped = manifest.without_column_groups();
-        assert!(stripped.column_manifests.is_empty());
-        assert_eq!(
-            stripped.reader_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
-            0
+        let error = manifest.without_column_groups().unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+
+        // Any residual group state alone is enough to refuse the downgrade.
+        let mut only_index = manifest.clone();
+        only_index.column_manifests.clear();
+        only_index.reader_feature_flags = FLAG_COLUMN_GROUP_INDEX;
+        only_index.writer_feature_flags = FLAG_COLUMN_GROUP_INDEX;
+        assert!(only_index.without_column_groups().is_err());
+
+        let mut only_schema = manifest.clone();
+        only_schema.column_manifests.clear();
+        only_schema.reader_feature_flags = FLAG_COLUMN_GROUP_SCHEMA;
+        only_schema.writer_feature_flags = FLAG_COLUMN_GROUP_SCHEMA;
+        assert!(only_schema.without_column_groups().is_err());
+
+        let mut only_directory = manifest;
+        only_directory.column_manifests.clear();
+        only_directory.reader_feature_flags = 0;
+        only_directory.writer_feature_flags = 0;
+        only_directory.schema_directory = vec![("col_0".to_string(), 0)];
+        assert!(only_directory.without_column_groups().is_err());
+    }
+
+    #[test]
+    fn without_column_groups_preserves_ungrouped_manifest() {
+        let manifest = Manifest::new(
+            Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "col_0",
+                DataType::Int32,
+                true,
+            )]))
+            .unwrap(),
+            Arc::new(Vec::new()),
+            DataStorageFormat::default(),
+            HashMap::new(),
         );
-        assert_eq!(
-            stripped.writer_feature_flags & FLAG_COLUMN_GROUP_MANIFEST,
-            0
-        );
-        assert_eq!(stripped.fragments.len(), manifest.fragments.len());
+        let kept = manifest.without_column_groups().unwrap();
+        assert_eq!(kept, manifest);
     }
 }

@@ -32,7 +32,10 @@ use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::{read_manifest_indexes, read_manifest_with_groups};
+use lance_table::io::manifest::{
+    ManifestWithGroups, read_manifest_indexes, read_manifest_with_groups_on_bases,
+};
+use lance_table_runtime::TableStorage;
 use object_store::path::Path;
 
 use super::remove_prefix;
@@ -117,6 +120,9 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
     let base = dataset.table_state.base.clone();
     let object_store = dataset.table_state.object_store.clone();
     let commit_handler = dataset.table_state.commit_handler.clone();
+    // Group manifests can live on registered bases. Resolve them through the
+    // same authorized storage binding as data files rather than a bare URI.
+    let storage = dataset.table_state.to_storage();
 
     let (tx_manifest, rx_manifest) = tokio::sync::mpsc::channel::<Result<ScannedManifest>>(2);
     let (tx_locations, rx_locations) =
@@ -138,6 +144,7 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
     spawn_reader(
         object_store,
         base,
+        storage,
         rx_locations,
         tx_manifest,
         &inflight_mem,
@@ -199,6 +206,7 @@ fn spawn_lister(
 fn spawn_reader(
     object_store: Arc<lance_io::object_store::ObjectStore>,
     base: Path,
+    storage: TableStorage,
     mut rx_locations: tokio::sync::mpsc::Receiver<ManifestLocation>,
     tx_manifest: tokio::sync::mpsc::Sender<Result<ScannedManifest>>,
     inflight_mem: &Arc<AtomicUsize>,
@@ -248,20 +256,29 @@ fn spawn_reader(
 
                             let object_store = object_store.clone();
                             let base = base.clone();
+                            let storage = storage.clone();
                             in_flight.push(Box::pin(async move {
-                                let manifest = read_manifest_with_groups(
+                                let ManifestWithGroups {
+                                    manifest,
+                                    group_indices,
+                                    ..
+                                } = read_manifest_with_groups_on_bases(
                                     &object_store,
                                     &location.path,
                                     &base,
                                     location.size,
+                                    &storage,
                                 )
                                 .await?;
-                                let indexes = read_manifest_indexes(
+                                let mut indexes = read_manifest_indexes(
                                     &object_store,
                                     &location,
                                     &manifest,
                                 )
                                 .await?;
+                                // Group-owned indices live in the group objects,
+                                // not the root index section.
+                                indexes.extend(group_indices);
                                 Ok(ScannedManifest {
                                     manifest: Arc::new(manifest),
                                     manifest_path: remove_prefix(&location.path, &base)

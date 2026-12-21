@@ -41,7 +41,9 @@ use crate::format::{
 };
 use crate::io::{
     commit::CommitHandler,
-    manifest::{read_manifest_indexes, read_manifest_with_groups},
+    manifest::{
+        GroupManifestResolver, read_manifest_indexes, read_manifest_with_groups_on_bases,
+    },
 };
 use crate::rowids::version::build_version_meta;
 use crate::rowids::{read_row_ids, write_row_ids};
@@ -233,6 +235,16 @@ pub(super) fn apply_range_segments(
     Ok(())
 }
 
+/// Append group-owned index metadata to a root index listing, skipping entries
+/// the root section already carries.
+fn merge_group_indices(indices: &mut Vec<IndexMetadata>, group_indices: Vec<IndexMetadata>) {
+    for index in group_indices {
+        if !indices.iter().any(|existing| existing.uuid == index.uuid) {
+            indices.push(index);
+        }
+    }
+}
+
 impl Transaction {
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
@@ -308,17 +320,29 @@ impl Transaction {
         version: u64,
         target_indices: &[IndexMetadata],
         current_manifest: &Manifest,
+        resolver: &dyn GroupManifestResolver,
     ) -> Result<()> {
         let has_mem_wal =
             |indices: &[IndexMetadata]| indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME);
         let holder = if has_mem_wal(target_indices) {
             Some("target")
-        } else if current_manifest.index_section.is_some() {
+        } else if current_manifest.index_section.is_some()
+            || !current_manifest.column_manifests.is_empty()
+        {
             let location = commit_handler
                 .resolve_version_location(base_path, current_manifest.version, &object_store.inner)
                 .await?;
-            let current_indices =
-                read_manifest_indexes(object_store, &location, current_manifest).await?;
+            let read = read_manifest_with_groups_on_bases(
+                object_store,
+                &location.path,
+                base_path,
+                location.size,
+                resolver,
+            )
+            .await?;
+            let mut current_indices =
+                read_manifest_indexes(object_store, &location, &read.manifest).await?;
+            merge_group_indices(&mut current_indices, read.group_indices);
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -341,6 +365,7 @@ impl Transaction {
         config: &ManifestBuildConfig,
         tx_path: &str,
         current_manifest: &Manifest,
+        resolver: &dyn GroupManifestResolver,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         // Restore dispatches separately from the prepared build path, and it
         // has no use for a definitions list: ignoring one silently would lose
@@ -353,9 +378,19 @@ impl Transaction {
         let location = commit_handler
             .resolve_version_location(base_path, version, &object_store.inner)
             .await?;
-        let mut manifest =
-            read_manifest_with_groups(object_store, &location.path, base_path, location.size)
-                .await?;
+        // Read the target snapshot through base-aware group resolution: a group
+        // restored on a registered base must be loaded from that base, not from
+        // the dataset root.
+        let read = read_manifest_with_groups_on_bases(
+            object_store,
+            &location.path,
+            base_path,
+            location.size,
+            resolver,
+        )
+        .await?;
+        let mut manifest = read.manifest;
+        let group_indices = read.group_indices;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.
@@ -371,7 +406,11 @@ impl Transaction {
         }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
+        // Group-owned indices are not in the root index section. Restore
+        // reinstates the snapshot's complete index list, so include them; the
+        // publish carry-forward then sees the same live index set.
+        let mut indices = read_manifest_indexes(object_store, &location, &manifest).await?;
+        merge_group_indices(&mut indices, group_indices);
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
             object_store,
@@ -380,6 +419,7 @@ impl Transaction {
             version,
             &indices,
             current_manifest,
+            resolver,
         )
         .await?;
         manifest.max_fragment_id = manifest

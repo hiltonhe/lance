@@ -367,6 +367,7 @@ mod tests {
             group_index_uuids: Default::default(),
             group_paths_by_base: Default::default(),
             group_paths: [path("_column_manifests/ab/abc.manifest")].into(),
+            base_references_complete: false,
             frag_reuse_map_ids: ["map-1".to_string()].into(),
         }
     }

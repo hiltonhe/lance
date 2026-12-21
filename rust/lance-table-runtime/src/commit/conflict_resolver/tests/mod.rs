@@ -20,6 +20,7 @@ use crate::test_util::test_commit_table as test_dataset;
 mod config_replacement;
 mod conflicts;
 mod index_and_config;
+mod merge_delta;
 mod messages;
 mod rebase;
 

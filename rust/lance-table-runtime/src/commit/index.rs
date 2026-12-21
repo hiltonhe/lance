@@ -33,7 +33,7 @@ use super::migration::migrate_indices;
 
 /// Append index metadata owned by column-group manifests, skipping entries the
 /// root listing already carries.
-async fn append_group_indices(
+pub(super) async fn append_group_indices(
     state: &TableState,
     manifest: &Manifest,
     indices: &mut Vec<IndexMetadata>,
@@ -53,6 +53,7 @@ async fn append_group_indices(
         return Ok(());
     }
     let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
+    let storage = state.to_storage();
     for reference in &manifest.column_manifests {
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
@@ -69,13 +70,9 @@ async fn append_group_indices(
         let group = if let Some(group) = cached {
             group
         } else {
-            let (store, path) = crate::manifest::group_manifest_location(
-                &state.object_store,
-                &state.base,
-                &manifest.base_paths,
-                reference,
-            )
-            .await?;
+            let (store, path) = storage
+                .group_manifest_location(&manifest.base_paths, reference)
+                .await?;
             let group = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -197,7 +194,15 @@ impl Table {
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
         if let Some(snapshot) = self.state.catch_up_snapshot(&self.manifest) {
-            return Ok(snapshot.indices.clone().unwrap_or_default());
+            // A catch-up snapshot's stored index list may cover only the root
+            // section (older snapshots, or a publication whose build did not
+            // attach group-owned indices). Group-owned indices are not in the
+            // root section, so make sure the listing is complete before
+            // returning it: callers derive conflict checks, feature flags and
+            // index coverage from this list.
+            let mut indices = snapshot.indices.as_deref().cloned().unwrap_or_default();
+            append_group_indices(&self.state, &self.manifest, &mut indices).await?;
+            return Ok(Arc::new(indices));
         }
         // 1. TaggedManifest keeps its exact existing path unchanged.
         if self.state.selected_manifest(&self.manifest).is_some() {

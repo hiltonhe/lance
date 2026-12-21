@@ -1190,8 +1190,9 @@ public class Dataset implements Closeable {
   /**
    * Add new columns into one business column group in one commit.
    *
-   * <p>Convenience overload for a single {@link ColumnGroupSpec}; every column produced by {@code
-   * sqlExpressions} must be listed in the spec's columns.
+   * <p>Convenience overload for a single {@link ColumnGroupSpec}. Every column produced by {@code
+   * sqlExpressions} belongs to the group; an empty {@link ColumnGroupSpec#getColumns()} means all
+   * of them, matching the Python and Rust single-group semantics.
    */
   public void addColumnsWithGroups(
       SqlExpressions sqlExpressions, ColumnGroupSpec groupSpec, Optional<Long> batchSize) {
@@ -1227,8 +1228,8 @@ public class Dataset implements Closeable {
   /**
    * Add new columns read from an Arrow stream into one business column group in one commit.
    *
-   * <p>Convenience overload for a single {@link ColumnGroupSpec}; every column in the stream must
-   * be listed in the spec's columns.
+   * <p>Convenience overload for a single {@link ColumnGroupSpec}. Every column in the stream
+   * belongs to the group; an empty {@link ColumnGroupSpec#getColumns()} means all of them.
    */
   public void addColumnsWithGroups(
       ArrowArrayStream stream, ColumnGroupSpec groupSpec, Optional<Long> batchSize) {

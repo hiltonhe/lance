@@ -18,6 +18,7 @@ import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.operation.MergeDelta;
 import org.lance.schema.SqlExpressions;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -38,6 +39,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -57,6 +60,7 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -551,6 +555,114 @@ public class ColumnGroupTest {
         assertArrayEquals(
             IntStream.rangeClosed(100, 107).toArray(), readIntColumn(overwritten, "c0", 8));
       }
+    }
+  }
+
+  @ParameterizedTest(name = "high-bit base ID {0}")
+  @ValueSource(longs = {1L << 31, 0xFFFFFFFFL})
+  public void testHighBitBaseIdRoundTrip(long baseId) throws Exception {
+    requireColumnGroups();
+    int baseIdBits = (int) baseId;
+    String baseName = Long.toUnsignedString(baseId);
+    Path highBase = Files.createDirectory(tempDir.resolve("high_base_" + baseName));
+    String uri = tempDir.resolve("high_base_group_" + baseName + ".lance").toString();
+    try (Dataset dataset =
+        writeDataset(
+            uri,
+            Arrays.asList("id", "time"),
+            8,
+            ColumnGroupMode.fixed(2),
+            Arrays.asList(
+                new BasePath(baseIdBits, Optional.of("archive"), highBase.toString(), false)),
+            4)) {
+      dataset.addColumnsWithGroups(
+          new SqlExpressions.Builder().withExpression("label", "id * 2").build(),
+          ColumnGroupSpec.builder("labels", "v1", Collections.singletonList("label"))
+              .mode(ColumnGroupWriteMode.NEW_GENERATION)
+              .baseId(baseIdBits)
+              .build(),
+          Optional.empty());
+
+      ColumnGroupInfo labels = findGroup(dataset.listColumnGroups(), "labels");
+      assertEquals(Optional.of(baseIdBits), labels.getBaseId());
+      assertEquals(
+          baseId,
+          Integer.toUnsignedLong(labels.getBaseId().orElseThrow(AssertionError::new)),
+          "listColumnGroups() must preserve high-bit baseId bits");
+
+      ScalarIndexParams btree = ScalarIndexParams.create("btree");
+      IndexParams indexParams = IndexParams.builder().setScalarIndexParams(btree).build();
+      Index index =
+          dataset.createIndex(
+              IndexOptions.builder(Collections.singletonList("label"), IndexType.BTREE, indexParams)
+                  .withIndexName("label_idx")
+                  .withBaseId(baseIdBits)
+                  .build());
+      assertEquals(Optional.of(baseIdBits), index.baseId());
+      assertEquals(
+          baseId,
+          Integer.toUnsignedLong(index.baseId().orElseThrow(AssertionError::new)),
+          "createIndex() must return the requested high-bit baseId bits");
+    }
+  }
+
+  @Test
+  public void testGroupedAddColumnsReadsMergeDeltaTransaction() throws Exception {
+    requireColumnGroups();
+    String uri = tempDir.resolve("merge_delta_txn").toString();
+    try (Dataset dataset =
+        writeDataset(uri, Arrays.asList("id", "time"), 8, ColumnGroupMode.fixed(2), bases(), 4)) {
+      dataset.addColumnsWithGroups(
+          new SqlExpressions.Builder().withExpression("label", "id + 1").build(),
+          ColumnGroupSpec.builder("labels", "v1", Collections.singletonList("label"))
+              .mode(ColumnGroupWriteMode.NEW_GENERATION)
+              .build(),
+          Optional.empty());
+
+      try (Transaction transaction = dataset.readTransaction().orElseThrow()) {
+        assertEquals(2L, transaction.readVersion());
+        MergeDelta operation = assertInstanceOf(MergeDelta.class, transaction.operation());
+        assertFalse(operation.preservesNullability());
+        assertEquals(
+            Arrays.asList("id", "time", "label"),
+            operation.schema().getFields().stream()
+                .map(Field::getName)
+                .collect(Collectors.toList()));
+        assertEquals(dataset.getFragments().size(), operation.fragments().size());
+        // The delta carries only the files this commit added to existing fragments.
+        assertTrue(
+            operation.fragments().stream().allMatch(fragment -> fragment.getFiles().size() == 1));
+      }
+    }
+  }
+
+  @Test
+  public void testSingleGroupEmptyColumnsMeansAllNewColumns() throws Exception {
+    requireColumnGroups();
+    String uri = tempDir.resolve("single_group_all_columns").toString();
+    try (Dataset dataset =
+        writeDataset(
+            uri,
+            Arrays.asList("id", "time"),
+            8,
+            ColumnGroupMode.fixed(2),
+            Collections.emptyList(),
+            4)) {
+      dataset.addColumnsWithGroups(
+          new SqlExpressions.Builder()
+              .withExpression("all_a", "id + 1")
+              .withExpression("all_b", "id + 2")
+              .build(),
+          ColumnGroupSpec.builder("all_labels", "v1", Collections.emptyList())
+              .mode(ColumnGroupWriteMode.NEW_GENERATION)
+              .build(),
+          Optional.empty());
+
+      assertGroup(
+          dataset.listColumnGroups(),
+          "all_labels",
+          Optional.empty(),
+          Arrays.asList("all_a", "all_b"));
     }
   }
 }

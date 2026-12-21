@@ -12,7 +12,7 @@ use super::updater::ColumnGroupWriteTarget;
 use super::{
     Dataset,
     transaction::{Operation, Transaction, TransactionBuilder},
-    write::cleanup_data_fragments,
+    write::{TargetBaseInfo, cleanup_data_fragments},
 };
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::index::loading::load_all_indices;
@@ -512,14 +512,12 @@ pub(super) async fn move_column_group(
             "column group base id {target_base} is not registered on this dataset"
         )));
     }
+    dataset.ensure_writable_group_base(target_base)?;
     let reference = find_column_group(dataset, name, version)?.clone();
-    let (group_store, group_path) = crate::dataset::group_manifest_location(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        &dataset.manifest.base_paths,
-        &reference,
-    )
-    .await?;
+    let (group_store, group_path) = dataset
+        .table_view()
+        .group_manifest_location(&reference)
+        .await?;
     let group = read_column_manifest_checked(
         group_store.as_ref(),
         &group_path,
@@ -866,6 +864,17 @@ fn validate_column_group_targets(dataset: &Dataset, specs: &[ColumnGroupSpec]) -
             return Err(Error::invalid_input(format!(
                 "column group base id {base_id} is not registered on this dataset"
             )));
+        }
+        if let Some(base_id) = spec.base_id {
+            dataset.ensure_writable_group_base(base_id)?;
+        }
+        if matches!(
+            spec.mode,
+            ColumnGroupWriteMode::Append | ColumnGroupWriteMode::Ensure
+        ) && let Some(reference) = column_group_ref_by_key(dataset, &(name.clone(), version.clone()))
+            && let Some(base_id) = reference.base_id
+        {
+            dataset.ensure_writable_group_base(base_id)?;
         }
         if specs.len() > 1 && spec.columns.is_empty() {
             return Err(Error::invalid_input(
@@ -1570,10 +1579,49 @@ pub(super) async fn cleanup_new_column_data_files(
         .collect::<Vec<_>>();
 
     let dataset = first_fragment.dataset();
+    // `add_columns` can write to registered bases. Cleanup must delete those
+    // files through the base's own store and directory layout; otherwise
+    // `cleanup_data_fragments` skips entries whose base id it cannot resolve
+    // and the failed attempt leaks new files on the base.
+    let mut base_ids: Vec<u32> = fragments_to_cleanup
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .filter_map(|file| file.base_id)
+        .collect();
+    base_ids.sort_unstable();
+    base_ids.dedup();
+    let mut target_bases = Vec::with_capacity(base_ids.len());
+    for base_id in base_ids {
+        let Some(base_path) = dataset.manifest.base_paths.get(&base_id) else {
+            log::warn!(
+                "add_columns cleanup: base {base_id} is not registered on the dataset; \
+                 leaving its newly written files in place"
+            );
+            continue;
+        };
+        let resolved = match dataset.object_store(Some(base_id)).await {
+            Ok(object_store) => base_path
+                .extract_path(dataset.session().store_registry())
+                .map(|base_dir| TargetBaseInfo {
+                    base_id,
+                    object_store,
+                    base_dir,
+                    is_dataset_root: base_path.is_dataset_root,
+                }),
+            Err(error) => Err(error),
+        };
+        match resolved {
+            Ok(base) => target_bases.push(base),
+            Err(error) => log::warn!(
+                "add_columns cleanup: cannot resolve base {base_id}; leaving its newly \
+                 written files in place: {error}"
+            ),
+        }
+    }
     cleanup_data_fragments(
         &dataset.table_state.object_store,
         &dataset.table_state.base,
-        None,
+        (!target_bases.is_empty()).then_some(target_bases.as_slice()),
         &fragments_to_cleanup,
     )
     .await;

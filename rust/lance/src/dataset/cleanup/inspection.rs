@@ -8,12 +8,16 @@ use super::expiry::{
 };
 use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
+use super::{
+    BaseDataReferences, CleanupAction, CleanupInspection, CleanupTask, ExpiredManifest,
+    ReferencedFiles, manifest_uses_column_groups_or_bases,
+};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_table_runtime::TableStorage;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::column_manifest::read_column_manifest_checked;
@@ -332,6 +336,7 @@ impl ReferencedFiles {
             group_index_uuids,
             group_paths_by_base,
             group_paths,
+            base_references_complete,
             frag_reuse_map_ids,
         } = other;
         union_max(&mut self.data_paths, data_paths);
@@ -346,6 +351,7 @@ impl ReferencedFiles {
         for (base_id, uuids) in group_index_uuids {
             union(self.group_index_uuids.entry(base_id).or_default(), uuids);
         }
+        self.base_references_complete |= base_references_complete;
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
     }
 }
@@ -373,29 +379,45 @@ pub(super) async fn read_manifest_with_groups_on_bases(
     path: &Path,
     base: &Path,
     known_size: Option<u64>,
+    storage: Option<&TableStorage>,
 ) -> Result<Manifest> {
     let manifest = read_manifest_root(object_store, path, known_size).await?;
-    reassemble_cleanup_groups(object_store, base, manifest).await
+    reassemble_cleanup_groups(object_store, base, manifest, storage).await
 }
 
 /// Reassemble `manifest`'s column-group references on their registered bases.
+///
+/// Root-resident groups are read from the listed `object_store`/`base` (which
+/// may be a branch root); groups on a registered base use `storage` so their
+/// store binding (credentials, wrappers, registered base stores) matches data
+/// file access. Callers without storage fall back to the bare resolver.
 async fn reassemble_cleanup_groups(
     object_store: &ObjectStore,
     base: &Path,
     manifest: Manifest,
+    storage: Option<&TableStorage>,
 ) -> Result<Manifest> {
     if manifest.column_manifests.is_empty() {
         return Ok(manifest);
     }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let (store, group_path) = crate::dataset::group_manifest_location(
-            object_store,
-            base,
-            &manifest.base_paths,
-            reference,
-        )
-        .await?;
+        let (store, group_path) = match (reference.base_id, storage) {
+            (Some(_), Some(storage)) => {
+                storage
+                    .group_manifest_location(&manifest.base_paths, reference)
+                    .await?
+            }
+            _ => {
+                crate::dataset::group_manifest_location(
+                    object_store,
+                    base,
+                    &manifest.base_paths,
+                    reference,
+                )
+                .await?
+            }
+        };
         groups.push(
             read_column_manifest_checked(
                 store.as_ref(),
@@ -414,6 +436,7 @@ async fn read_cleanup_manifest<'p>(
     location: &ManifestLocation,
     base: &Path,
     include_indexes: bool,
+    storage: Option<&TableStorage>,
     budget: Option<&'p ManifestBudget>,
 ) -> Result<CleanupManifest<'p>> {
     telemetry::record_manifest_open();
@@ -430,7 +453,7 @@ async fn read_cleanup_manifest<'p>(
         }
         None => (encoded.decode()?, None),
     };
-    let manifest = reassemble_cleanup_groups(object_store, base, manifest).await?;
+    let manifest = reassemble_cleanup_groups(object_store, base, manifest, storage).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
@@ -459,10 +482,20 @@ pub(super) async fn read_listed_manifest<'p>(
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
+    storage: Option<&TableStorage>,
     budget: Option<&'p ManifestBudget>,
 ) -> (ManifestLocation, Result<CleanupManifest<'p>>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(object_store, &location, base, include_indexes, budget).await {
+    match read_cleanup_manifest(
+        object_store,
+        &location,
+        base,
+        include_indexes,
+        storage,
+        budget,
+    )
+    .await
+    {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -474,9 +507,15 @@ pub(super) async fn read_listed_manifest<'p>(
                 e_tag: None,
                 ..location
             };
-            let read =
-                read_cleanup_manifest(object_store, &location, base, include_indexes, budget)
-                    .await;
+            let read = read_cleanup_manifest(
+                object_store,
+                &location,
+                base,
+                include_indexes,
+                storage,
+                budget,
+            )
+            .await;
             (location, read)
         }
         read => (location, read),
@@ -514,11 +553,13 @@ impl<'a> CleanupTask<'a> {
                     )
                     .await?;
                 telemetry::record_manifest_open();
+                let storage = self.dataset.table_state.to_storage();
                 let manifest = read_manifest_with_groups_on_bases(
                     &self.dataset.table_state.object_store,
                     &location.path,
                     &self.dataset.table_state.base,
                     location.size,
+                    Some(&storage),
                 )
                 .await?;
                 ensure_can_read_manifest(&manifest)?;
@@ -701,8 +742,15 @@ impl<'a> CleanupTask<'a> {
                 self.action,
                 super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
             );
+        // Old column-group manifests and data-only base objects are only
+        // deletable with proof from the expired manifests that referenced
+        // them. Skipping the read would hide the group references and index
+        // UUIDs that separate base index directories from data and sidecars.
+        let needs_group_reference_evidence =
+            manifest_uses_column_groups_or_bases(&self.dataset.manifest);
         if self.policy.delete_unverified
             && !validate_managed
+            && !needs_group_reference_evidence
             && expiry.is_expired_by_version(location.version)
         {
             let mut inspection = inspection.lock().unwrap();
@@ -731,11 +779,13 @@ impl<'a> CleanupTask<'a> {
         // referenced.
 
         let tagged = expiry.is_tagged(location.version);
+        let storage = self.dataset.table_state.to_storage();
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
             &self.dataset.table_state.base,
             true,
+            Some(&storage),
             Some(&self.manifest_budget),
         )
         .await;
@@ -787,6 +837,17 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
+        // A distributed worker only knows the references the protocol
+        // transports. Refuse to scan a grouped/base manifest instead of
+        // letting its group objects become deletion candidates.
+        if matches!(self.action, CleanupAction::DistributedScan)
+            && manifest_uses_column_groups_or_bases(&manifest)
+        {
+            return Err(Error::not_supported(format!(
+                "Distributed cleanup encountered manifest version {} with column groups or data-only base paths; base object references are not transported by the distributed protocol. No objects were deleted",
+                manifest.version
+            )));
+        }
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
@@ -826,11 +887,10 @@ impl<'a> CleanupTask<'a> {
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
-        let group_index_uuids = if in_working_set {
-            self.load_group_index_uuids(&manifest).await?
-        } else {
-            HashMap::new()
-        };
+        // Load group-owned index UUIDs for expired manifests too: they are the
+        // evidence that a base index directory belonged to a finished commit
+        // rather than an in-progress write, mirroring root index metadata.
+        let group_index_uuids = self.load_group_index_uuids(&manifest).await?;
         let base = self.dataset.table_state.base.clone();
         let store = Arc::clone(&self.dataset.table_state.object_store);
         // The closure holds the last reference, so the CPU pool also pays for
@@ -909,14 +969,11 @@ impl<'a> CleanupTask<'a> {
         manifest: &Manifest,
     ) -> Result<HashMap<u32, HashSet<String>>> {
         let mut by_base: HashMap<u32, HashSet<String>> = HashMap::new();
+        let storage = self.dataset.table_state.to_storage();
         for reference in &manifest.column_manifests {
-            let (store, path) = crate::dataset::group_manifest_location(
-                &self.dataset.table_state.object_store,
-                &self.dataset.table_state.base,
-                &manifest.base_paths,
-                reference,
-            )
-            .await?;
+            let (store, path) = storage
+                .group_manifest_location(&manifest.base_paths, reference)
+                .await?;
             let group = match read_column_manifest_checked(
                 store.as_ref(),
                 &path,
@@ -959,14 +1016,12 @@ impl<'a> CleanupTask<'a> {
             &mut inspection.verified_files
         };
 
-        if in_working_set {
-            for (base_id, uuids) in group_index_uuids {
-                referenced_files
-                    .group_index_uuids
-                    .entry(*base_id)
-                    .or_default()
-                    .extend(uuids.iter().cloned());
-            }
+        for (base_id, uuids) in group_index_uuids {
+            referenced_files
+                .group_index_uuids
+                .entry(*base_id)
+                .or_default()
+                .extend(uuids.iter().cloned());
         }
 
         for index in indexes {

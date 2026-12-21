@@ -108,11 +108,13 @@ impl<'a> CleanupTask<'a> {
                         return Ok(Some(version));
                     };
                     super::telemetry::record_manifest_open();
+                    let storage = state.to_storage();
                     read_manifest_with_groups_on_bases(
                         &state.object_store,
                         &location.path,
                         &state.base,
                         location.size,
+                        Some(&storage),
                     )
                     .await
                     .map(Arc::new)
@@ -129,11 +131,13 @@ impl<'a> CleanupTask<'a> {
                             )
                             .await?;
                         super::telemetry::record_manifest_open();
+                        let storage = state.to_storage();
                         read_manifest_with_groups_on_bases(
                             &state.object_store,
                             &location.path,
                             &state.base,
                             location.size,
+                            Some(&storage),
                         )
                         .await
                         .map(Arc::new)
@@ -276,11 +280,13 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
+        let storage = self.dataset.table_state.to_storage();
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
             branch_root,
             inspect_lineage,
+            Some(&storage),
             None,
         )
         .await;

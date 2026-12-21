@@ -174,6 +174,10 @@ public class Index {
     return Optional.ofNullable(indexDetails);
   }
 
+  /**
+   * Registered base holding this index segment as unsigned int bits, or empty when the segment
+   * lives on primary storage.
+   */
   public Optional<Integer> baseId() {
     return Optional.ofNullable(baseId);
   }

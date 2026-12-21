@@ -185,7 +185,7 @@ impl Transaction {
                 .iter()
                 .map(|fragment| (fragment.id, fields_modified.clone()))
                 .collect(),
-            Operation::Merge { fragments, .. } => {
+            Operation::Merge { fragments, .. } | Operation::MergeDelta { fragments, .. } => {
                 Self::merge_rewritten_fields(previous_fragments, fragments)
             }
             // Values that only moved to new files invalidate no index.

@@ -1393,11 +1393,14 @@ impl UpdateJob {
             .await?;
 
         // An update rewrites whole fragments, so the new files span every
-        // column group and the storage split falls back to a plain root. Repair
-        // the layout while we still have the handle; otherwise one update
-        // silently disables grouping for all later versions.
+        // column group and either the storage split falls back to a plain root
+        // or the rewritten files stay in the root beside the old group files.
+        // Repair the layout while we still have the handle; otherwise one
+        // update silently disables grouping (or leaves root-spanning files) for
+        // all later versions. The repair pass is a no-op when nothing spans
+        // groups, so it is safe to run for every grouped update.
         let mut new_dataset = new_dataset;
-        if had_column_groups && new_dataset.manifest.column_manifests.is_empty() {
+        if had_column_groups {
             Box::pin(
                 crate::dataset::optimize::regroup_columns_preserving_groups(
                     &mut new_dataset,

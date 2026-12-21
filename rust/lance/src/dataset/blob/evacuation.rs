@@ -96,14 +96,9 @@ async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
             // Reassemble column groups: an evacuation snapshot must see every
             // data file and blob payload, including files stored in groups.
             let table = head.table_view().to_table();
-            let manifest = Table::load_manifest(
-                &head.table_state.object_store,
-                &location,
-                &head.table_state.base,
-                head.uri(),
-                &table.session(),
-            )
-            .await?;
+            let storage = head.table_state.to_storage();
+            let manifest =
+                Table::load_manifest_with_storage(&storage, &location, &table.session()).await?;
             head.table_view()
                 .open_manifest_at(Arc::new(manifest), location)
                 .await

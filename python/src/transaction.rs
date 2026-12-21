@@ -894,6 +894,28 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                 };
                 Ok(Self(op))
             }
+            "MergeDelta" => {
+                let schema = extract_schema(&ob.getattr("schema")?)?;
+
+                let fragments = ob
+                    .getattr("fragments")?
+                    .extract::<Vec<PyLance<Fragment>>>()?;
+                let fragments = fragments.into_iter().map(|f| f.0).collect();
+
+                // Absent on objects predating the field: no assertion, which
+                // conservatively conflicts.
+                let preserves_nullability = ob
+                    .getattr("preserves_nullability")
+                    .and_then(|v| v.extract())
+                    .unwrap_or(false);
+
+                let op = Operation::MergeDelta {
+                    schema,
+                    fragments,
+                    preserves_nullability,
+                };
+                Ok(Self(op))
+            }
             "Restore" => {
                 let version = ob.getattr("version")?.extract()?;
                 let op = Operation::Restore { version };
@@ -1185,6 +1207,18 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                 let cls = namespace
                     .getattr("Merge")
                     .expect("Failed to get Merge class");
+                cls.call1((fragments_py, schema_py, *preserves_nullability))
+            }
+            Operation::MergeDelta {
+                fragments,
+                schema,
+                preserves_nullability,
+            } => {
+                let fragments_py = export_vec(py, fragments.as_slice())?;
+                let schema_py = LanceSchema(schema.clone());
+                let cls = namespace
+                    .getattr("MergeDelta")
+                    .expect("Failed to get MergeDelta class");
                 cls.call1((fragments_py, schema_py, *preserves_nullability))
             }
             Operation::Restore { version } => {

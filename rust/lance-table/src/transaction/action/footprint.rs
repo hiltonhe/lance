@@ -546,6 +546,7 @@ impl Footprint {
                     operation,
                     Operation::Project { .. }
                         | Operation::Merge { .. }
+                        | Operation::MergeDelta { .. }
                         | Operation::Overwrite { .. }
                         | Operation::Restore { .. }
                 ) || matches!(operation, Operation::UpdateConfig {

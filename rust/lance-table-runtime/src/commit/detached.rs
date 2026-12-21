@@ -128,6 +128,7 @@ async fn do_commit_detached_transaction(
         }
     };
     let num_attempts = commit_attempt_budget(commit_config);
+    let verify_storage = dataset.state.to_storage();
     while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
@@ -144,6 +145,7 @@ async fn do_commit_detached_transaction(
                         &attempt_build_config,
                         &transaction_file,
                         &dataset.manifest,
+                        &verify_storage,
                     )
                     .await?
                 }
@@ -216,6 +218,7 @@ async fn do_commit_detached_transaction(
             } else {
                 Some(indices.clone())
             },
+            Some(indices.iter().map(|index| index.uuid).collect()),
             &attempt_build_config,
             ManifestNamingScheme::V2,
             inline_tx.take(),
@@ -254,6 +257,7 @@ async fn do_commit_detached_transaction(
                     Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
+                    &verify_storage,
                 )
                 .await
                 {
@@ -313,6 +317,7 @@ async fn do_commit_detached_transaction(
                     Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
+                    &verify_storage,
                 )
                 .await
                 {

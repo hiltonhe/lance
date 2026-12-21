@@ -4,9 +4,11 @@
 """Python entry points for persisted column groups and multi-bucket writes."""
 
 import os
+from pathlib import Path
 
 import lance
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from lance import ColumnGroupSpec, DatasetBasePath
 
@@ -309,6 +311,102 @@ def test_add_columns_with_group_specs_rejects_invalid_specs(tmp_path):
             [ColumnGroupSpec(name="g1", version="v1", columns=["x"])],
         )
     assert dataset.version == version
+
+
+def test_grouped_add_columns_reads_merge_delta_transaction(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "merge_delta_txn.lance")
+    table = pa.table({"id": list(range(8)), "time": list(range(8))})
+    dataset = lance.write_dataset(table, uri, column_groups=2)
+    dataset.add_columns_with_groups(
+        {"label": "id * 2"}, "labels", "v1", mode="new_generation"
+    )
+
+    transaction = dataset.read_transaction(dataset.version)
+    assert transaction is not None
+    operation = transaction.operation
+    assert isinstance(operation, lance.LanceOperation.MergeDelta)
+    assert operation.preserves_nullability is False
+    assert operation.schema.to_pyarrow().names == ["id", "time", "label"]
+    # MergeDelta carries only the files this commit added to existing fragments.
+    assert len(operation.fragments) == len(dataset.get_fragments())
+    assert all(len(fragment.files) == 1 for fragment in operation.fragments)
+
+    transactions = dataset.get_transactions(recent_transactions=2)
+    assert any(
+        isinstance(txn.operation, lance.LanceOperation.MergeDelta)
+        for txn in transactions
+        if txn is not None
+    )
+
+
+def test_grouped_add_columns_cleans_batch_udf_checkpoint(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "grouped_udf.lance")
+    table = pa.table({"id": list(range(8)), "time": list(range(8))})
+    dataset = lance.write_dataset(table, uri, column_groups=2)
+    checkpoint = tmp_path / "cache.sqlite"
+
+    @lance.batch_udf(
+        output_schema=pa.schema([pa.field("label", pa.int64())]),
+        checkpoint_file=checkpoint,
+    )
+    def label(batch):
+        return pa.record_batch([pc.multiply(batch["id"], 2)], ["label"])
+
+    dataset.add_columns_with_groups(
+        label,
+        "labels",
+        "v1",
+        mode="new_generation",
+        read_columns=["id"],
+    )
+    assert dataset.schema.names == ["id", "time", "label"]
+    assert "cache.sqlite" not in os.listdir(tmp_path)
+
+
+def test_grouped_operations_raise_value_error_for_invalid_input(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "group_errors.lance")
+    base1 = tmp_path / "base1"
+    base1.mkdir()
+    table = pa.table({"id": list(range(8)), "time": list(range(8))})
+    dataset = lance.write_dataset(
+        table,
+        uri,
+        column_groups=2,
+        initial_bases=[DatasetBasePath(str(base1), name="base1", id=1)],
+    )
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.add_columns_with_groups(
+            {"x": "id + 1"}, "missing", "v1", mode="append"
+        )
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.drop_column_group("missing", "v1")
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.name_column_group(9999, "renamed", "v1")
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.move_column_group("missing", "v1", 1)
+
+
+def test_grouped_cleanup_reports_column_manifests_removed(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "grouped_cleanup.lance")
+    table = pa.table({"id": list(range(8)), "time": list(range(8))})
+    dataset = lance.write_dataset(table, uri, column_groups=2)
+    groups = dataset.list_column_groups()
+    assert groups
+    live_manifest = Path(uri) / groups[0]["manifest_path"]
+    orphan = Path(uri) / "_column_manifests" / "zz" / "orphan.manifest"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_bytes(live_manifest.read_bytes())
+
+    stats = dataset.cleanup_old_versions(delete_unverified=True)
+    assert stats.column_manifests_removed >= 1
+    assert not orphan.exists()
+    # Live group manifests and data must survive the sweep.
+    assert dataset.to_table() == table
+    assert live_manifest.exists()
 
 
 def test_create_scalar_index_with_base_id(tmp_path):

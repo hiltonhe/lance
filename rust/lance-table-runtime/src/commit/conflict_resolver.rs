@@ -279,10 +279,11 @@ fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a
-/// projection or merge that does not assert `preserves_nullability`. A
-/// tightening projection scanned for nulls at its read version, and a merge
-/// may introduce a field that data staged against an earlier schema cannot
-/// safely omit; either is falsified by a concurrent value-write.
+/// projection, merge, or merge delta that does not assert
+/// `preserves_nullability`. A tightening projection scanned for nulls at its
+/// read version, and a merge (delta) may introduce a field that data staged
+/// against an earlier schema cannot safely omit; either is falsified by a
+/// concurrent value-write.
 fn may_alter_nullability(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -290,6 +291,9 @@ fn may_alter_nullability(operation: &Operation) -> bool {
             preserves_nullability: false,
             ..
         } | Operation::Merge {
+            preserves_nullability: false,
+            ..
+        } | Operation::MergeDelta {
             preserves_nullability: false,
             ..
         }
@@ -482,7 +486,9 @@ pub(crate) fn refuse_field_identity_change(
 ) -> Result<()> {
     let may_change_identity = match &other_transaction.operation {
         Operation::Overwrite { .. } | Operation::Project { .. } | Operation::Restore { .. } => true,
-        Operation::Merge { schema, .. } => !keeps_every_field_identity(read_schema, schema),
+        Operation::Merge { schema, .. } | Operation::MergeDelta { schema, .. } => {
+            !keeps_every_field_identity(read_schema, schema)
+        }
         _ => false,
     };
     if may_change_identity {

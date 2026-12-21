@@ -1292,9 +1292,24 @@ fn convert_to_java_operation_inner<'local>(
                 ],
             )?)
         }
-        Operation::MergeDelta { .. } => Err(Error::input_error(
-            "MergeDelta is not exposed as a Java operation".to_string(),
-        )),
+        Operation::MergeDelta {
+            fragments: rust_fragments,
+            schema,
+            preserves_nullability,
+        } => {
+            let java_fragments = export_vec(env, &rust_fragments)?;
+            let java_schema = convert_to_java_schema(env, schema)?;
+
+            Ok(env.new_object(
+                "org/lance/operation/MergeDelta",
+                "(Ljava/util/List;Lorg/apache/arrow/vector/types/pojo/Schema;Z)V",
+                &[
+                    JValue::Object(&java_fragments),
+                    JValue::Object(&java_schema),
+                    JValue::Bool(preserves_nullability as u8),
+                ],
+            )?)
+        }
         Operation::Restore { version } => Ok(env.new_object(
             "org/lance/operation/Restore",
             "(J)V",
@@ -1930,7 +1945,10 @@ fn convert_to_rust_operation(
     read_version: u64,
 ) -> Result<Operation> {
     let op_name = env.get_string_from_method(java_operation, "name")?;
-    let read_dataset = if matches!(op_name.as_str(), "Project" | "Overwrite" | "Merge") {
+    let read_dataset = if matches!(
+        op_name.as_str(),
+        "Project" | "Overwrite" | "Merge" | "MergeDelta"
+    ) {
         match dataset {
             Some(dataset) if dataset.inner.version().version != read_version => {
                 Some(dataset.checkout_version(read_version)?)
@@ -2303,6 +2321,43 @@ fn convert_to_rust_operation(
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files);
             Operation::Merge {
+                fragments,
+                preserves_nullability: env
+                    .get_boolean_from_method(java_operation, "preservesNullability")?,
+                schema,
+            }
+        }
+        "MergeDelta" => {
+            let mut fragments: Vec<Fragment> =
+                import_vec_from_method(env, java_operation, "fragments", |env, fragment| {
+                    fragment.extract_object(env)
+                })?;
+            let ConvertedSchema {
+                schema,
+                field_id_remap,
+            } = convert_schema_from_operation(
+                env,
+                java_operation,
+                allocator.ok_or_else(|| {
+                    Error::input_error(
+                        "BufferAllocator is required for MergeDelta operations".to_string(),
+                    )
+                })?,
+                manifest,
+                &op_name,
+            )?;
+            let retained_files = if field_id_remap.is_empty() {
+                HashSet::new()
+            } else {
+                manifest
+                    .into_iter()
+                    .flat_map(|manifest| manifest.fragments.iter())
+                    .flat_map(|fragment| fragment.referenced_lance_files())
+                    .map(|file| (file.base_id, file.path.clone()))
+                    .collect()
+            };
+            remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files);
+            Operation::MergeDelta {
                 fragments,
                 preserves_nullability: env
                     .get_boolean_from_method(java_operation, "preservesNullability")?,
@@ -3115,10 +3170,10 @@ mod tests {
     #[test]
     fn test_checked_transaction_integer_conversions() {
         assert_eq!(
-            u32_to_jint("basePath.id", i32::MAX as u32).unwrap(),
+            u32_to_jint("reserveFragments.numFragments", i32::MAX as u32).unwrap(),
             i32::MAX
         );
-        assert!(u32_to_jint("basePath.id", i32::MAX as u32 + 1).is_err());
+        assert!(u32_to_jint("reserveFragments.numFragments", i32::MAX as u32 + 1).is_err());
         assert_eq!(
             checked_field_ids("update.fieldsModified", &[0, u32::MAX as i64]).unwrap(),
             vec![0, u32::MAX]

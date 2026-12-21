@@ -6,7 +6,7 @@ use super::refs::{Branches, Ref, Refs, check_valid_branch, normalize_branch, sta
 use crate::branch_location::BranchLocation;
 use crate::manifest::{get_manifest_projected, load_root_manifest};
 use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
-use crate::{Table, TableSession};
+use crate::{Table, TableSession, TableStorage};
 use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
@@ -729,8 +729,8 @@ impl TableBuilder {
         commit_handler: Arc<dyn CommitHandler>,
     ) -> Result<Table> {
         let mut attachment = BranchLocation {
-            path: base_path,
-            uri: self.table_uri,
+            path: base_path.clone(),
+            uri: self.table_uri.clone(),
             branch: None,
         };
         let mut refs = Refs::new(
@@ -738,24 +738,43 @@ impl TableBuilder {
             commit_handler.clone(),
             attachment.clone(),
         );
+        // Resolve column groups on registered bases through this builder's
+        // storage bindings rather than a bare URI store.
+        let mut storage = TableStorage::simple(
+            object_store.clone(),
+            base_path.clone(),
+            self.table_uri.clone(),
+        )
+        .with_store_registry(session.store_registry())
+        .with_metadata_cache(Arc::new(
+            session.metadata_cache().for_dataset(&self.table_uri),
+        ))
+        .with_store_params(self.options.clone());
+        if !self.base_store_params.is_empty() {
+            storage = storage.with_base_store_params(self.base_store_params.clone());
+        }
+        storage = storage.with_allow_external_blob_outside_bases(
+            self.allow_external_blob_outside_bases,
+        );
         let mut target = refs.tags().get(name).await;
         let load = async |base: &BranchLocation, version: u64| {
             let mut location = commit_handler
                 .resolve_version_location(&base.path, version, &object_store.inner)
                 .await?;
+            // A tag may point at another branch. Rebase the storage on that
+            // target location so manifest loads/caches and group resolution
+            // read the requested snapshot, not the handle's own branch.
+            let mut tag_storage = storage.clone();
+            tag_storage.base = base.path.clone();
+            tag_storage.uri = base.uri.clone();
+            tag_storage = tag_storage.with_metadata_cache(Arc::new(
+                session.metadata_cache().for_dataset(&base.uri),
+            ));
             let (manifest, transaction) = if base.branch.is_some() {
-                Table::load_tagged_manifest(
-                    &object_store,
-                    &mut location,
-                    &base.path,
-                    &base.uri,
-                    &session,
-                )
-                .await?
+                Table::load_tagged_manifest(&tag_storage, &mut location, &session).await?
             } else {
                 (
-                    Table::get_manifest(&object_store, &location, &base.path, &base.uri, &session)
-                        .await?,
+                    Table::get_manifest(&tag_storage, &location, &session).await?,
                     None,
                 )
             };
@@ -1068,6 +1087,27 @@ impl TableBuilder {
                     })?,
             };
 
+            // Group manifests on registered bases must be read through this
+            // table's authorized storage bindings, not a bare URI store.
+            let mut storage = TableStorage::simple(
+                object_store.clone(),
+                base_path.clone(),
+                table_uri.clone(),
+            )
+            .with_store_registry(session.store_registry())
+            .with_metadata_cache(Arc::new(session.metadata_cache().for_dataset(&table_uri)));
+            if let Some(params) = &store_params {
+                storage = storage.with_store_params(params.clone());
+            }
+            if let Some(params) = base_store_params.as_deref()
+                && !params.is_empty()
+            {
+                storage = storage.with_base_store_params(params.clone());
+            }
+            storage = storage.with_allow_external_blob_outside_bases(
+                allow_external_blob_outside_bases,
+            );
+
             let (manifest, prefetched_indices) = if defer_column_groups {
                 (
                     Arc::new(
@@ -1083,23 +1123,14 @@ impl TableBuilder {
                 )
             } else if let Some(columns) = column_projection {
                 (
-                    get_manifest_projected(
-                        &object_store,
-                        &manifest_location,
-                        &base_path,
-                        &table_uri,
-                        session.as_ref(),
-                        &columns,
-                    )
-                    .await?,
+                    get_manifest_projected(&storage, &manifest_location, session.as_ref(), &columns)
+                        .await?,
                     None,
                 )
             } else {
                 Table::get_manifest_with_tail(
-                    &object_store,
+                    &storage,
                     &mut manifest_location,
-                    &base_path,
-                    &table_uri,
                     session.as_ref(),
                     prefetched_tail,
                     || {},

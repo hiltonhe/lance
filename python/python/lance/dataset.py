@@ -3245,8 +3245,8 @@ class LanceDataset(pa.dataset.Dataset):
             The new columns that belong to the group. Defaults to all new
             columns.
         base_id : int, optional
-            Registered base to write this group's data file to. The group
-            object stays at the dataset root.
+            Registered base holding this group's data files and manifest
+            object. ``None`` keeps them on primary storage.
         read_columns : list of str, optional
             Columns a UDF reads; inferred for SQL expressions.
         batch_size : int, optional
@@ -3277,6 +3277,9 @@ class LanceDataset(pa.dataset.Dataset):
             read_columns,
             batch_size,
         )
+        if isinstance(transforms, BatchUDF):
+            if transforms.cache is not None:
+                transforms.cache.cleanup()
 
     def add_columns_with_group_specs(
         self,
@@ -3321,6 +3324,9 @@ class LanceDataset(pa.dataset.Dataset):
         self._ds.add_columns_with_group_specs(
             transforms, specs, read_columns, batch_size
         )
+        if isinstance(transforms, BatchUDF):
+            if transforms.cache is not None:
+                transforms.cache.cleanup()
 
     def list_column_groups(self):
         """List persisted column groups.
@@ -6094,7 +6100,7 @@ class LanceDataset(pa.dataset.Dataset):
                 train,
                 storage_options,
                 kwargs,
-                None,
+                base_id=None,
             )
 
         return self._create_index_impl(

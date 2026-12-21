@@ -484,21 +484,25 @@ impl<'a> TableView<'a> {
             return Ok(None);
         }
 
+        // The requested branch/tag may live at a different base than this
+        // handle. Read it through storage rebased on that location so manifest
+        // loads, caches and group resolution target the requested snapshot.
+        let mut storage = self.state.to_storage();
+        storage.base = new_location.path.clone();
+        storage.uri = new_location.uri.clone();
+        storage = storage.with_metadata_cache(Arc::new(
+            self.state
+                .session
+                .metadata_cache()
+                .for_dataset(&new_location.uri),
+        ));
         let (manifest, transaction) = if tagged_branch {
-            Table::load_tagged_manifest(
-                &self.state.object_store,
-                &mut manifest_location,
-                &new_location.path,
-                &new_location.uri,
-                &self.state.session,
-            )
-            .await?
+            Table::load_tagged_manifest(&storage, &mut manifest_location, &self.state.session)
+                .await?
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
-                &self.state.object_store,
+                &storage,
                 &mut manifest_location.clone(),
-                &new_location.path,
-                &new_location.uri,
                 &self.state.session,
                 None,
                 on_manifest_open,
@@ -647,13 +651,8 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
-        let manifest = Table::get_manifest(
-            &self.state.object_store,
-            &location,
-            &self.state.base,
-            &self.state.uri,
-            &self.state.session,
-        )
+        let storage = self.state.to_storage();
+        let manifest = Table::get_manifest(&storage, &location, &self.state.session)
         .await?;
         self.ensure_branch_exists().await?;
         Ok((manifest, location))
@@ -983,14 +982,8 @@ impl TableState {
             {
                 return Ok(None);
             }
-            match load_manifest_for_read(
-                &self.object_store,
-                &self.base,
-                &location,
-                &self.uri,
-                &self.session,
-            )
-            .await
+            let storage = self.to_storage();
+            match load_manifest_for_read(&storage, &location).await
             {
                 Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
                     Err(Error::corrupt_file(
@@ -1149,14 +1142,8 @@ impl TableState {
         stream::iter(locations)
             .map(|location| async move {
                 let manifest_size = location.size;
-                let manifest = load_manifest_for_read(
-                    &self.object_store,
-                    &self.base,
-                    &location,
-                    &self.uri,
-                    &self.session,
-                )
-                .await?;
+                let storage = self.to_storage();
+                let manifest = load_manifest_for_read(&storage, &location).await?;
                 let mut version = Version::from(&manifest);
                 version.manifest_size = manifest_size;
                 Ok::<_, Error>(version)

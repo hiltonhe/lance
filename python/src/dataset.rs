@@ -415,6 +415,7 @@ fn cleanup_stats(stats: lance::dataset::cleanup::RemovalStats) -> CleanupStats {
         transaction_files_removed: stats.transaction_files_removed,
         index_files_removed: stats.index_files_removed,
         deletion_files_removed: stats.deletion_files_removed,
+        column_manifests_removed: stats.column_manifests_removed,
         failed_deletes: stats.failed_deletes,
     }
 }
@@ -1399,14 +1400,15 @@ impl Dataset {
         Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
     }
 
-    fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
-        // This is the in-memory, fully reassembled manifest. Its group refs are
-        // a storage detail; the receiver rebuilds from bytes and cannot resolve
-        // them, so strip both the refs and the feature flag. The files are all
-        // present in `fragments`, so the round-trip stays complete.
-        let manifest = self.ds.manifest().without_column_groups();
+    fn serialized_manifest(&self, py: Python) -> PyResult<Py<PyAny>> {
+        // This is the in-memory, fully reassembled manifest, used by pickle and
+        // byte-oriented transports. For ungrouped tables the files are all
+        // present in `fragments`, so the bytes round-trip without touching
+        // storage. `without_column_groups` refuses grouped tables: stripping
+        // refs, schema sharding and group-owned indices would lose group state.
+        let manifest = self.ds.manifest().without_column_groups().infer_error()?;
         let manifest_bytes = manifest.serialized();
-        PyBytes::new(py, &manifest_bytes).into()
+        Ok(PyBytes::new(py, &manifest_bytes).into())
     }
 
     /// Get base paths from the manifest.
@@ -4125,7 +4127,7 @@ impl Dataset {
                     .await?;
                 Ok(new_self)
             })?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
 
         Ok(())
@@ -4155,7 +4157,7 @@ impl Dataset {
                     .await?;
                 Ok(new_self)
             })?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
 
         Ok(())
@@ -4215,10 +4217,7 @@ impl Dataset {
 
     /// List persisted column groups with their business names when present.
     fn list_column_groups(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let groups = self
-            .ds
-            .list_column_groups()
-            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+        let groups = self.ds.list_column_groups().infer_error()?;
         groups
             .into_iter()
             .map(|group| {
@@ -4244,7 +4243,7 @@ impl Dataset {
                 new_self.drop_column_group(&name, &version).await?;
                 Ok(new_self)
             })?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4259,7 +4258,7 @@ impl Dataset {
                     .await?;
                 Ok(new_self)
             })?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4279,7 +4278,7 @@ impl Dataset {
                     .await?;
                 Ok(new_self)
             })?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -6035,7 +6034,7 @@ fn parse_missing_row_policy(missing_row_policy: &str) -> PyResult<MissingRowPoli
 
 fn parse_column_group_write_mode(mode: &str) -> PyResult<ColumnGroupWriteMode> {
     match mode {
-        "new_generation" | "new" => Ok(ColumnGroupWriteMode::NewGeneration),
+        "new_generation" => Ok(ColumnGroupWriteMode::NewGeneration),
         "append" => Ok(ColumnGroupWriteMode::Append),
         "ensure" => Ok(ColumnGroupWriteMode::Ensure),
         other => Err(PyValueError::new_err(format!(
@@ -6108,7 +6107,10 @@ fn column_group_specs_from_python(specs: &Bound<'_, PyAny>) -> PyResult<Vec<Colu
     for item in specs.try_iter()? {
         let item = item?;
         let dict = item.cast::<PyDict>().map_err(|_| {
-            PyTypeError::new_err("group_specs entries must be ColumnGroupSpec objects or mappings")
+            PyTypeError::new_err(
+                "group_specs entries must be mappings (or ColumnGroupSpec objects, \
+                 which the Python wrapper normalizes to mappings)",
+            )
         })?;
         let name = get_dict_opt::<String>(dict, "name")?
             .ok_or_else(|| PyValueError::new_err("each column group spec must include `name`"))?;

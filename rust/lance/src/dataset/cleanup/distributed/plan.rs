@@ -189,6 +189,10 @@ impl CleanupOperation<'_> {
         inventory: Option<InventoryLayout>,
     ) -> Result<DistributedCleanupPlan> {
         wire::validate_layout(partitions, inventory)?;
+        // Base-scoped column-group and index references are not part of the
+        // scan/reduce protocol. Refuse grouped or data-only-base tables before
+        // any work is planned so the finalizer can never sweep them blindly.
+        ensure_distributed_cleanup_supported(self.dataset)?;
         if self.inventory.is_some() {
             return Err(Error::invalid_input(
                 "Use InventoryLayout and supply inventory shards to scan_partition",
@@ -267,6 +271,7 @@ impl CleanupOperation<'_> {
                     continue;
                 }
                 let dataset = branches::checkout(self.dataset, name).await?;
+                ensure_distributed_cleanup_supported(&dataset)?;
                 let child_snapshot = snapshot(&dataset.table_state.base)?;
                 let Some(op) = policy::build_cleanup_operation_at(
                     &dataset,
@@ -333,6 +338,7 @@ impl DistributedCleanupPlan {
             })
         };
         let dataset = task.dataset;
+        ensure_distributed_cleanup_supported(dataset)?;
         if !locations(&dataset.table_state.base)?
             .iter()
             .any(|loc| loc.version == task.read_version)
@@ -427,6 +433,7 @@ impl DistributedCleanupPlan {
         let first_manifest = self.work.len();
         let mut survivors = ThinningSurvivors::default();
         let mut expired = HashSet::new();
+        let storage = dataset.table_state.to_storage();
         // Only thinning and child cascades require cross-manifest decisions.
         // In the common case the coordinator never opens a listed manifest.
         for location in locations(&dataset.table_state.base)? {
@@ -442,6 +449,7 @@ impl DistributedCleanupPlan {
                     location.clone(),
                     &dataset.table_state.base,
                     false,
+                    Some(&storage),
                     None,
                 )
                 .await;

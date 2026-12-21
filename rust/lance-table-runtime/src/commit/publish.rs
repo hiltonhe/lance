@@ -12,9 +12,9 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, apply_feature_flags,
-    apply_index_minor_versions, apply_index_object_metadata_flag, ensure_can_read_manifest,
-    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
+    FLAG_COLUMN_GROUP_INDEX, FLAG_COLUMN_GROUP_MANIFEST, FLAG_COLUMN_GROUP_SCHEMA,
+    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    ensure_can_read_manifest, validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
     DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig, pb,
@@ -27,7 +27,7 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     write_manifest_file_to_path,
 };
-use lance_table::io::manifest::read_manifest_with_groups;
+use lance_table::io::manifest::{GroupManifestResolver, read_manifest_with_groups_on_bases};
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
@@ -41,6 +41,7 @@ use crate::frag_reuse::{
 };
 use crate::paths::TRANSACTIONS_DIR;
 use crate::write::schema::validate_decimal32_and_decimal64;
+use crate::TableStorage;
 
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -172,6 +173,7 @@ pub(super) async fn verify_commit_outcome(
     required_scheme: Option<ManifestNamingScheme>,
     transaction: &Transaction,
     keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
+    resolver: &dyn GroupManifestResolver,
 ) -> CommitOutcome {
     enum VerificationFailure {
         NotFound,
@@ -187,8 +189,14 @@ pub(super) async fn verify_commit_outcome(
 
     let mut backoff = Backoff::default();
     let failure = loop {
-        let failure = match try_read_manifest_at(object_store, commit_handler, base_path, version)
-            .await
+        let failure = match try_read_manifest_at(
+            object_store,
+            commit_handler,
+            base_path,
+            version,
+            resolver,
+        )
+        .await
         {
             Ok(Some((manifest, location))) => {
                 // Only a guarded first publication can rule out a pending write
@@ -305,6 +313,7 @@ async fn try_read_manifest_at(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
+    resolver: &dyn GroupManifestResolver,
 ) -> Result<Option<(Manifest, ManifestLocation)>> {
     let location = match commit_handler
         .resolve_version_location(base_path, version, &object_store.inner)
@@ -314,8 +323,16 @@ async fn try_read_manifest_at(
         Err(Error::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match read_manifest_with_groups(object_store, &location.path, base_path, location.size).await {
-        Ok(manifest) => Ok(Some((manifest, location))),
+    match read_manifest_with_groups_on_bases(
+        object_store,
+        &location.path,
+        base_path,
+        location.size,
+        resolver,
+    )
+    .await
+    {
+        Ok(read) => Ok(Some((read.manifest, location))),
         Err(Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
@@ -387,6 +404,10 @@ pub async fn write_manifest_file(
         base_path,
         manifest,
         indices,
+        // The public helper has no separate live-index list: when it supplies
+        // an index section, that list is the live set; `None` leaves the
+        // inherited group ownership alone.
+        None,
         config,
         naming_scheme,
         transaction,
@@ -421,6 +442,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     manifest: &mut Manifest,
     prev_manifest: Option<&Manifest>,
     indices: Option<Vec<IndexMetadata>>,
+    live_index_uuids: Option<HashSet<Uuid>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
@@ -437,6 +459,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         base_path,
         manifest,
         indices,
+        live_index_uuids,
         config,
         naming_scheme,
         transaction,
@@ -460,6 +483,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     manifest: &mut Manifest,
     prev_manifest: Option<&Manifest>,
     indices: Option<Vec<IndexMetadata>>,
+    live_index_uuids: Option<HashSet<Uuid>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
@@ -477,6 +501,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
         base_path,
         manifest,
         indices,
+        live_index_uuids,
         config,
         naming_scheme,
         transaction,
@@ -493,9 +518,29 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
 
 /// Read the index metadata owned by the previous group manifests. It is not in
 /// the root index section, so a commit has to carry it forward explicitly.
+///
+/// This compatibility entry point has no storage-authority context; it resolves
+/// groups through a bare primary store. Commit paths use
+/// [`read_group_indices_for_commit_with_storage`] so groups on an external base
+/// are read through the base's authorized binding.
 pub async fn read_group_indices_for_commit(
     object_store: &ObjectStore,
     base: &Path,
+    manifest: &Manifest,
+    group_manifest_cache: Option<&DSMetadataCache>,
+) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
+    let storage = TableStorage::simple(
+        Arc::new(object_store.clone()),
+        base.clone(),
+        base.to_string(),
+    );
+    read_group_indices_for_commit_with_storage(&storage, manifest, group_manifest_cache).await
+}
+
+/// Read the index metadata owned by the previous group manifests, resolving
+/// each group object on its registered base through `storage`.
+pub async fn read_group_indices_for_commit_with_storage(
+    storage: &TableStorage,
     manifest: &Manifest,
     group_manifest_cache: Option<&DSMetadataCache>,
 ) -> Result<HashMap<u32, Vec<IndexMetadata>>> {
@@ -534,13 +579,9 @@ pub async fn read_group_indices_for_commit(
         let group = if let Some(group) = cached {
             group
         } else {
-            let (store, path) = crate::manifest::group_manifest_location(
-                object_store,
-                base,
-                &manifest.base_paths,
-                reference,
-            )
-            .await?;
+            let (store, path) = storage
+                .group_manifest_location(&manifest.base_paths, reference)
+                .await?;
             Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -565,6 +606,7 @@ async fn publish_manifest(
     base_path: &Path,
     manifest: &mut Manifest,
     mut indices: Option<Vec<IndexMetadata>>,
+    live_index_uuids: Option<HashSet<Uuid>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
@@ -580,6 +622,10 @@ async fn publish_manifest(
     hooks: CommitHooks<'_>,
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
+    // Materialize the storage bindings once: group manifests on registered
+    // bases must be read and written through the same authorized binding as
+    // data files, not through a bare `from_uri` store.
+    let storage = storage();
     manifest.update_max_field_id();
     validate_paired_feature_flags(manifest)?;
     if let Some(indices) = &indices {
@@ -669,7 +715,7 @@ async fn publish_manifest(
             .any(|field| field.is_blob_v2())
     {
         Box::pin(crate::blob::managed::validate_commit_bases(
-            storage(),
+            storage.clone(),
             manifest,
             prev_manifest,
         ))
@@ -738,6 +784,20 @@ async fn publish_manifest(
             .split_for_storage(pack_size)
             .map_err(CommitError::OtherError)?
     {
+        // The surviving index list is authoritative for carry-forward: an index
+        // removed by a schema change (`Project`/`Merge` retaining relevant
+        // indices), a composite `DropIndex`/`RemoveIndexSegment`, or any other
+        // operation that dropped it from the current list must not be revived
+        // from the previous group manifest. Internal commit callers pass the
+        // live set explicitly (including an empty set when every index was
+        // dropped), because `indices: None` only means the root index section
+        // is omitted. A caller that supplies an index list without a live set
+        // uses that list.
+        let live_index_uuids: Option<HashSet<Uuid>> = live_index_uuids.or_else(|| {
+            indices
+                .as_ref()
+                .map(|list| list.iter().map(|index| index.uuid).collect())
+        });
         // Move index metadata whose files and covered fields both belong to a
         // group into that group's manifest. This is the strict co-location
         // path: root keeps only global indices.
@@ -764,10 +824,13 @@ async fn publish_manifest(
                 *indices = retained;
             }
         }
-        let previous_group_indices =
-            read_group_indices_for_commit(object_store, base_path, manifest, group_manifest_cache)
-                .await
-                .map_err(CommitError::OtherError)?;
+        let previous_group_indices = read_group_indices_for_commit_with_storage(
+            &storage,
+            manifest,
+            group_manifest_cache,
+        )
+        .await
+        .map_err(CommitError::OtherError)?;
         // A group-owned index is served by its group manifest. If a group's
         // base changes, the old copy of its index carried by `indices` no
         // longer matches the new group base and would otherwise remain in the
@@ -780,8 +843,16 @@ async fn publish_manifest(
             .zip(split.groups.iter_mut())
         {
             if let Some(previous) = previous_group_indices.get(&group.group_id) {
+                let group_fields: HashSet<i32> = group.field_ids.iter().copied().collect();
                 for index in previous {
-                    if !removed_index_uuids.contains(&index.uuid)
+                    // Only carry forward an index the current operation still
+                    // carries and whose fields still belong to this group.
+                    if group_index_survives(
+                        index,
+                        live_index_uuids.as_ref(),
+                        &removed_index_uuids,
+                        &group_fields,
+                    )
                         && !group
                             .indices
                             .iter()
@@ -813,10 +884,10 @@ async fn publish_manifest(
             } else {
                 let (written, size) = match reference.base_id {
                     Some(base_id) => {
-                        let (group_store, group_base) =
-                            crate::manifest::group_base_location(&manifest.base_paths, base_id)
-                                .await
-                                .map_err(CommitError::OtherError)?;
+                        let (group_store, group_base) = storage
+                            .group_base_location(&manifest.base_paths, base_id)
+                            .await
+                            .map_err(CommitError::OtherError)?;
                         write_column_manifest(group_store.as_ref(), &group_base, group)
                             .await
                             .map_err(CommitError::OtherError)?
@@ -947,17 +1018,121 @@ async fn publish_manifest(
     }?;
 
     if let Some(root) = storage_manifest {
-        let was_grouped = !manifest.column_manifests.is_empty();
+        // The written root is authoritative for column-group state. A split
+        // that fell back to an all-spanning plain root clears the group flags
+        // and refs; syncing only `column_manifests` would leave a stale
+        // SCHEMA/INDEX bit (and schema directory) on the in-memory manifest,
+        // which is then cached as the committed version and fails to read.
+        const GROUP_FLAGS: u64 =
+            FLAG_COLUMN_GROUP_MANIFEST | FLAG_COLUMN_GROUP_SCHEMA | FLAG_COLUMN_GROUP_INDEX;
         manifest.column_manifests = root.column_manifests;
-        if manifest.column_manifests.is_empty() {
-            if was_grouped {
-                manifest.reader_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
-                manifest.writer_feature_flags &= !FLAG_COLUMN_GROUP_MANIFEST;
-            }
-        } else {
-            manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-            manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_MANIFEST;
-        }
+        manifest.schema_directory = root.schema_directory;
+        manifest.reader_feature_flags =
+            (manifest.reader_feature_flags & !GROUP_FLAGS) | (root.reader_feature_flags & GROUP_FLAGS);
+        manifest.writer_feature_flags =
+            (manifest.writer_feature_flags & !GROUP_FLAGS) | (root.writer_feature_flags & GROUP_FLAGS);
+        ensure_can_read_manifest(manifest).map_err(CommitError::OtherError)?;
     }
     Ok(location)
+}
+
+/// Whether a previously group-owned index may be carried forward into the
+/// next group manifest.
+///
+/// The live index list is authoritative: an index removed from it by any
+/// operation (`Project`/`Merge` retaining relevant indices after a field drop,
+/// a composite `DropIndex`/`RemoveIndexSegment`, or an index replacement) must
+/// not be revived from the previous group manifest. The index must also still
+/// belong to the group's field set and not be explicitly removed by a
+/// `CreateIndex` operation's `removed_indices`.
+fn group_index_survives(
+    index: &IndexMetadata,
+    live_index_uuids: Option<&HashSet<Uuid>>,
+    removed_index_uuids: &HashSet<Uuid>,
+    group_fields: &HashSet<i32>,
+) -> bool {
+    let is_still_live = live_index_uuids.is_none_or(|live| live.contains(&index.uuid));
+    is_still_live
+        && !removed_index_uuids.contains(&index.uuid)
+        && index
+            .fields
+            .iter()
+            .all(|field| group_fields.contains(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(uuid: Uuid, fields: Vec<i32>) -> IndexMetadata {
+        IndexMetadata {
+            uuid,
+            name: "idx".to_string(),
+            fields,
+            covering_fields: vec![],
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: Some(2),
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        }
+    }
+
+    #[test]
+    fn group_index_carry_forward_only_keeps_live_owned_indices() {
+        let live_uuid = Uuid::new_v4();
+        let dropped_uuid = Uuid::new_v4();
+        let removed_uuid = Uuid::new_v4();
+        let fields: HashSet<i32> = [0, 1].into_iter().collect();
+        let live: HashSet<Uuid> = [live_uuid, removed_uuid].into_iter().collect();
+        let removed: HashSet<Uuid> = [removed_uuid].into_iter().collect();
+
+        // Still listed by the build and still owned by the group.
+        assert!(group_index_survives(
+            &index(live_uuid, vec![1]),
+            Some(&live),
+            &removed,
+            &fields
+        ));
+        // Removed from the live list by Project/drop-column, DropIndex or
+        // RemoveIndexSegment: must not be resurrected from the old group.
+        assert!(!group_index_survives(
+            &index(dropped_uuid, vec![1]),
+            Some(&live),
+            &removed,
+            &fields
+        ));
+        // Explicitly removed by a CreateIndex operation.
+        assert!(!group_index_survives(
+            &index(removed_uuid, vec![1]),
+            Some(&live),
+            &removed,
+            &fields
+        ));
+        // Live, but its field was dropped from this group (dropped non-minimal
+        // field case): no dangling group-owned index.
+        let dropped_field = Uuid::new_v4();
+        let live_with_dropped: HashSet<Uuid> = [dropped_field].into_iter().collect();
+        assert!(!group_index_survives(
+            &index(dropped_field, vec![7]),
+            Some(&live_with_dropped),
+            &removed,
+            &fields
+        ));
+        // Without a live list (legacy callers passing no index metadata), the
+        // ownership check still rejects indices over fields outside the group.
+        assert!(group_index_survives(&index(live_uuid, vec![0]), None, &removed, &fields));
+        assert!(!group_index_survives(
+            &index(live_uuid, vec![7]),
+            None,
+            &removed,
+            &fields
+        ));
+    }
 }

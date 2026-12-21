@@ -1163,6 +1163,18 @@ fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
             "manifest sets the column-group schema flag but carries no column manifests",
         ));
     }
+    let index_reader_bit = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_INDEX != 0;
+    let index_writer_bit = manifest.writer_feature_flags & FLAG_COLUMN_GROUP_INDEX != 0;
+    if index_reader_bit != index_writer_bit {
+        return Err(Error::invalid_input(
+            "manifest sets the column-group index flag in only one feature word",
+        ));
+    }
+    if (index_reader_bit || index_writer_bit) && !has_refs {
+        return Err(Error::invalid_input(
+            "manifest sets the column-group index flag but carries no column manifests",
+        ));
+    }
     if has_refs {
         for reference in &manifest.column_manifests {
             if reference.manifest_path.is_empty() {
@@ -1209,6 +1221,7 @@ pub fn ensure_supported_writer_flags(writer_flags: u64) -> Result<()> {
 pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
+    validate_column_group_manifest(manifest)?;
     ensure_supported_writer_flags(manifest.writer_feature_flags)?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
@@ -2421,6 +2434,29 @@ mod tests {
 
         manifest.column_manifests[0].manifest_path.clear();
         assert!(validate_column_group_manifest(&manifest).is_err());
+
+        // The column-group index flag is paired and requires group refs too.
+        let mut manifest = empty_manifest();
+        manifest.column_manifests.push(ColumnManifestRef {
+            group_id: 0,
+            field_ids: vec![0],
+            manifest_path: "_column_manifests/x.manifest".to_string(),
+            base_id: None,
+            manifest_size: Some(1),
+            has_indices: Some(true),
+        });
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_MANIFEST | FLAG_COLUMN_GROUP_INDEX;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_MANIFEST;
+        assert!(validate_column_group_manifest(&manifest).is_err());
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_INDEX;
+        validate_column_group_manifest(&manifest).unwrap();
+        assert!(ensure_can_write_manifest(&manifest).is_ok());
+
+        let mut no_refs = empty_manifest();
+        no_refs.reader_feature_flags = FLAG_COLUMN_GROUP_INDEX;
+        no_refs.writer_feature_flags = FLAG_COLUMN_GROUP_INDEX;
+        assert!(validate_column_group_manifest(&no_refs).is_err());
+        assert!(ensure_can_write_manifest(&no_refs).is_err());
     }
 
     #[test]

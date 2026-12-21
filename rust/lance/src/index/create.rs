@@ -825,6 +825,16 @@ impl<'a> CreateIndexBuilder<'a> {
         let Some(base_id) = self.index_base else {
             return Ok(None);
         };
+        // Base-local builds have no staged-coverage protection yet, and
+        // reusing a caller-named directory on a base could overwrite another
+        // build's files. Server-generated UUIDs are always fresh; caller UUIDs
+        // on a base are rejected until the write-side guard exists.
+        if self.options.index_uuid.is_some() {
+            return Err(Error::not_supported(
+                "caller-supplied index UUIDs are not supported for base-local index builds; \
+                 build with a server-generated UUID or on the dataset root",
+            ));
+        }
         if !self.dataset.manifest.base_paths.contains_key(&base_id) {
             return Err(Error::invalid_input(format!(
                 "index base id {base_id} is not registered on this dataset"
@@ -1604,6 +1614,7 @@ fn ensure_index_base_matches_group(
     field_ids: &[i32],
     target_base: u32,
 ) -> Result<()> {
+    dataset.ensure_writable_group_base(target_base)?;
     for reference in &dataset.manifest.column_manifests {
         if field_ids
             .iter()
@@ -1616,6 +1627,9 @@ fn ensure_index_base_matches_group(
                     "index target base {target_base} does not match column group {} base {group_base};                      a group-owned index must live on the group's base",
                     reference.group_id
                 )));
+            }
+            if let Some(group_base) = reference.base_id {
+                dataset.ensure_writable_group_base(group_base)?;
             }
             return Ok(());
         }
@@ -1689,6 +1703,7 @@ impl Dataset {
                 "index base id {target_base} is not registered on this dataset"
             )));
         }
+        self.ensure_writable_group_base(target_base)?;
         let mut indices = Vec::new();
         let mut seen = HashSet::new();
         for name in names {

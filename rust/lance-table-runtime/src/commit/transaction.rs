@@ -746,11 +746,10 @@ async fn validate_commit_location(
     {
         // Reassemble column groups: a grouped head must be validated against
         // its live data files, and the plain reader refuses grouped roots.
-        let head = Table::load_manifest(
-            object_store,
+        let head_storage = dataset.state.to_storage();
+        let head = Table::load_manifest_with_storage(
+            &head_storage,
             location,
-            &dataset.state.base,
-            dataset.uri(),
             &dataset.state.session,
         )
         .await?;
@@ -1376,6 +1375,7 @@ async fn commit_transaction_inner(
             Operation::Restore { version } => {
                 // A restore reinstates its snapshot's index list and entry
                 // whole; nothing is prepared or withdrawn a second time.
+                let restore_storage = dataset.state.to_storage();
                 Transaction::restore_old_manifest(
                     object_store,
                     commit_handler,
@@ -1384,6 +1384,7 @@ async fn commit_transaction_inner(
                     &attempt_build_config,
                     transaction_file,
                     &dataset.manifest,
+                    &restore_storage,
                 )
                 .await?
             }
@@ -1508,6 +1509,10 @@ async fn commit_transaction_inner(
             } else {
                 Some(indices.clone())
             },
+            // The live set is known even when it is empty. Passing `None` here
+            // would let publish treat previous group-owned indices as live and
+            // carry them forward after `DropIndex`/`RemoveIndexSegment`.
+            Some(indices.iter().map(|index| index.uuid).collect()),
             &attempt_build_config,
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
@@ -1568,6 +1573,7 @@ async fn commit_transaction_inner(
         };
 
         // Even a reported conflict can be a lost acknowledgement of our PUT.
+        let verify_storage = dataset.state.to_storage();
         let outcome = verify_commit_outcome(
             object_store,
             commit_handler,
@@ -1576,6 +1582,7 @@ async fn commit_transaction_inner(
             Some(manifest_naming_scheme),
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
+            &verify_storage,
         )
         .await;
         // A replacement branch can reuse the same path and version number.

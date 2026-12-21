@@ -82,6 +82,8 @@ mod branch_lineage;
 
 mod branch_source;
 
+mod column_groups;
+
 mod concurrency;
 
 mod deletion;

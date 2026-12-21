@@ -13,8 +13,13 @@ use lance_io::object_store::{
     is_same_registered_base_authority, is_same_storage_authority, parse_base_scoped_key,
     storage_prefix_match, uri_to_url,
 };
-use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
-use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
+use lance_table::format::{
+    BasePath, ColumnManifestRef, DataFile, DeletionFile, IndexMetadata, Manifest,
+};
+use lance_table::io::{
+    column_manifest::resolve_column_manifest_path, commit::VERSIONS_DIR, deletion::DELETIONS_DIR,
+    manifest::GroupManifestResolver,
+};
 use object_store::path::Path;
 use tokio::sync::OnceCell;
 
@@ -458,6 +463,66 @@ impl TableStorage {
             .get()
             .cloned()
     }
+
+    /// Resolve a registered base to its authorized object store and root
+    /// directory, using the same binding as data files.
+    ///
+    /// Unlike a bare `ObjectStore::from_uri`, this applies explicit
+    /// `base_store_params`, the primary storage authority check, the session
+    /// store registry and any configured wrappers, so group manifests on an
+    /// external base are read and written with the same credentials and scope
+    /// as that base's data files.
+    pub async fn group_base_location(
+        &self,
+        base_paths: &HashMap<u32, BasePath>,
+        base_id: u32,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        let base_path = base_paths.get(&base_id).ok_or_else(|| {
+            Error::invalid_input(format!("column group references unknown base id {base_id}"))
+        })?;
+        let store = self.base_object_store(base_id, base_paths).await?;
+        let dir = base_path.extract_path(self.store_registry.clone())?;
+        Ok((store, dir))
+    }
+
+    /// Resolve a column-group manifest reference to its authorized object store
+    /// and object path.
+    ///
+    /// A group may live on a registered base (`reference.base_id`): its object
+    /// path is relative to that base's root, not the primary dataset directory.
+    pub async fn group_manifest_location(
+        &self,
+        base_paths: &HashMap<u32, BasePath>,
+        reference: &ColumnManifestRef,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        match reference.base_id {
+            Some(base_id) => {
+                let (store, base_dir) = self.group_base_location(base_paths, base_id).await?;
+                Ok((
+                    store,
+                    resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str()),
+                ))
+            }
+            None => Ok((
+                self.object_store.clone(),
+                resolve_column_manifest_path(&self.base, reference.manifest_path.as_str()),
+            )),
+        }
+    }
+}
+
+impl GroupManifestResolver for TableStorage {
+    fn resolve_base<'a>(
+        &'a self,
+        base_paths: &'a HashMap<u32, BasePath>,
+        base_id: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a,
+        >,
+    > {
+        Box::pin(self.group_base_location(base_paths, base_id))
+    }
 }
 
 pub(crate) fn deletion_base<'a>(
@@ -674,6 +739,25 @@ impl TableView<'_> {
         uri: &str,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         self.storage().unregistered_blob_target(uri).await
+    }
+
+    /// Resolve a registered base to its authorized object store and root
+    /// directory.
+    pub async fn group_base_location(&self, base_id: u32) -> Result<(Arc<ObjectStore>, Path)> {
+        self.storage()
+            .group_base_location(&self.manifest.base_paths, base_id)
+            .await
+    }
+
+    /// Resolve a column-group manifest reference to its authorized object store
+    /// and object path.
+    pub async fn group_manifest_location(
+        &self,
+        reference: &ColumnManifestRef,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        self.storage()
+            .group_manifest_location(&self.manifest.base_paths, reference)
+            .await
     }
 
     #[doc(hidden)]

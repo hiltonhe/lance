@@ -2864,6 +2864,35 @@ impl Dataset {
         self.table_view().data_file_dir_for_base(base_id)
     }
 
+    /// Reject a registered base that points at another dataset's root as a
+    /// destination for column-group data, group manifests, or index files.
+    ///
+    /// A base registered with `is_dataset_root == true` is a dataset root (for
+    /// example a shallow clone's source or another writable dataset). Group
+    /// data written through it lands in that dataset's `data/`, a group
+    /// manifest in its `_column_manifests/`, and an index in its `_indices/`;
+    /// cleanup skips dataset-root bases, so those objects could never be
+    /// reclaimed. Column groups and base-local index placement therefore only
+    /// accept the primary store (`None`) or data-only bases
+    /// (`is_dataset_root == false`).
+    pub(crate) fn ensure_writable_group_base(&self, base_id: u32) -> Result<()> {
+        let base = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "base id {base_id} is not registered on this dataset"
+            ))
+        })?;
+        if base.is_dataset_root {
+            return Err(Error::invalid_input(format!(
+                "base {base_id} ('{}') is a dataset root (is_dataset_root=true) and cannot \
+                 store column-group data, group manifests, or indices; use a data-only base \
+                 (is_dataset_root=false) or the dataset root instead, or migrate the group \
+                 to a supported base before writing",
+                base.path
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve the object store for the primary dataset or an additional base.
     ///
     /// Pass `None` to get the primary dataset object store. Pass `Some(base_id)`

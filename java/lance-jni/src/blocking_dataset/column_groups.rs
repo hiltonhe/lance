@@ -45,7 +45,7 @@ pub(crate) fn column_group_specs_from_java(
 
 fn parse_column_group_write_mode(value: &str) -> Result<ColumnGroupWriteMode> {
     match value {
-        "new_generation" | "new" => Ok(ColumnGroupWriteMode::NewGeneration),
+        "new_generation" => Ok(ColumnGroupWriteMode::NewGeneration),
         "append" => Ok(ColumnGroupWriteMode::Append),
         "ensure" => Ok(ColumnGroupWriteMode::Ensure),
         other => Err(Error::input_error(format!(
@@ -81,7 +81,10 @@ impl IntoJava for &ColumnGroupInfo {
             Some(id) => env.new_object(
                 "java/lang/Integer",
                 "(I)V",
-                &[JValue::Int(u32_to_jint("baseId", id)?)],
+                // Base IDs cross the JNI boundary as raw unsigned 32-bit bits
+                // (see `BasePath.getId()` and `get_u32_bits_from_method`), so
+                // keep values above i32::MAX instead of rejecting them.
+                &[JValue::Int(id as i32)],
             )?,
             None => JObject::null(),
         };

@@ -214,11 +214,28 @@ pub(super) async fn commit_new_dataset_with_publication(
                 .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
                 .await?
         };
-        let source_manifest = Table::load_manifest(
-            &source_store,
+        // A cloned source may hold column groups on registered bases; resolve
+        // them with the source table's bindings (or the target's grants).
+        let source_storage = if let Some(source) = source_snapshot {
+            source.state.to_storage()
+        } else {
+            let mut storage = crate::TableStorage::simple(
+                source_store.clone(),
+                source_base_path.clone(),
+                ref_path.to_string(),
+            )
+            .with_store_registry(session.store_registry());
+            if let Some(params) = store_params {
+                storage = storage.with_store_params(params.clone());
+            }
+            if let Some(params) = base_store_params {
+                storage = storage.with_base_store_params(params.clone());
+            }
+            storage
+        };
+        let source_manifest = Table::load_manifest_with_storage(
+            &source_storage,
             &source_manifest_location,
-            &source_base_path,
-            ref_path.as_str(),
             &session,
         )
         .await?;
@@ -477,6 +494,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         } else {
             Some(indices.clone())
         },
+        Some(indices.iter().map(|index| index.uuid).collect()),
         &build_config,
         manifest_naming_scheme,
         inline_transaction.then(|| pb_transaction.into()),
@@ -488,6 +506,21 @@ pub(super) async fn commit_new_dataset_with_publication(
         hooks,
     )
     .await;
+
+    // Verification reads a foreign or own manifest at the attempted version
+    // through the same base bindings as the commit itself.
+    let mut verify_storage = crate::TableStorage::simple(
+        Arc::new(object_store.clone()),
+        base_path.clone(),
+        uri,
+    )
+    .with_store_registry(session.store_registry());
+    if let Some(params) = store_params {
+        verify_storage = verify_storage.with_store_params(params.clone());
+    }
+    if let Some(params) = base_store_params {
+        verify_storage = verify_storage.with_base_store_params(params.clone());
+    }
 
     // TODO: Allow Append or Overwrite mode to retry using `commit_transaction`
     // if there is a conflict.
@@ -537,6 +570,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                 (!protected_loss).then_some(manifest_naming_scheme),
                 transaction,
                 None,
+                &verify_storage,
             )
             .await
             {
@@ -598,6 +632,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                 Some(manifest_naming_scheme),
                 transaction,
                 None,
+                &verify_storage,
             )
             .await
             {

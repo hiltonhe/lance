@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::caches::{
     ColumnManifestKey, IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey,
 };
-use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
+use crate::{Table, TableSession, TableState, TableStorage, TableView, VersionTransaction, refs};
 
 mod admitted_index_section;
 pub mod loads;
@@ -128,29 +128,27 @@ pub async fn group_manifest_location(
 ///
 /// Group objects are content-addressed and immutable, so they are cached by
 /// path in the session metadata cache and stay valid across table versions.
+/// Each group object is resolved on its registered base through `storage`'s
+/// authorized bindings, never through a bare URI store.
 pub async fn reassemble_column_groups(
-    object_store: &ObjectStore,
-    base: &Path,
-    uri: &str,
-    session: &TableSession,
+    storage: &TableStorage,
     manifest: Manifest,
 ) -> Result<Manifest> {
     if manifest.column_manifests.is_empty() {
         return Ok(manifest);
     }
-    let metadata_cache = session.metadata_cache().for_dataset(uri);
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
             base_id: reference.base_id,
         };
-        let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+        let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let (store, path) =
-                group_manifest_location(object_store, base, &manifest.base_paths, reference)
-                    .await?;
+            let (store, path) = storage
+                .group_manifest_location(&manifest.base_paths, reference)
+                .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -160,7 +158,10 @@ pub async fn reassemble_column_groups(
                 )
                 .await?,
             );
-            metadata_cache.insert_with_key(&key, loaded.clone()).await;
+            storage
+                .metadata_cache
+                .insert_with_key(&key, loaded.clone())
+                .await;
             loaded
         };
         groups.push(Arc::unwrap_or_clone(group));
@@ -173,14 +174,12 @@ pub async fn reassemble_column_groups(
 /// Read a manifest without populating the version-keyed manifest cache, but
 /// still reassembling column groups (which are cached by immutable path).
 pub async fn load_manifest_for_read(
-    object_store: &ObjectStore,
-    base: &Path,
+    storage: &TableStorage,
     location: &ManifestLocation,
-    uri: &str,
-    session: &TableSession,
 ) -> Result<Manifest> {
-    let manifest = read_manifest_root(object_store, &location.path, location.size).await?;
-    reassemble_column_groups(object_store, base, uri, session, manifest).await
+    let manifest =
+        read_manifest_root(&storage.object_store, &location.path, location.size).await?;
+    reassemble_column_groups(storage, manifest).await
 }
 
 /// Load the root manifest plus only the column groups serving `columns`.
@@ -189,19 +188,17 @@ pub async fn load_manifest_for_read(
 /// never stored in the version-keyed manifest cache, so a later full open
 /// cannot observe an incomplete fragment list.
 pub async fn get_manifest_projected(
-    object_store: &ObjectStore,
+    storage: &TableStorage,
     location: &ManifestLocation,
-    base: &Path,
-    uri: &str,
     session: &TableSession,
     columns: &[String],
 ) -> Result<Arc<Manifest>> {
     // Read only the root here; `assemble_projected_manifest` loads just the
     // groups that intersect `columns`. Reassembling the full manifest first
     // would read every group and defeat projection-scoped open.
-    let manifest = load_root_manifest(object_store, location, uri, session).await?;
+    let manifest = load_root_manifest(&storage.object_store, location, &storage.uri, session).await?;
     Ok(Arc::new(
-        assemble_projected_manifest(object_store, base, uri, session, manifest, columns).await?,
+        assemble_projected_manifest(storage, manifest, columns).await?,
     ))
 }
 
@@ -227,15 +224,11 @@ pub async fn load_root_manifest(
 }
 
 async fn load_column_groups_for_fields(
-    object_store: &ObjectStore,
-    base: &Path,
+    storage: &TableStorage,
     base_paths: &HashMap<u32, BasePath>,
-    uri: &str,
-    session: &TableSession,
     references: &[ColumnManifestRef],
     wanted: &HashSet<i32>,
 ) -> Result<Vec<ColumnManifest>> {
-    let metadata_cache = session.metadata_cache().for_dataset(uri);
     let mut groups = Vec::new();
     for reference in references {
         if !reference
@@ -249,11 +242,12 @@ async fn load_column_groups_for_fields(
             path: &reference.manifest_path,
             base_id: reference.base_id,
         };
-        let group = if let Some(cached) = metadata_cache.get_with_key(&key).await {
+        let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let (store, path) =
-                group_manifest_location(object_store, base, base_paths, reference).await?;
+            let (store, path) = storage
+                .group_manifest_location(base_paths, reference)
+                .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -263,7 +257,10 @@ async fn load_column_groups_for_fields(
                 )
                 .await?,
             );
-            metadata_cache.insert_with_key(&key, loaded.clone()).await;
+            storage
+                .metadata_cache
+                .insert_with_key(&key, loaded.clone())
+                .await;
             loaded
         };
         groups.push(Arc::unwrap_or_clone(group));
@@ -272,10 +269,7 @@ async fn load_column_groups_for_fields(
 }
 
 async fn assemble_projected_manifest(
-    object_store: &ObjectStore,
-    base: &Path,
-    uri: &str,
-    session: &TableSession,
+    storage: &TableStorage,
     manifest: Manifest,
     columns: &[String],
 ) -> Result<Manifest> {
@@ -300,11 +294,8 @@ async fn assemble_projected_manifest(
     }
 
     let groups = load_column_groups_for_fields(
-        object_store,
-        base,
+        storage,
         &manifest.base_paths,
-        uri,
-        session,
         &manifest.column_manifests,
         &wanted,
     )
@@ -561,27 +552,43 @@ impl Table {
         uri: &str,
         session: &TableSession,
     ) -> Result<Manifest> {
+        // Compatibility entry point without the caller's base bindings. It
+        // resolves same-authority bases correctly; callers that hold the
+        // table's storage bindings should use [`Self::load_manifest_with_storage`]
+        // so groups on an external base use that base's authorization.
+        let storage = TableStorage::simple(Arc::new(object_store.clone()), base.clone(), uri)
+            .with_metadata_cache(Arc::new(session.metadata_cache().for_dataset(uri)))
+            .with_store_registry(session.store_registry());
+        Self::load_manifest_with_storage(&storage, manifest_location, session).await
+    }
+
+    /// Read and validate a manifest through `storage`, reassembling its column
+    /// groups on their authorized registered bases.
+    #[doc(hidden)]
+    pub async fn load_manifest_with_storage(
+        storage: &TableStorage,
+        manifest_location: &ManifestLocation,
+        session: &TableSession,
+    ) -> Result<Manifest> {
         let mut location = manifest_location.clone();
         let manifest = Self::load_manifest_sections(
-            object_store,
+            &storage.object_store,
             &mut location,
-            uri,
+            &storage.uri,
             session,
             ManifestRead::Ordinary(OrdinaryManifestRead::Storage),
         )
         .await?
         .manifest;
-        reassemble_column_groups(object_store, base, uri, session, manifest).await
+        reassemble_column_groups(storage, manifest).await
     }
 
     pub(crate) async fn load_manifest_from_reader(
-        object_store: &ObjectStore,
+        storage: &TableStorage,
         location: &ManifestLocation,
-        base: &Path,
-        uri: &str,
-        session: &TableSession,
         reader: &dyn Reader,
         prefetch_indices: bool,
+        session: &TableSession,
     ) -> Result<ManifestSections> {
         let mut location = location.clone();
         let ManifestSections {
@@ -590,9 +597,9 @@ impl Table {
             indices,
             tagged,
         } = Self::load_manifest_sections(
-            object_store,
+            &storage.object_store,
             &mut location,
-            uri,
+            &storage.uri,
             session,
             ManifestRead::CatchUp {
                 reader,
@@ -600,7 +607,7 @@ impl Table {
             },
         )
         .await?;
-        let manifest = reassemble_column_groups(object_store, base, uri, session, manifest).await?;
+        let manifest = reassemble_column_groups(storage, manifest).await?;
         Ok(ManifestSections {
             manifest,
             transaction,
@@ -633,18 +640,18 @@ impl Table {
     }
 
     pub(crate) async fn load_tagged_manifest(
-        object_store: &ObjectStore,
+        storage: &TableStorage,
         location: &mut ManifestLocation,
-        base: &Path,
-        uri: &str,
         session: &TableSession,
     ) -> Result<(Arc<Manifest>, Option<TaggedManifest>)> {
+        let object_store = &storage.object_store;
+        let uri = storage.uri.as_str();
         // Only entries populated by conditional reads prove that the bytes
         // belong to this physical object. A namespace may republish a version.
         let cache = location.e_tag.as_ref().map(|_| {
             session
                 .metadata_cache()
-                .for_dataset(uri)
+                .for_dataset(&storage.uri)
                 .with_key_prefix("tagged-manifest")
                 .with_key_prefix(&object_store.store_prefix)
                 .with_key_prefix(location.path.as_ref())
@@ -682,14 +689,11 @@ impl Table {
                 ManifestRead::Tagged(None),
             )
             .await?;
-            let manifest =
-                reassemble_column_groups(object_store, base, uri, session, sections.manifest)
-                    .await?;
+            let manifest = reassemble_column_groups(storage, sections.manifest).await?;
             return Ok((Arc::new(manifest), sections.tagged));
         }
         let sections = result?;
-        let manifest =
-            reassemble_column_groups(object_store, base, uri, session, sections.manifest).await?;
+        let manifest = reassemble_column_groups(storage, sections.manifest).await?;
         let manifest = Arc::new(manifest);
         if let Some(cache) = cache {
             let key = ManifestKey {
@@ -1318,22 +1322,20 @@ impl Table {
     }
 
     pub(crate) async fn get_manifest_with_tail(
-        object_store: &ObjectStore,
+        storage: &TableStorage,
         manifest_location: &mut ManifestLocation,
-        base: &Path,
-        uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
         on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        let object_store = storage.object_store.as_ref();
+        let uri = storage.uri.as_str();
         // A version and path can be reused after a table is recreated. Only
         // share a load when resolution identified the physical generation.
         if !manifest_location.e_tag.as_deref().is_some_and(strong_etag) {
             return Self::load_and_cache_manifest(
-                object_store,
+                storage,
                 manifest_location,
-                base,
-                uri,
                 session,
                 prefetched_tail,
                 on_manifest_open,
@@ -1353,10 +1355,8 @@ impl Table {
                     let prefetched_tail = prefetched_tail.clone();
                     async move {
                         let (manifest, indices) = Box::pin(Self::load_and_cache_manifest(
-                            object_store,
+                            storage,
                             &mut location,
-                            base,
-                            uri,
                             session,
                             prefetched_tail,
                             on_manifest_open,
@@ -1377,14 +1377,14 @@ impl Table {
     }
 
     async fn load_and_cache_manifest(
-        object_store: &ObjectStore,
+        storage: &TableStorage,
         manifest_location: &mut ManifestLocation,
-        base: &Path,
-        uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
         on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        let object_store = storage.object_store.as_ref();
+        let uri = storage.uri.as_str();
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
             OrdinaryManifestRead::Storage,
@@ -1399,16 +1399,12 @@ impl Table {
             // and its inline transaction and index metadata out of the shared caches.
             let isolated = session.with_cache_identity(None);
             let sections = load(manifest_location, &isolated).await?;
-            let manifest =
-                reassemble_column_groups(object_store, base, uri, &isolated, sections.manifest)
-                    .await?;
+            let manifest = reassemble_column_groups(storage, sections.manifest).await?;
             return Ok((Arc::new(manifest), None));
         }
         if manifest_location.size.is_none() {
             let sections = load(manifest_location, session).await?;
-            let manifest =
-                reassemble_column_groups(object_store, base, uri, session, sections.manifest)
-                    .await?;
+            let manifest = reassemble_column_groups(storage, sections.manifest).await?;
             return Ok((Arc::new(manifest), sections.indices));
         }
         let metadata_cache = session.metadata_cache().for_dataset(uri);
@@ -1423,8 +1419,7 @@ impl Table {
             }
         }
         let sections = load(manifest_location, session).await?;
-        let manifest =
-            reassemble_column_groups(object_store, base, uri, session, sections.manifest).await?;
+        let manifest = reassemble_column_groups(storage, sections.manifest).await?;
         let loaded = Arc::new(manifest);
         if manifest_location.size.is_some()
             && (!session.require_manifest_etag || manifest_location.e_tag.is_some())
@@ -1445,14 +1440,12 @@ impl Table {
     /// cache, loading and caching it on a miss.
     #[doc(hidden)]
     pub async fn get_manifest(
-        object_store: &ObjectStore,
+        storage: &TableStorage,
         manifest_location: &ManifestLocation,
-        base: &Path,
-        uri: &str,
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
         let mut location = manifest_location.clone();
-        Self::get_manifest_with_tail(object_store, &mut location, base, uri, session, None, || {})
+        Self::get_manifest_with_tail(storage, &mut location, session, None, || {})
             .await
             .map(|(manifest, _)| manifest)
     }
@@ -1462,15 +1455,8 @@ impl Table {
     /// Used by the lazy dataset view: the root is already in memory, so this
     /// loads only the groups that intersect `columns`.
     pub async fn load_projected_manifest(&self, columns: &[String]) -> Result<Manifest> {
-        assemble_projected_manifest(
-            &self.state.object_store,
-            &self.state.base,
-            &self.state.uri,
-            &self.state.session,
-            (*self.manifest).clone(),
-            columns,
-        )
-        .await
+        let storage = self.state.to_storage();
+        assemble_projected_manifest(&storage, (*self.manifest).clone(), columns).await
     }
 }
 

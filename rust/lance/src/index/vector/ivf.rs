@@ -2547,13 +2547,21 @@ pub(crate) async fn remap_index_file(
     column: String,
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
-    let object_store = dataset.table_state.object_store.as_ref();
-    let old_path = dataset
-        .indices_dir()
+    // Honor the index write target so a remap of a base-owned segment reads
+    // the source and writes the replacement on that base instead of the root.
+    let (object_store, index_dir) = match &dataset.index_write_target {
+        Some((_, store, dir)) => (store.clone(), dir.clone()),
+        None => (
+            dataset.table_state.object_store.clone(),
+            dataset.indices_dir(),
+        ),
+    };
+    let object_store = object_store.as_ref();
+    let old_path = index_dir
+        .clone()
         .join(old_uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let new_path = dataset
-        .indices_dir()
+    let new_path = index_dir
         .join(new_uuid.to_string())
         .join(INDEX_FILE_NAME);
 
@@ -2766,14 +2774,26 @@ pub(crate) async fn merge_remapped_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
-    merge_segments_inner(
-        dataset.table_state.object_store.as_ref(),
-        &dataset.indices_dir(),
+    // Honor the index write target so a merge of base-owned segments reads and
+    // writes on that base and keeps the merged segment's base placement.
+    let (object_store, indices_dir, base_id) = match &dataset.index_write_target {
+        Some((base_id, store, dir)) => (store.clone(), dir.clone(), Some(*base_id)),
+        None => (
+            dataset.table_state.object_store.clone(),
+            dataset.indices_dir(),
+            None,
+        ),
+    };
+    let mut merged = merge_segments_inner(
+        object_store.as_ref(),
+        &indices_dir,
         segments,
         None,
         lance_index::progress::noop_progress(),
     )
-    .await
+    .await?;
+    merged.base_id = base_id;
+    Ok(merged)
 }
 
 /// Merge one caller-defined group of source segments into a single segment and

@@ -45,6 +45,25 @@ pub fn field_column_group(field: &Field) -> Option<(String, String)> {
     Some((name, version))
 }
 
+/// The business key shared by every field of a group, if the group is named.
+///
+/// Returns `None` for anonymous groups and for groups whose fields disagree on
+/// the key, so callers only treat a group as named when the identity is
+/// unambiguous.
+fn group_business_key(schema: &Schema, field_ids: &[i32]) -> Option<(String, String)> {
+    let mut key: Option<(String, String)> = None;
+    for field_id in field_ids {
+        let field = schema.field_by_id(*field_id)?;
+        let this = field_column_group(field)?;
+        match &key {
+            Some(existing) if existing != &this => return None,
+            None => key = Some(this),
+            _ => {}
+        }
+    }
+    key
+}
+
 /// Target number of groups for a table created without an explicit width.
 pub const DEFAULT_COLUMN_GROUPS_TARGET: usize = 16;
 /// Smallest width the default derivation will pick.
@@ -433,11 +452,18 @@ impl Manifest {
         };
         // A base group can be larger than the target because the initial split
         // cannot break an existing data file. A regroup pass can, so split
-        // oversized groups here.
+        // oversized anonymous groups here. A named group is a user-visible
+        // identity: splitting it by width would produce two refs with the same
+        // (name, version), which the name-based APIs cannot address
+        // consistently. Keep named groups intact.
         let mut result = Vec::with_capacity(groups.len());
         for group in groups {
-            for chunk in group.chunks(pack_size) {
-                result.push(chunk.to_vec());
+            if group_business_key(&self.schema, &group).is_some() {
+                result.push(group);
+            } else {
+                for chunk in group.chunks(pack_size) {
+                    result.push(chunk.to_vec());
+                }
             }
         }
         Ok(result)
@@ -645,10 +671,13 @@ impl Manifest {
             // no longer describe the live files; fall back to a plain root.
             let mut root = self.clone();
             root.column_manifests.clear();
+            root.schema_directory.clear();
             root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
             root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_MANIFEST;
             root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
             root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_SCHEMA;
+            root.reader_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
+            root.writer_feature_flags &= !crate::feature_flags::FLAG_COLUMN_GROUP_INDEX;
             return Ok(Some(ColumnGroupSplit {
                 root,
                 groups: Vec::new(),
@@ -906,6 +935,7 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
     let mut group_ids = HashSet::new();
     let mut field_ids = HashSet::new();
     let mut paths = HashSet::new();
+    let mut business_keys: HashMap<(String, String), u32> = HashMap::new();
     for reference in refs {
         if reference.field_ids.is_empty() {
             return Err(Error::invalid_input(
@@ -944,6 +974,15 @@ pub fn validate_refs(schema: &Schema, refs: &[ColumnManifestRef]) -> Result<()> 
                     reference.manifest_path
                 )));
             }
+        }
+        if let Some(key) = group_business_key(schema, &reference.field_ids)
+            && let Some(existing) = business_keys.insert(key.clone(), reference.group_id)
+        {
+            return Err(Error::invalid_input(format!(
+                "column group `{}` version `{}` is used by both group {existing} and group {}; \
+                 each named group must be unique",
+                key.0, key.1, reference.group_id
+            )));
         }
     }
     Ok(())
@@ -1800,6 +1839,48 @@ mod tests {
         let groups = manifest.column_group_field_sets_for_regroup(8).unwrap();
         assert_eq!(groups.len(), 2);
         assert!(groups.iter().all(|group| group.len() == 8));
+    }
+
+    #[test]
+    fn regroup_keeps_named_group_intact() {
+        let mut manifest = manifest(12, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        for field in manifest.schema.fields.iter_mut() {
+            field
+                .metadata
+                .insert(COLUMN_GROUP_NAME_KEY.to_string(), "wide".to_string());
+            field
+                .metadata
+                .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v1".to_string());
+        }
+        manifest.column_manifests = vec![reference(0, &(0..12).collect::<Vec<_>>())];
+
+        let groups = manifest.column_group_field_sets_for_regroup(8).unwrap();
+
+        assert_eq!(
+            groups,
+            vec![(0..12).collect::<Vec<_>>()],
+            "a named group must not be split into refs sharing one key"
+        );
+        manifest.validate_column_group_refs().unwrap();
+    }
+
+    #[test]
+    fn duplicate_named_group_keys_are_rejected() {
+        let mut manifest = manifest(4, vec![fragment(0, vec![file("a.lance", &[0])])]);
+        for field in manifest.schema.fields.iter_mut() {
+            field
+                .metadata
+                .insert(COLUMN_GROUP_NAME_KEY.to_string(), "dup".to_string());
+            field
+                .metadata
+                .insert(COLUMN_GROUP_VERSION_KEY.to_string(), "v1".to_string());
+        }
+        let refs = vec![reference(0, &[0, 1]), reference(2, &[2, 3])];
+
+        let error = validate_refs(&manifest.schema, &refs).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("dup"), "{error}");
     }
 
     #[test]

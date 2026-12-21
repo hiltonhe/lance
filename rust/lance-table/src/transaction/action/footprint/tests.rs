@@ -2695,3 +2695,34 @@ fn test_merge_aba_deletion_cycle_conflicts() {
         Verdict::Compatible(_)
     ));
 }
+
+#[test]
+fn merge_delta_counts_as_schema_change_for_legacy_schema_fence() {
+    let read = table();
+    let merge_delta = Operation::MergeDelta {
+        fragments: vec![],
+        schema: read.schema.clone(),
+        preserves_nullability: true,
+    };
+    let committed = Transaction::new(read.version, merge_delta, None);
+    let footprint = Footprint::of(&committed, &read);
+    assert!(
+        footprint.changes_schema(),
+        "a merge delta explicitly writes schema fields"
+    );
+
+    // The endpoints carry the same schema (a later commit undid the change),
+    // so the legacy schema fence must rely on the committed footprint itself.
+    let mut latest = read.clone();
+    latest.version += 2;
+    let mut pending = Footprint::from(&CompositeOperation::new(vec![]));
+    pending.forbid(Forbid::LegacySchemaChanges);
+    let window = Window::new(&read, &latest, vec![footprint]);
+    let Verdict::Conflict(conflict) = pending.check(&window) else {
+        panic!("a committed MergeDelta must trip the legacy schema fence");
+    };
+    assert_eq!(
+        conflict.cause,
+        ConflictCause::Collision(Collision::SchemaChanged)
+    );
+}

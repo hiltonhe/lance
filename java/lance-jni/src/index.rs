@@ -271,13 +271,11 @@ pub(crate) fn index_metadata_to_java<'a>(
         JObject::null()
     };
 
-    // Convert base_id from Option<u32> to Integer for Java
+    // Convert base_id from Option<u32> to Integer for Java. Base IDs cross the
+    // boundary as raw unsigned 32-bit bits (see `BasePath`), so keep values
+    // above i32::MAX instead of rejecting them.
     let base_id = if let Some(id) = index_meta.base_id {
-        env.new_object(
-            "java/lang/Integer",
-            "(I)V",
-            &[JValue::Int(u32_to_jint("baseId", id)?)],
-        )?
+        env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(id as i32)])?
     } else {
         JObject::null()
     };
