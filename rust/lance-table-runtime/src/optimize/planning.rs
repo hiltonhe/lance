@@ -1716,6 +1716,22 @@ pub(super) fn validate_rewrite_output_base<'a>(
                 .into(),
         ));
     }
+    // A compaction output base is a plain rewrite destination. On a
+    // column-group table a group's data base is part of its definition, so
+    // changing it needs an explicit column-group action (`move_column_group`
+    // for Q4, or `regroup_column_groups` for a split/merge) instead of a
+    // rewrite target.
+    if dataset.manifest.has_column_groups() {
+        return Err(Error::not_supported_source(
+            format!(
+                "compaction output base ID {base_id} cannot be used on a column-group table: \
+                 group data must stay on its definition base. Plain compaction keeps each \
+                 group's files on that base; change a group's base with move_column_group \
+                 (Q4) or regroup_column_groups"
+            )
+            .into(),
+        ));
+    }
     if options.write_version(dataset) == ConcreteFileVersion::V1 {
         return Err(Error::not_supported_source(
             format!("compaction output base ID {base_id} requires a V2 output file version").into(),

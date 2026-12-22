@@ -24,7 +24,7 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::column_manifest::{default_column_group_pack_size, field_contains_blob};
+use lance_table::format::column_manifest::default_column_group_pack_size;
 use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
@@ -40,7 +40,7 @@ use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
 use super::create_groups::{
     CreateGroupPlan, is_v2_create, is_v2_overwrite, plan_create_groups, plan_group_base_ids,
-    plan_group_field_ids, plan_overwrite_groups,
+    plan_group_field_ids, plan_overwrite_groups, is_groupable_top_level,
 };
 use super::{
     ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
@@ -116,12 +116,18 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 /// file, so the commit can place every file in its group without a regrouping
 /// rewrite. Two entries produce per-group files: a grouped create (the planned
 /// initial layout) and a grouped overwrite with explicit specs (the complete
-/// new layout). Other writes to an existing table keep their persisted layout
-/// through `add_columns` and `regroup`.
+/// new layout). A table with persisted column-group definitions always writes
+/// through the grouped writer, even when it has a single group: the group's
+/// base may not be the dataset root, and fields outside the groups (ungrouped
+/// columns, blobs, spilled lineage) still need their own root file.
 ///
-/// Returns `None` when the write must use the single-file path: V1 files,
-/// a fixed output name, target bases, dictionary-typed columns, or fewer than
-/// two groups.
+/// Returns `None` when the write must use the single-file path: a plain (L0)
+/// table, an empty B layout with no groups to place, or a derived layout that
+/// fits in one file. A fallback that would produce a single file on a table
+/// with persisted groups (V1 files, dictionary-typed columns, a fixed output
+/// name, target bases, or a plain overwrite) is refused before any file is
+/// written rather than silently placing group data on the wrong base or in a
+/// cross-group file.
 fn planned_write_groups(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
@@ -154,19 +160,6 @@ fn planned_write_groups(
             }
             return Ok(None);
         }
-    }
-    if has_preassigned_name
-        || has_target_bases
-        || matches!(version, ConcreteFileVersion::V1)
-        || schema.has_dictionary_types()
-        // A plain overwrite may change the schema, so it does not reuse the
-        // persisted groups and keeps the single-file path. A grouped overwrite
-        // was handled above.
-        || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite) && !v2_overwrite)
-    {
-        return Ok(None);
-    }
-    if v2_create || v2_overwrite {
         let plan = plan_group_layout(dataset, params, schema)?;
         let groups = plan_group_field_ids(schema, &plan)?;
         if groups.is_empty() {
@@ -183,16 +176,118 @@ fn planned_write_groups(
         }
         return Ok(Some(groups));
     }
+
+    // A table that has already been in the B layout keeps its persisted
+    // definitions as the authoritative layout for every later write.
+    let persisted_definitions = match dataset {
+        Some(dataset) if dataset.manifest.has_column_groups() => {
+            Some(dataset.manifest.effective_column_groups()?)
+        }
+        _ => None,
+    };
+    let has_persisted_groups =
+        persisted_definitions.as_ref().is_some_and(|definitions| !definitions.is_empty());
+
+    if has_persisted_groups {
+        // A single-file write cannot place each group's columns on the group's
+        // base or keep separate groups out of one file. Refuse the fallback
+        // before any data file is written and tell the caller how to proceed.
+        if has_preassigned_name {
+            return Err(grouped_write_fallback_error(
+                "a preassigned data-file name requires a single output file",
+            ));
+        }
+        if has_target_bases {
+            return Err(grouped_write_fallback_error(
+                "explicit target/output bases route every file round-robin instead of per group",
+            ));
+        }
+        if matches!(version, ConcreteFileVersion::V1) {
+            return Err(grouped_write_fallback_error(
+                "V1 data files cannot be split into one file per column group",
+            ));
+        }
+        if schema.has_dictionary_types() {
+            return Err(grouped_write_fallback_error(
+                "a dictionary-typed schema cannot be split into one file per column group",
+            ));
+        }
+        if matches!(params.mode, WriteMode::Overwrite) {
+            // A grouped overwrite with explicit specs was handled above; a
+            // plain overwrite would clear the persisted layout and write one
+            // file.
+            return Err(Error::invalid_input(
+                "overwriting a column-group table requires explicit \
+                 WriteParams.column_group_specs; groups are never cleared or re-created \
+                 implicitly. Pass one spec per group (the column_groups mode does not apply \
+                 to overwrite)"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Schema sharding requires every top-level field to belong to a group. A
+    // write that would leave user fields ungrouped at the root (including any
+    // write to an empty B layout with sharding enabled) is refused before it
+    // writes files; `split_for_storage` would otherwise only catch it when a
+    // pack size happens to be configured.
+    if let Some(dataset) = dataset
+        && dataset.manifest.has_column_groups()
+        && dataset.manifest.column_groups_shard_schema()
+    {
+        let grouped: HashSet<i32> = persisted_definitions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|definition| definition.field_ids.iter().copied())
+            .collect();
+        let uncovered: Vec<i32> = schema
+            .fields
+            .iter()
+            .filter(|field| {
+                // Hidden row-lineage columns are not dataset schema fields and
+                // stay at the root by design.
+                lance_core::row_lineage_field_id(&field.name) != Some(field.id)
+                    && !grouped.contains(&field.id)
+            })
+            .map(|field| field.id)
+            .collect();
+        if !uncovered.is_empty() {
+            return Err(Error::not_supported(format!(
+                "column-group schema sharding is enabled, so every top-level field must belong \
+                 to a group; fields {uncovered:?} are ungrouped. Add them with \
+                 add_columns_with_groups or disable {} before writing",
+                lance_table::format::column_manifest::COLUMN_GROUPS_SHARD_SCHEMA_KEY
+            )));
+        }
+    }
+
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
-    let groupable = |field: &Field| {
-        !field_contains_blob(field)
-            && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
-    };
+    let groupable = |field: &Field| is_groupable_top_level(field);
     let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
-        if dataset.manifest.column_manifests.is_empty() && dataset.manifest.column_groups.is_empty() {
-            // A table that has never held data has no refs yet: derive the
-            // layout from the width it was configured with.
+        if let Some(definitions) = persisted_definitions.as_ref() {
+            // Keep the persisted layout: appends and rewrites add files to the
+            // groups the table already has. Membership comes from the
+            // authoritative definitions; the references carry no membership.
+            let groups = definitions
+                .iter()
+                .map(|definition| {
+                    definition
+                        .field_ids
+                        .iter()
+                        .copied()
+                        .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|group| !group.is_empty())
+                .collect();
+            (groups, true)
+        } else {
+            // A plain table that has never held data has no refs yet: derive
+            // the layout from the width it was configured with. A B layout
+            // (including an empty one after every group was dropped) never
+            // derives groups from a pack size.
             if !dataset.manifest.fragments.is_empty() {
                 return Ok(None);
             }
@@ -212,24 +307,6 @@ fn planned_write_groups(
                 fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
                 false,
             )
-        } else {
-            // Keep the persisted layout: appends and rewrites add files to the
-            // groups the table already has. Membership comes from the
-            // authoritative definitions; the references carry no membership.
-            let definitions = dataset.manifest.effective_column_groups()?;
-            let groups = definitions
-                .iter()
-                .map(|definition| {
-                    definition
-                        .field_ids
-                        .iter()
-                        .copied()
-                        .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|group| !group.is_empty())
-                .collect();
-            (groups, true)
         }
     } else {
         let pack_size = match params.column_groups {
@@ -251,6 +328,17 @@ fn planned_write_groups(
             false,
         )
     };
+    if groups.is_empty() {
+        // An empty B layout has no group to place: ungrouped data stays at the
+        // root and uses the single-file writer.
+        return Ok(None);
+    }
+    if persisted {
+        // A persisted layout, even with one group, always goes through the
+        // grouped writer: the group's base is authoritative and fields outside
+        // the groups need their own root file.
+        return Ok(Some(groups));
+    }
     if groups.len() <= 1 {
         return Ok(None);
     }
@@ -263,11 +351,6 @@ fn planned_write_groups(
     );
     let files_per_fragment = groups.len() + root_bucket;
     if files_per_fragment > lance_table::format::MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
-        if persisted {
-            // A persisted layout is always honored; only a derived layout can
-            // be too wide to write.
-            return Ok(Some(groups));
-        }
         return Err(Error::invalid_input(format!(
             "column group layout needs {files_per_fragment} files per fragment, \
              exceeds the limit of {}",
@@ -275,6 +358,18 @@ fn planned_write_groups(
         )));
     }
     Ok(Some(groups))
+}
+
+/// Error for a write that would fall back to the single-file writer on a table
+/// with persisted column groups.
+fn grouped_write_fallback_error(reason: &str) -> Error {
+    Error::not_supported(format!(
+        "a write to a column-group table with persisted groups cannot fall back to a single \
+         file ({reason}); it could place a group's data on the wrong base or mix groups in one \
+         file. Write one file per group (V2 file format, no dictionary-typed columns, no fixed \
+         output name and no target bases), or change the layout with an explicit \
+         RegroupColumnGroupsRequest / overwrite with column_group_specs."
+    ))
 }
 
 /// Plan the explicit layout of a grouped create or grouped overwrite.

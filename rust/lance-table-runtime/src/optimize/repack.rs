@@ -357,6 +357,11 @@ pub struct RepackPlanWithOutputBases {
     tasks: Vec<RepackTask>,
     read_version: u64,
     options: CompactionOptions,
+    /// Set only for the explicit regroup path, which publishes the new files
+    /// inside a V2 composite that also changes the column-group definitions.
+    /// A plain repack keeps every group on its definition base.
+    #[serde(default)]
+    group_actions: bool,
 }
 
 impl RepackPlanWithOutputBases {
@@ -373,6 +378,11 @@ impl RepackPlanWithOutputBases {
     /// Compaction options carried by this plan.
     pub fn options(&self) -> &CompactionOptions {
         &self.options
+    }
+
+    /// Whether this plan carries the group actions of an explicit regroup.
+    pub fn has_group_actions(&self) -> bool {
+        self.group_actions
     }
 }
 
@@ -439,11 +449,100 @@ fn validate_repack_output_base(dataset: &Table, base_id: u32) -> Result<()> {
     Ok(())
 }
 
+/// Keep a plain column repack from changing a column-group layout.
+///
+/// On a column-group table each output file must stay with the group whose
+/// columns it holds and on that group's definition base. Moving a group to
+/// another base, or merging fields of different groups into one file, needs an
+/// explicit column-group action (`move_column_group` for Q4, or
+/// `regroup_column_groups` for a split/merge); the regroup path marks its plan
+/// with `group_actions` to state that such an action commits with the files.
+fn validate_repack_group_placement(
+    dataset: &Table,
+    fragment: &Fragment,
+    files: &[RepackFileSpec],
+) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Ok(());
+    }
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let mut field_group: HashMap<i32, usize> = HashMap::new();
+    for (group_idx, definition) in definitions.iter().enumerate() {
+        for field_id in &definition.field_ids {
+            field_group.insert(*field_id, group_idx);
+        }
+    }
+    for spec in files {
+        let mut group: Option<usize> = None;
+        let mut ungrouped: Vec<i32> = Vec::new();
+        for column in &spec.columns {
+            match field_group.get(column) {
+                Some(&column_group) => match group {
+                    Some(previous) if previous != column_group => {
+                        return Err(Error::invalid_input(format!(
+                            "column repack for fragment {} puts fields of column groups {} and \
+                             {} in one output file; a plain repack keeps one group per file. \
+                             Use Dataset::regroup_column_groups to split or merge groups",
+                            fragment.id, previous, column_group
+                        )));
+                    }
+                    _ => group = Some(column_group),
+                },
+                None => ungrouped.push(*column),
+            }
+        }
+        if !ungrouped.is_empty() {
+            if group.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "column repack for fragment {} puts ungrouped fields {ungrouped:?} together \
+                     with fields of column group {}; ungrouped fields stay in a root file",
+                    fragment.id,
+                    group.unwrap_or_default()
+                )));
+            }
+            if spec.output_base_id.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "column repack for fragment {} would move ungrouped fields {ungrouped:?} to \
+                     {}; ungrouped fields stay at the dataset root",
+                    fragment.id,
+                    spec.output_base_id.unwrap_or_default()
+                )));
+            }
+            continue;
+        }
+        let Some(column_group) = group else {
+            continue;
+        };
+        let required_base = definitions[column_group].base_id;
+        if spec.output_base_id != required_base {
+            return Err(Error::invalid_input(format!(
+                "column repack for fragment {} would move column group {} (fields {:?}) from {} \
+                 to {}; a plain repack keeps every group on its definition base. Change the \
+                 group's base with move_column_group (Q4) or regroup_column_groups instead",
+                fragment.id,
+                column_group,
+                spec.columns,
+                describe_repack_base(required_base),
+                describe_repack_base(spec.output_base_id)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn describe_repack_base(base_id: Option<u32>) -> String {
+    match base_id {
+        Some(base_id) => format!("registered base {base_id}"),
+        None => "the dataset root".to_string(),
+    }
+}
+
 fn validate_repack_fragment_spec(
     dataset: &Table,
     fragment: &Fragment,
     files: &[RepackFileSpec],
     options: &CompactionOptions,
+    group_actions: bool,
 ) -> Result<()> {
     let write_version = options.write_version(dataset);
     validate_write_version(
@@ -522,6 +621,9 @@ fn validate_repack_fragment_spec(
         })?;
         simulated = next;
     }
+    if !group_actions {
+        validate_repack_group_placement(dataset, fragment, files)?;
+    }
     Ok(())
 }
 
@@ -530,6 +632,28 @@ pub fn plan_repack_columns_with_output_bases(
     dataset: &Table,
     requests: Vec<RepackFragmentRequest>,
     options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    plan_repack_columns_impl(dataset, requests, options, false)
+}
+
+/// Plan explicit column repacks for a caller that commits the files together
+/// with the V2 column-group actions that own the new layout (the explicit
+/// regroup API). Unlike a plain repack, the output bases may differ from the
+/// current group definitions because the same commit moves the groups.
+#[doc(hidden)]
+pub fn plan_repack_columns_for_group_actions(
+    dataset: &Table,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    plan_repack_columns_impl(dataset, requests, options, true)
+}
+
+fn plan_repack_columns_impl(
+    dataset: &Table,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+    group_actions: bool,
 ) -> Result<RepackPlanWithOutputBases> {
     validate_repack_options(&options)?;
     let write_version = options.write_version(dataset);
@@ -559,7 +683,13 @@ pub fn plan_repack_columns_with_output_bases(
                     request.fragment_id, dataset.manifest.version
                 ))
             })?;
-        validate_repack_fragment_spec(dataset, fragment, &request.files, &plan_options)?;
+        validate_repack_fragment_spec(
+            dataset,
+            fragment,
+            &request.files,
+            &plan_options,
+            group_actions,
+        )?;
         tasks.push(RepackTask {
             fragment: fragment.clone(),
             files: request.files,
@@ -570,6 +700,7 @@ pub fn plan_repack_columns_with_output_bases(
         tasks,
         read_version: dataset.manifest.version,
         options: plan_options,
+        group_actions,
     })
 }
 
@@ -598,7 +729,13 @@ pub async fn execute_repack_plan_with_output_bases(
             )));
         }
         let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment)?;
-        validate_repack_fragment_spec(snapshot.as_ref(), fragment, &task.files, &plan.options)?;
+        validate_repack_fragment_spec(
+            snapshot.as_ref(),
+            fragment,
+            &task.files,
+            &plan.options,
+            plan.group_actions,
+        )?;
         base_ids.extend(task.files.iter().filter_map(|spec| spec.output_base_id));
         fragments.push(fragment);
     }
@@ -734,7 +871,13 @@ pub async fn execute_repack_plan_files(
             )));
         }
         let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment)?;
-        validate_repack_fragment_spec(snapshot.as_ref(), fragment, &task.files, &plan.options)?;
+        validate_repack_fragment_spec(
+            snapshot.as_ref(),
+            fragment,
+            &task.files,
+            &plan.options,
+            plan.group_actions,
+        )?;
         base_ids.extend(task.files.iter().filter_map(|spec| spec.output_base_id));
         fragments.push(fragment);
     }
@@ -845,14 +988,87 @@ pub(super) async fn execute_repack(
              or output_metadata",
         ));
     }
-    let specs: Vec<RepackFileSpec> = files
-        .iter()
-        .map(|columns| RepackFileSpec {
+    // A consolidation task only names columns. On a column-group table each
+    // output file stays with its group on the group's definition base, exactly
+    // as the group's existing files do; writing to the root would move a
+    // false-base group's data off its base.
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let is_grouped = dataset.manifest.has_column_groups() && !definitions.is_empty();
+    let mut field_group: HashMap<i32, usize> = HashMap::new();
+    if is_grouped {
+        for (group_idx, definition) in definitions.iter().enumerate() {
+            for field_id in &definition.field_ids {
+                field_group.insert(*field_id, group_idx);
+            }
+        }
+    }
+    let mut specs: Vec<RepackFileSpec> = Vec::with_capacity(files.len());
+    let mut base_ids = BTreeSet::new();
+    for columns in files {
+        let output_base_id = if is_grouped {
+            let mut group: Option<usize> = None;
+            for column in columns {
+                let Some(&column_group) = field_group.get(column) else {
+                    return Err(Error::invalid_input(format!(
+                        "column repack task for fragment {} includes field {column}, which is not \
+                         a member of any column group; a grouped consolidation keeps each group \
+                         on its definition base",
+                        fragment.id
+                    )));
+                };
+                match group {
+                    Some(previous) if previous != column_group => {
+                        return Err(Error::invalid_input(format!(
+                            "column repack task for fragment {} mixes fields of column groups {} \
+                             and {} in one output file; a grouped consolidation keeps one group \
+                             per file",
+                            fragment.id, previous, column_group
+                        )));
+                    }
+                    _ => group = Some(column_group),
+                }
+            }
+            let Some(column_group) = group else {
+                return Err(Error::invalid_input(format!(
+                    "column repack task for fragment {} has an empty column set",
+                    fragment.id
+                )));
+            };
+            let base_id = definitions[column_group].base_id;
+            if let Some(base_id) = base_id {
+                base_ids.insert(base_id);
+            }
+            base_id
+        } else {
+            None
+        };
+        specs.push(RepackFileSpec {
             columns: columns.clone(),
-            output_base_id: None,
-        })
-        .collect();
-    execute_repack_with_targets(dataset, fragment, &specs, &HashMap::new(), options, hooks).await
+            output_base_id,
+        });
+    }
+    let mut target_bases = HashMap::with_capacity(base_ids.len());
+    for base_id in base_ids {
+        let base = dataset
+            .manifest
+            .base_paths
+            .get(&base_id)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group names base ID {base_id}, which is not registered in base_paths"
+                ))
+            })?;
+        target_bases.insert(
+            base_id,
+            TargetBaseInfo {
+                base_id,
+                object_store: dataset.object_store(Some(base_id)).await?,
+                base_dir: base.extract_path(dataset.state.session.store_registry())?,
+                is_dataset_root: base.is_dataset_root,
+            },
+        );
+    }
+    execute_repack_with_targets(dataset, fragment, &specs, &target_bases, options, hooks).await
 }
 
 async fn execute_repack_with_targets(

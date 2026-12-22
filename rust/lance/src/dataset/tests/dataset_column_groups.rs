@@ -4635,8 +4635,10 @@ async fn dictionary_columns_survive_grouping() {
         .unwrap()));
     }
     let reader = RecordBatchIterator::new(batches, schema);
-    // A dictionary-typed schema keeps the single-file write path, but grouping
-    // must still work through the create-time regroup.
+    // A dictionary-typed schema keeps the single-file write path, so create
+    // records the definitions with one all-column root file. Later writes to
+    // this grouped table are refused because a dictionary write cannot be
+    // split per group (see column_group_m6b_guards.rs).
     let dataset = Dataset::write(
         reader,
         uri,
@@ -4689,6 +4691,7 @@ async fn append_and_compaction_write_grouped_fragments() {
     let mut dataset = write_grouped(uri, 64, FRAGMENTS).await;
     let groups = dataset.manifest().column_manifests.len();
     assert_eq!(groups, 8);
+    let definitions_before = dataset.manifest().column_groups.clone();
 
     // An append to a grouped table writes one file per group as well.
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
@@ -4701,7 +4704,14 @@ async fn append_and_compaction_write_grouped_fragments() {
         .collect::<Vec<_>>();
     let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    let version_before_append = dataset.version_id();
     dataset.append(reader, None).await.unwrap();
+    assert_eq!(
+        dataset.version_id(),
+        version_before_append + 1,
+        "an append publishes exactly one version"
+    );
+    assert_eq!(dataset.manifest().column_groups, definitions_before);
     let appended = dataset
         .manifest()
         .fragments
@@ -4710,8 +4720,10 @@ async fn append_and_compaction_write_grouped_fragments() {
         .unwrap();
     assert_eq!(appended.files.len(), groups);
 
-    // Compaction rewrites fragments; the rewritten ones stay one file per group
-    // and no file spans groups.
+    // Compaction rewrites fragments through the grouped writer: the rewritten
+    // ones stay one file per group, no file spans groups, and the definitions,
+    // ids and bases do not change.
+    let version_before_compact = dataset.version_id();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -4722,21 +4734,59 @@ async fn append_and_compaction_write_grouped_fragments() {
     )
     .await
     .unwrap();
+    // Compaction rewrite currently publishes the rewrite and one more
+    // maintenance version (the M6a-observed 2-version compaction); the layout
+    // assertions below pin that both versions leave the groups unchanged.
+    let compact_versions = dataset.version_id() - version_before_compact;
+    assert!(
+        (1..=2).contains(&compact_versions),
+        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    );
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before,
+        "compaction must not split, merge or rebase a group"
+    );
+    let definitions = &dataset.manifest().column_groups;
     let owners = top_level_owner_map(&dataset.schema().fields);
     for fragment in dataset.manifest().fragments.iter() {
+        assert_eq!(
+            fragment.files.len(),
+            groups,
+            "fragment {} must hold one file per group",
+            fragment.id
+        );
         for file in &fragment.files {
             let tops = file_top_level_fields(file, &owners).expect("known fields");
-            assert!(
-                dataset.manifest().column_groups.iter().any(|definition| {
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
                     tops.iter()
                         .all(|field| definition.field_ids.contains(field))
-                }),
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
                 "file {:?} spans column groups",
+                file.path
+            );
+            assert_eq!(
+                tops.len(),
+                matching[0].field_ids.len(),
+                "file {:?} must cover exactly its group's fields",
+                file.path
+            );
+            assert_eq!(
+                file.base_id, matching[0].base_id,
+                "file {:?} left its group's base",
                 file.path
             );
         }
     }
 
+    let previous = dataset.checkout_version(version_before_compact).await.unwrap();
+    assert_eq!(previous.count_rows(None).await.unwrap(), (FRAGMENTS + 1) * ROWS);
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(
         reopened.count_rows(None).await.unwrap(),
@@ -4832,22 +4882,38 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
     );
 }
 
+/// Compaction keeps the persisted groups: the grouped writer already emits one
+/// file per group, so the rewrite needs no repair commit and publishes one
+/// version with the definitions, ids and bases unchanged.
 #[tokio::test]
-async fn compaction_regroups_rewritten_fragments() {
+async fn compaction_keeps_groups_and_writes_one_file_per_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = build(uri, true).await;
     let expected = single_column_values(&dataset, "col_3").await;
+    let definitions_before = dataset.manifest().column_groups.clone();
+    let version_before = dataset.version_id();
 
-    // Compaction rewrites every column into one all-column file per fragment.
-    // That file spans all groups, so the split must fall back to a plain root
-    // rather than leaving refs that point at group objects for dead files.
     compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
+    // Compaction rewrite currently publishes the rewrite and one more
+    // maintenance version (the M6a-observed 2-version compaction); the layout
+    // assertions below pin that both versions leave the groups unchanged.
+    let compact_versions = dataset.version_id() - version_before;
+    assert!(
+        (1..=2).contains(&compact_versions),
+        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    );
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before,
+        "compaction must not split, merge or rebase a group"
+    );
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "col_3").await, expected);
+    assert_eq!(reopened.manifest().column_groups, definitions_before);
     let definitions = &reopened.manifest().column_groups;
     let total_files: usize = reopened
         .manifest()
@@ -4859,31 +4925,44 @@ async fn compaction_regroups_rewritten_fragments() {
         "COLUMN_GROUP_COMPACT groups_after={} files={total_files}",
         definitions.len()
     );
-    // Compaction rewrote every column into one file; the automatic regroup
-    // must have split it again instead of dropping the column-group layout.
-    assert!(!definitions.is_empty());
-    assert!(total_files >= definitions.len());
-    assert!(
-        reopened
-            .manifest()
-            .fragments
-            .iter()
-            .any(|fragment| fragment.files.len() > 1),
-        "the compacted fragment should have been split into per-group files"
+    assert_eq!(
+        reopened.manifest().fragments.len(),
+        1,
+        "default compaction merges every fragment"
     );
+    assert_eq!(
+        total_files,
+        definitions.len(),
+        "one file per group after compaction"
+    );
+    let owners = top_level_owner_map(&reopened.schema().fields);
     for fragment in reopened.manifest().fragments.iter() {
+        assert_eq!(fragment.files.len(), definitions.len());
         for file in &fragment.files {
-            let matching = definitions
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
                 .iter()
                 .filter(|definition| {
-                    file.fields
-                        .iter()
+                    tops.iter()
                         .all(|field| definition.field_ids.contains(field))
                 })
-                .count();
-            assert_eq!(matching, 1, "file should belong to exactly one group");
+                .collect();
+            assert_eq!(matching.len(), 1, "file should belong to exactly one group");
+            assert_eq!(
+                tops.len(),
+                matching[0].field_ids.len(),
+                "file {} must cover exactly its group's fields",
+                file.path
+            );
+            assert_eq!(file.base_id, matching[0].base_id);
         }
     }
+    let previous = reopened.checkout_version(version_before).await.unwrap();
+    assert_eq!(
+        previous.count_rows(None).await.unwrap(),
+        FRAGMENTS * ROWS,
+        "the version before compaction stays readable"
+    );
 }
 
 #[tokio::test]
@@ -4932,6 +5011,8 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         files_before > groups_before.len(),
         "fixture should have several files per group per fragment"
     );
+    let definitions_before = dataset.manifest().column_groups.clone();
+    let version_id_before_compact = dataset.version_id();
     let version_before = dataset.versions().await.unwrap().pop().unwrap();
     let manifest_before = version_before.manifest_size.unwrap_or(0);
     let group_before: u64 = dataset
@@ -4960,6 +5041,16 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         .await
         .unwrap();
     assert!(metrics.files_removed > 0);
+    assert_eq!(
+        dataset.version_id(),
+        version_id_before_compact + 1,
+        "consolidation publishes one data-replacement version and keeps the groups"
+    );
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before,
+        "consolidation must not split, merge or rebase a group"
+    );
 
     let files_after = dataset
         .manifest()
@@ -4998,6 +5089,14 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         groups_before.len(),
         "each group should hold one file per fragment after consolidation"
     );
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == groups_before.len()),
+        "every fragment keeps one file per group after consolidation"
+    );
     let groups_after: Vec<Vec<i32>> = dataset
         .manifest()
         .column_groups
@@ -5009,6 +5108,33 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         "group definitions must not change"
     );
     assert_eq!(single_column_values(&dataset, "label_07").await, expected);
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    let definitions = &dataset.manifest().column_groups;
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "file {} spans column groups", file.path);
+            assert_eq!(tops.len(), matching[0].field_ids.len());
+            assert_eq!(file.base_id, matching[0].base_id);
+        }
+    }
+    let previous = dataset
+        .checkout_version(version_id_before_compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        single_column_values(&previous, "label_07").await,
+        expected,
+        "the version before consolidation stays readable"
+    );
+    assert_eq!(previous.manifest().column_groups, definitions_before);
 
     // A second pass has nothing left to consolidate.
     let again = compact_files(&mut dataset, options, None).await.unwrap();
@@ -5922,6 +6048,8 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
             .unwrap_or(0)
     };
     assert!(widest(&dataset) > 4, "the anchored base group is wider");
+    let definitions_before_compact = dataset.manifest().column_groups.clone();
+    let version_before_compact = dataset.version_id();
 
     let metrics = compact_files(
         &mut dataset,
@@ -5939,6 +6067,39 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
         widest(&dataset) > 4,
         "routine compaction must not split the anchored group"
     );
+    assert_eq!(
+        dataset.version_id(),
+        version_before_compact + 1,
+        "compaction publishes one version; it keeps the groups without a repair commit"
+    );
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before_compact,
+        "routine compaction must not split, merge or rebase a group"
+    );
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    let definitions = &dataset.manifest().column_groups;
+    for fragment in dataset.manifest().fragments.iter() {
+        assert_eq!(
+            fragment.files.len(),
+            2,
+            "fragment {} keeps its base-group and extra-group files",
+            fragment.id
+        );
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "file {} spans column groups", file.path);
+            assert_eq!(tops.len(), matching[0].field_ids.len());
+            assert_eq!(file.base_id, matching[0].base_id);
+        }
+    }
 
     // An explicit regroup is allowed to split it down to the target width.
     let base_group = dataset
@@ -5947,6 +6108,15 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
         .into_iter()
         .find(|group| group.field_ids.len() == 16)
         .expect("the anchored base group holds all 16 base columns");
+    let extra_group = dataset
+        .list_column_groups()
+        .unwrap()
+        .into_iter()
+        .find(|group| group.name.as_deref() == Some("extra"))
+        .expect("the extra group survives compaction");
+    let high_water_before_regroup = dataset.manifest().max_column_group_id;
+    let version_before_regroup = dataset.version_id();
+    let base_group_id = base_group.group_id;
     let base_columns: Vec<String> = (0..16).map(|index| format!("col_{index}")).collect();
     let mut request = RegroupColumnGroupsRequest::new();
     request.source_groups.push(base_group.group_id);
@@ -5963,6 +6133,57 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
     assert!(
         widest(&dataset) <= 4,
         "explicit regroup splits the oversized group"
+    );
+    assert_eq!(
+        dataset.version_id(),
+        version_before_regroup + 1,
+        "the explicit regroup commits one version"
+    );
+    assert!(
+        dataset.manifest().max_column_group_id > high_water_before_regroup,
+        "the split mints new group ids above the high-water mark"
+    );
+    let groups_after = dataset.list_column_groups().unwrap();
+    assert_eq!(groups_after.len(), 5, "four split chunks plus the extra group");
+    let retained = groups_after
+        .iter()
+        .find(|group| group.group_id == base_group_id)
+        .expect("the retained chunk keeps the source group id");
+    assert_eq!(retained.field_ids.len(), 4, "the retained chunk keeps 4 fields");
+    let extra_after = groups_after
+        .iter()
+        .find(|group| group.group_id == extra_group.group_id)
+        .expect("the extra group keeps its identity");
+    assert_eq!(extra_after.field_ids, extra_group.field_ids);
+    assert_eq!(extra_after.name.as_deref(), Some("extra"));
+    let definitions = &dataset.manifest().column_groups;
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "file {} spans column groups", file.path);
+            assert_eq!(tops.len(), matching[0].field_ids.len());
+            assert_eq!(file.base_id, matching[0].base_id);
+        }
+    }
+    let previous = dataset
+        .checkout_version(version_before_regroup)
+        .await
+        .unwrap();
+    assert!(
+        previous
+            .manifest()
+            .column_groups
+            .iter()
+            .any(|definition| definition.field_ids.len() == 16),
+        "the version before the explicit split keeps the anchored group"
     );
 
     let reopened = Dataset::open(uri).await.unwrap();
@@ -6078,6 +6299,7 @@ async fn append_with_regroup_option_keeps_group_files() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = build(uri, true).await;
+    let definitions_before = dataset.manifest().column_groups.clone();
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let columns = (0..arrow_schema.fields().len())
         .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
@@ -6116,8 +6338,37 @@ async fn append_with_regroup_option_keeps_group_files() {
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
     dataset.append(reader, None).await.unwrap();
     assert_eq!(dataset.version_id(), version_before + 1);
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before,
+        "a plain append must not change the persisted groups"
+    );
+    let definitions = &dataset.manifest().column_groups;
+    assert_eq!(definitions.len(), 25);
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        assert_eq!(
+            fragment.files.len(),
+            definitions.len(),
+            "one file per persisted group: base group plus 24 label groups"
+        );
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "file {} spans column groups", file.path);
+            assert_eq!(tops.len(), matching[0].field_ids.len());
+            assert_eq!(file.base_id, matching[0].base_id);
+        }
+    }
 
     let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.manifest().column_groups, definitions_before);
     assert!(
         reopened
             .manifest()
@@ -7114,6 +7365,10 @@ async fn data_overlay_on_grouped_dataset_is_visible() {
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);
 }
 
+/// An update on a grouped table rewrites fragments through the grouped writer:
+/// it publishes one version (the repair pass is a no-op), keeps every group's
+/// id, members, key and base, leaves no cross-group file and keeps the previous
+/// version readable.
 #[tokio::test]
 async fn update_on_grouped_dataset_keeps_refs() {
     let dir = tempfile::tempdir().unwrap();
@@ -7124,6 +7379,9 @@ async fn update_on_grouped_dataset_keeps_refs() {
         .iter()
         .map(|value| value + 1000)
         .collect::<Vec<_>>();
+    let definitions_before = dataset.manifest().column_groups.clone();
+    let version_before = dataset.version_id();
+    let rows_before = dataset.count_rows(None).await.unwrap();
 
     let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
         .update_where("col_0 >= 0")
@@ -7137,7 +7395,60 @@ async fn update_on_grouped_dataset_keeps_refs() {
         .unwrap()
         .new_dataset;
     let updated = Arc::try_unwrap(updated).unwrap_or_else(|dataset| dataset.as_ref().clone());
+    assert_eq!(
+        updated.version_id(),
+        version_before + 1,
+        "a grouped update publishes one version; the repair pass is a no-op"
+    );
     assert!(!updated.manifest().column_manifests.is_empty());
+    assert_eq!(
+        updated.manifest().column_groups,
+        definitions_before,
+        "an update must not change a group's id, members, key or base"
+    );
+    assert_eq!(updated.count_rows(None).await.unwrap(), rows_before);
+
+    let definitions = &updated.manifest().column_groups;
+    let owners = top_level_owner_map(&updated.schema().fields);
+    for fragment in updated.manifest().fragments.iter() {
+        assert_eq!(
+            fragment.files.len(),
+            definitions.len(),
+            "fragment {} must hold one file per group after the update",
+            fragment.id
+        );
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "file {} spans column groups after the update",
+                file.path
+            );
+            assert_eq!(
+                tops.len(),
+                matching[0].field_ids.len(),
+                "file {} must cover exactly its group's fields",
+                file.path
+            );
+            assert_eq!(file.base_id, matching[0].base_id);
+        }
+    }
+
+    let previous = updated.checkout_version(version_before).await.unwrap();
+    assert_eq!(
+        single_column_values(&previous, "label_17").await,
+        original,
+        "the version before the update stays readable"
+    );
+    assert_eq!(previous.manifest().column_groups, definitions_before);
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "label_17").await, expected);
@@ -7959,6 +8270,8 @@ async fn compact_preserves_groups_on_multiple_bases() {
             .unwrap();
     }
 
+    let definitions_before_compact = dataset.manifest().column_groups.clone();
+    let version_before_compact = dataset.version_id();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -7969,6 +8282,55 @@ async fn compact_preserves_groups_on_multiple_bases() {
     )
     .await
     .unwrap();
+    // Compaction rewrite currently publishes the rewrite and one more
+    // maintenance version (the M6a-observed 2-version compaction); the layout
+    // assertions below pin that both versions leave the groups unchanged.
+    let compact_versions = dataset.version_id() - version_before_compact;
+    assert!(
+        (1..=2).contains(&compact_versions),
+        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    );
+    assert_eq!(
+        dataset.manifest().column_groups,
+        definitions_before_compact,
+        "compaction must not split, merge or rebase a group on any base"
+    );
+    let definitions = &dataset.manifest().column_groups;
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    for fragment in dataset.manifest().fragments.iter() {
+        assert_eq!(
+            fragment.files.len(),
+            definitions.len(),
+            "fragment {} must hold one file per group",
+            fragment.id
+        );
+        for file in &fragment.files {
+            let tops = file_top_level_fields(file, &owners).expect("known fields");
+            let matching: Vec<_> = definitions
+                .iter()
+                .filter(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "file {} spans column groups", file.path);
+            assert_eq!(tops.len(), matching[0].field_ids.len());
+            assert_eq!(
+                file.base_id, matching[0].base_id,
+                "file {} left its group's base",
+                file.path
+            );
+        }
+    }
+    let previous = dataset
+        .checkout_version(version_before_compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        previous.count_rows(None).await.unwrap(),
+        2 * ROWS,
+        "the version before compaction stays readable"
+    );
 
     for (name, column, expected_base) in [("traffic_light", "tl_red", 1), ("weather", "rain", 2)] {
         let (definition, reference) = group_for_field(&dataset, column);

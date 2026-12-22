@@ -267,6 +267,18 @@ pub fn plan_repack_columns_with_output_bases(
         .map(RepackPlanWithOutputBases)
 }
 
+/// Plan column repacks that are published together with the V2 column-group
+/// actions which own the new layout (the explicit regroup path).
+pub(crate) fn plan_repack_columns_for_group_actions(
+    dataset: &Dataset,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    let table = dataset.table_view().to_table();
+    runtime::plan_repack_columns_for_group_actions(&table, requests, options)
+        .map(RepackPlanWithOutputBases)
+}
+
 /// Rewrite the specified column groups serially and publish one snapshot.
 /// See [plan_repack_columns_with_output_bases] for an example.
 /// Fragment IDs, row addresses, and index coverage are preserved.

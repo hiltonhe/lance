@@ -1383,7 +1383,12 @@ impl UpdateJob {
             });
         };
 
-        let had_column_groups = !dataset.manifest.column_manifests.is_empty();
+        // A grouped table keeps its layout through the rewrite: the grouped
+        // writer emits one file per group on each group's definition base, so
+        // the repair pass below is normally a no-op. It also covers an empty B
+        // layout (`has_column_groups()` is true with no definitions), where the
+        // repair pass returns without committing anything.
+        let had_column_groups = dataset.manifest.has_column_groups();
 
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(affected_rows)
@@ -1392,13 +1397,14 @@ impl UpdateJob {
             .execute(transaction)
             .await?;
 
-        // An update rewrites whole fragments, so the new files span every
-        // column group and either the storage split falls back to a plain root
-        // or the rewritten files stay in the root beside the old group files.
-        // Repair the layout while we still have the handle; otherwise one
-        // update silently disables grouping (or leaves root-spanning files) for
-        // all later versions. The repair pass is a no-op when nothing spans
-        // groups, so it is safe to run for every grouped update.
+        // The grouped writer already writes one file per group on each group's
+        // definition base, so a normal grouped update publishes exactly one
+        // version and the repair pass below is a no-op. It stays as the
+        // fallback for layouts that could not be written per group (old or
+        // imported cross-group files): it rewrites only the fragments that
+        // still span groups or sit on the wrong base, and fails closed when a
+        // fragment cannot be repaired instead of leaving the layout broken.
+        // Repairing keeps grouping from silently degrading for later versions.
         let mut new_dataset = new_dataset;
         if had_column_groups {
             Box::pin(
