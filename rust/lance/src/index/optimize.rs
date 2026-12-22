@@ -1696,6 +1696,12 @@ impl OptimizeIndexTask {
             .map(|segment| segment.uuid)
             .collect();
         let mut segment = results.into_metadata(&self.reference);
+        if dataset.manifest.has_column_groups() {
+            // A merged segment on the column-group layout must carry per-file
+            // digests and a matching content_digest; read its written files
+            // back and pin them before publishing.
+            super::create::complete_index_metadata_digests(&dataset, &mut segment).await?;
+        }
         super::fts_covering::record_population(&mut segment, &dataset);
         super::provenance::record_written_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {

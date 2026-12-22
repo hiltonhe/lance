@@ -31,7 +31,7 @@ use lance_io::{
 use crate::feature_flags::CoveringContract;
 use crate::format::{
     BasePath, ColumnManifest, ColumnManifestRef, DataStorageFormat, Fragment, IndexMetadata, MAGIC,
-    Manifest, Transaction, pb, pb_manifest_without_fragments,
+    Manifest, Transaction, ensure_unique_index_uuids, pb, pb_manifest_without_fragments,
 };
 
 use super::column_manifest::{
@@ -456,10 +456,18 @@ pub async fn read_manifest_with_groups_on_bases(
             .await?,
         );
     }
-    let group_indices = groups
+    let group_indices: Vec<IndexMetadata> = groups
         .iter()
         .flat_map(|group| group.indices.iter().cloned())
         .collect();
+    if manifest.has_column_groups() {
+        // The column-group layout treats every group manifest as part of one
+        // segment namespace. A UUID repeated across groups is corruption: fail
+        // closed here rather than let a reader pick one. Duplicates against the
+        // root index section are rejected where the two listings are combined
+        // (index metadata reads and restore/commit merges).
+        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
+    }
     let manifest = manifest.reassemble_column_groups(&groups)?;
     Ok(ManifestWithGroups {
         manifest,
@@ -509,6 +517,13 @@ pub async fn read_manifest_with_groups(
             )
             .await?,
         );
+    }
+    if manifest.has_column_groups() {
+        let group_indices: Vec<IndexMetadata> = groups
+            .iter()
+            .flat_map(|group| group.indices.iter().cloned())
+            .collect();
+        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
     }
     manifest.reassemble_column_groups(&groups)
 }

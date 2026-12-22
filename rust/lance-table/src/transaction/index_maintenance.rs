@@ -11,7 +11,7 @@
 
 use crate::format::clustering::ChangedReferences;
 use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affects_index};
-use crate::format::{Fragment, IndexMetadata};
+use crate::format::{Fragment, IndexMetadata, Manifest, content_digest_of};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
 use crate::system_index::frag_reuse::metadata::is_tagged;
@@ -984,7 +984,9 @@ impl Transaction {
         indices: &mut Vec<IndexMetadata>,
         rewritten_indices: &[RewrittenIndex],
         groups: &[RewriteGroup],
+        current_manifest: Option<&Manifest>,
     ) -> Result<()> {
+        let column_group_layout = current_manifest.is_some_and(Manifest::has_column_groups);
         let mut modified_indices = HashSet::new();
         for rewritten_index in rewritten_indices {
             if !modified_indices.insert(rewritten_index.old_id) {
@@ -1085,7 +1087,24 @@ impl Transaction {
                 .iter()
                 .any(|replacement| replacement.old_id != replacement.new_id)
             {
-                replacement.base_id = None;
+                // The column-group layout keeps a rebuilt segment on its
+                // writable base (co-located or explicit fast). A true
+                // dataset-root base is read-only for new segments: remap wrote
+                // the fresh files to the dataset's own root, so the replacement
+                // drops the true-base stamp. The legacy layout keeps its
+                // upstream behavior of clearing the base.
+                let preserve_base = column_group_layout && {
+                    match first_source.base_id {
+                        None => true,
+                        Some(base_id) => current_manifest.is_some_and(|manifest| {
+                            manifest
+                                .base_paths
+                                .get(&base_id)
+                                .is_some_and(|base| !base.is_dataset_root)
+                        }),
+                    }
+                };
+                replacement.base_id = preserve_base.then_some(first_source.base_id).flatten();
                 replacement.local_fragment_aliases.clear();
             }
             // Independent remaps preserve the source's historical metadata. Only
@@ -1119,13 +1138,32 @@ impl Transaction {
             replacement.files = rewritten_index.new_index_files.clone();
             // A rewritten segment's content digest describes its new files; the
             // source digest would be stale. Recompute it when every new file
-            // records a digest. A group-owned segment must stay digest-bearing;
-            // a legacy root/global segment without digests drops the digest.
+            // records a digest. On the column-group layout every rewritten
+            // segment -- root/global included -- must keep the content identity
+            // the write layer produced; a group-owned segment on the legacy
+            // layout must stay digest-bearing too, while a legacy root/global
+            // segment without digests drops the digest.
             replacement.content_digest = match replacement.files.as_deref() {
                 Some(files)
-                    if !files.is_empty() && files.iter().all(|file| file.digest.is_some()) =>
+                    if (!files.is_empty() || column_group_layout)
+                        && files.iter().all(|file| file.digest.is_some()) =>
                 {
-                    Some(crate::format::content_digest_of(files)?)
+                    Some(content_digest_of(files)?)
+                }
+                files if column_group_layout => {
+                    let detail = match files {
+                        None => "the rewrite did not record its new files".to_string(),
+                        Some(files) => files
+                            .iter()
+                            .find(|file| file.digest.is_none())
+                            .map(|file| format!("file '{}' has no digest", file.path))
+                            .unwrap_or_else(|| "the file list is incomplete".to_string()),
+                    };
+                    return Err(Error::invalid_input(format!(
+                        "Cannot rewrite index segment {} on the column-group layout without \
+                         per-file digests to compute its content digest: {detail}",
+                        replacement.uuid
+                    )));
                 }
                 _ if replacement.column_group_id.is_some() => {
                     return Err(Error::invalid_input(format!(
@@ -1960,7 +1998,7 @@ mod tests {
         }];
 
         // Should succeed (skip missing index) instead of error
-        let result = Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[]);
+        let result = Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[], None);
         assert!(result.is_ok());
         assert!(indices.is_empty());
     }
@@ -2037,14 +2075,19 @@ mod tests {
         }
         if let Some(expected) = expected_error {
             let error =
-                Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups)
-                    .unwrap_err();
+                Transaction::handle_rewrite_indices(
+                &mut indices,
+                &rewritten_indices,
+                &groups,
+                None,
+            )
+            .unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected), "{error}");
             return;
         }
 
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None).unwrap();
 
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, merged_id);
@@ -2096,7 +2139,7 @@ mod tests {
             new_fragments: vec![Fragment::new(5)],
         }];
         let mut indices = vec![source];
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None).unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, new_id);
         assert_eq!(indices[0].clustering_id, Some(1));
@@ -2138,13 +2181,13 @@ mod tests {
 
         let mut indices = vec![source.clone()];
         let remapped = [rewritten(Uuid::new_v4())];
-        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups, None).unwrap();
         assert_eq!(indices[0].minor_version, expected);
 
         // A segment kept under its own id keeps what it recorded.
         let mut indices = vec![source.clone()];
         let kept = [rewritten(source.uuid)];
-        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups, None).unwrap();
         assert_eq!(indices[0].minor_version, 3);
     }
 
@@ -2189,6 +2232,7 @@ mod tests {
                 old_fragments: vec![Fragment::new(1), Fragment::new(2)],
                 new_fragments: vec![Fragment::new(3)],
             }],
+            None,
         )
         .unwrap();
         assert_eq!(indices[0].index_details, source_details);
@@ -2223,7 +2267,7 @@ mod tests {
             new_minor_version: None,
         };
         let mut indices = vec![index];
-        Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[]).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[], None).unwrap();
         assert_eq!(indices[0].base_id, Some(7));
         assert_eq!(indices[0].local_fragment_aliases.get(&17), Some(&1));
     }

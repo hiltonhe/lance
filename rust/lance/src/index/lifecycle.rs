@@ -2181,6 +2181,15 @@ impl DatasetIndexExt for Dataset {
         &self,
         source_segments: Vec<IndexMetadata>,
     ) -> Result<IndexMetadata> {
+        if self.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "merge_existing_index_segments is not supported on the column-group layout: \
+                 merging caller-supplied uncommitted segments would bypass the server-generated \
+                 UUID, absent-target-directory and content-digest guarantees for new segments. \
+                 Use optimize_indices / merge_index_segments on committed segments, or keep the \
+                 table in the legacy layout.",
+            ));
+        }
         self.merge_existing_index_segments_with_fts_progress(
             source_segments,
             lance_index::progress::noop_progress(),
@@ -2214,6 +2223,15 @@ impl DatasetIndexExt for Dataset {
         segments: Vec<impl IntoIndexSegment + Send>,
         transaction_properties: Option<HashMap<String, String>>,
     ) -> Result<()> {
+        if self.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "commit_existing_index_segments is not supported on the column-group layout: \
+                 committing caller-supplied segments would bypass the server-generated UUID, \
+                 absent-target-directory and content-digest guarantees for new segments. Build \
+                 the index through create_index / create_index_on_base, or keep the table in \
+                 the legacy layout.",
+            ));
+        }
         let segments = segments
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)

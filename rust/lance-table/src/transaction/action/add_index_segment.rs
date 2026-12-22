@@ -247,7 +247,8 @@ impl AddIndexSegment {
         self.validate_group_ownership(state, column_group_id, base_id, &fields, &covering_fields)?;
         let (fields, covering_fields) =
             Self::lower_covering(&self.parts.name, fields, covering_fields)?;
-        let content_digest = self.content_digest(column_group_id)?;
+        let content_digest = self
+            .content_digest(column_group_id, state.is_column_group_layout())?;
 
         let metadata = IndexMetadata {
             uuid: self.parts.uuid,
@@ -374,11 +375,19 @@ impl AddIndexSegment {
     ///
     /// A group-owned segment must record at least one file and every file must
     /// carry a digest, so a relocation can prove the bytes are unchanged.
-    /// Root/global segments keep the legacy/imported allowance: a segment that
-    /// records no files, or leaves any file without a digest, carries no
-    /// `content_digest` and therefore cannot relocate. When every root/global
-    /// file records a digest, its digest is recorded too.
-    fn content_digest(&self, owner: Option<u32>) -> ApplyResult<Option<Vec<u8>>> {
+    ///
+    /// The column-group layout applies the same rule to every new segment,
+    /// root/global included: a new segment without per-file digests cannot be
+    /// pinned, cached, or relocated, and digest-less data is only readable as
+    /// pre-existing legacy/imported metadata. On the legacy layout, a
+    /// root/global segment that records no files or leaves any file without a
+    /// digest carries no `content_digest`; when every file records a digest,
+    /// its digest is recorded too.
+    fn content_digest(
+        &self,
+        owner: Option<u32>,
+        column_group_layout: bool,
+    ) -> ApplyResult<Option<Vec<u8>>> {
         let files = &self.parts.files;
         if let Some(group_id) = owner {
             if files.is_empty() {
@@ -395,6 +404,24 @@ impl AddIndexSegment {
                     "AddIndexSegment for column-group {group_id} owned index '{}' leaves file \
                      '{}' without a digest; every group-owned segment file must record its \
                      {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest",
+                    self.parts.name, file.path
+                )));
+            }
+        } else if column_group_layout {
+            if files.is_empty() {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' on the column-group layout records no files; \
+                     every new segment, root/global included, must record at least one file \
+                     with a {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest so its content_digest \
+                     can be computed",
+                    self.parts.name
+                )));
+            }
+            if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' on the column-group layout leaves file '{}' \
+                     without a digest; every new segment file, root/global included, must \
+                     record its {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest",
                     self.parts.name, file.path
                 )));
             }
@@ -851,8 +878,8 @@ mod tests {
     };
     use crate::transaction::action::{
         Action, AddBase, AddColumnGroup, AddDataFile, AddField, AddFragment, AddFragmentParts,
-        AdjustIndexCoverage, AdjustIndexCoverageParts, CompositeOperation, DropField,
-        RemoveIndexSegment, ResetTable, TombstoneFieldData, UserStep,
+        AdjustIndexCoverage, AdjustIndexCoverageParts, CompositeOperation, DropColumnGroup,
+        DropField, RemoveIndexSegment, ResetTable, TombstoneFieldData, UserStep,
     };
     use crate::transaction::test_support::{default_build_config, sample_index_metadata};
     use crate::transaction::{Operation, ReadVersionState, Transaction};
@@ -2572,6 +2599,105 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn test_column_group_layout_root_global_segment_requires_digests() {
+        // An empty LB (a group was created and dropped) is still the
+        // column-group layout; root/global segments it adds are new writes and
+        // must carry the full content identity.
+        let b_layout = apply(
+            &unbacked_manifest(),
+            vec![rooted_group(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let empty_lb = apply(
+            &b_layout,
+            vec![Action::DropColumnGroup(DropColumnGroup::new(
+                Ref::Committed(0),
+            ))],
+        )
+        .unwrap();
+        assert!(empty_lb.has_column_groups(), "dropping the group keeps LB");
+
+        // No files recorded: rejected.
+        let error = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(10),
+                vec![Ref::Committed(0)],
+                None,
+                Vec::new(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("records no files"), "{error}");
+        assert!(
+            error.to_string().contains("column-group layout"),
+            "{error}"
+        );
+
+        // A file without a digest: rejected.
+        let error = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(11),
+                vec![Ref::Committed(0)],
+                None,
+                vec![IndexFile {
+                    path: "index.idx".into(),
+                    size_bytes: 16,
+                    file_metadata_size_bytes: None,
+                    digest: None,
+                }],
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("without a digest"), "{error}");
+        assert!(error.to_string().contains("index.idx"), "{error}");
+
+        // The same rejection applies after every group is dropped (empty LB).
+        let error = apply_with_indices(
+            &empty_lb,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(12),
+                vec![Ref::Committed(0)],
+                None,
+                Vec::new(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("records no files"), "{error}");
+        assert!(
+            error.to_string().contains("column-group layout"),
+            "{error}"
+        );
+
+        // Digest-bearing root/global files are accepted and pinned.
+        let files = vec![digest_file("index.idx", 0x77)];
+        let (_, indices) = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(13),
+                vec![Ref::Committed(0)],
+                None,
+                files.clone(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&files).unwrap())
+        );
     }
 
     #[test]

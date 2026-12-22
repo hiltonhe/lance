@@ -28,7 +28,7 @@ use crate::{
         },
     },
 };
-use futures::{FutureExt, future::BoxFuture};
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
@@ -41,10 +41,13 @@ use lance_index::{
     },
 };
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
+use lance_table::format::{
+    IndexFile, IndexMetadata, content_digest_of, digest_index_files, file_digest,
+    list_index_files_with_sizes,
+};
 use object_store::path::Path;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::IntoFuture,
     sync::Arc,
 };
@@ -379,6 +382,72 @@ impl<'a> IndexSegmentBuilder<'a> {
     }
 }
 
+/// Whether an index directory already holds objects on `store`.
+///
+/// This is the write-before guard for a fresh column-group layout segment: a
+/// server-generated UUID must land in a directory that does not exist yet. A
+/// directory with any object is treated as existing; a missing directory
+/// (NotFound listing) is free, and any other error fails closed.
+async fn index_dir_has_objects(store: &ObjectStore, dir: &Path) -> Result<bool> {
+    let mut stream = store.read_dir_all(dir, None);
+    match stream.next().await {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(Error::NotFound { .. })) => Ok(false),
+        Some(Err(error)) => Err(error),
+        None => Ok(false),
+    }
+}
+
+/// Mint a server-generated index UUID whose target directory does not exist.
+///
+/// The column-group layout never overwrites an existing index directory and
+/// never lets a caller choose a UUID for a new segment. A random collision with
+/// an existing directory is simply retired by drawing again (a bounded number
+/// of times), rather than failed, so a crashed prior build that left a partial
+/// directory behind does not block a retry.
+async fn mint_fresh_index_uuid(dataset: &Dataset) -> Result<Uuid> {
+    for _ in 0..8 {
+        let candidate = Uuid::new_v4();
+        let (store, dir) = dataset.new_index_location(candidate);
+        if !index_dir_has_objects(store.as_ref(), &dir).await? {
+            return Ok(candidate);
+        }
+        warn!(
+            index_uuid = %candidate,
+            index_dir = %dir,
+            "server-generated index UUID collided with an existing index directory; drawing again"
+        );
+    }
+    Err(Error::internal(
+        "failed to mint a fresh server-generated index UUID: eight random candidates all \
+         collided with existing index directories",
+    ))
+}
+
+/// Read a new segment's written files back and pin its content identity.
+///
+/// Used by maintenance paths (optimize/merge) that assemble new metadata after
+/// the files are already on storage: on the column-group layout every new
+/// segment -- root/global and group-owned -- must record each file's
+/// BLAKE3-256 digest and the matching `content_digest` before it is committed.
+pub(crate) async fn complete_index_metadata_digests(
+    dataset: &Dataset,
+    metadata: &mut IndexMetadata,
+) -> Result<()> {
+    let uuid = metadata.uuid;
+    let Some(files) = metadata.files.as_mut() else {
+        return Err(Error::invalid_input(format!(
+            "column-group layout requires new index '{}' (segment {}) to persist its files with \
+             content digests, but the writer recorded no file list",
+            metadata.name, uuid
+        )));
+    };
+    let (store, dir) = dataset.new_index_location(uuid);
+    digest_index_files(store.as_ref(), &dir, files).await?;
+    metadata.content_digest = Some(content_digest_of(files)?);
+    Ok(())
+}
+
 fn execute_segment<'a>(
     options: &'a mut IndexBuildOptions<'_>,
     dataset: &'a Dataset,
@@ -462,10 +531,43 @@ fn execute_segment<'a>(
             options.index_uuid.as_ref(),
         )?;
 
-        let index_id = options.index_uuid.unwrap_or_else(Uuid::new_v4);
+        // The column-group layout mints every new segment UUID on the server,
+        // refuses caller-supplied UUIDs, and refuses to write into an index
+        // directory that already exists (no overwrite, no delete, no reuse).
+        // Legacy (L0) builds keep the upstream caller-UUID and staged-build
+        // behavior.
+        let column_group_layout = dataset.manifest.has_column_groups();
+        if column_group_layout && options.index_uuid.is_some() {
+            return Err(Error::not_supported(format!(
+                "caller-supplied index UUIDs are not supported on the column-group layout \
+                 (index '{}'): a new segment always receives a server-generated UUID, and a \
+                 committed segment UUID may only be reused for a same-content relocation. \
+                 Remove the index_uuid argument or keep the table in the legacy layout.",
+                name_hint.unwrap_or(column)
+            )));
+        }
+        let index_id = if let Some(uuid) = options.index_uuid {
+            uuid
+        } else if column_group_layout {
+            mint_fresh_index_uuid(dataset).await?
+        } else {
+            Uuid::new_v4()
+        };
         let index_dir = dataset.new_index_dir(index_id);
         if options.index_uuid.is_none() {
-            artifacts.push_minted_index_dir(index_dir);
+            if column_group_layout {
+                let (store, dir) = dataset.new_index_location(index_id);
+                if index_dir_has_objects(store.as_ref(), &dir).await? {
+                    return Err(Error::invalid_input(format!(
+                        "index directory '{}' for server-generated index UUID {index_id} already \
+                         exists; the column-group layout does not overwrite, delete, or reuse an \
+                         existing index directory. Retry the build, which mints a new UUID, or \
+                         inspect the directory with cleanup",
+                        dir
+                    )));
+                }
+            }
+            artifacts.push_minted_index_dir(index_dir.clone());
         } else if dataset
             .table_state
             .object_store
@@ -714,7 +816,14 @@ fn execute_segment<'a>(
             }
         };
 
-        let (created_index_details, created_index_version, created_index_files) = created_index;
+        let (created_index_details, created_index_version, mut created_index_files) = created_index;
+        if column_group_layout {
+            // Read each freshly written file back and record its BLAKE3-256
+            // digest, so a column-group layout write never depends on the
+            // caller or the index writer to supply content identity.
+            let (store, dir) = dataset.new_index_location(output_index_uuid);
+            digest_index_files(store.as_ref(), &dir, &mut created_index_files).await?;
+        }
         let fields =
             fields_with_dependencies(dataset.schema(), &[target.field_id], &created_index_details)?;
         let fragment_bitmap: Vec<u32> = if train {
@@ -934,6 +1043,14 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        if self.dataset.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "create_index_uncommitted is not supported on the column-group layout: an \
+                 uncommitted build bypasses the server-generated UUID, absent-target-directory \
+                 and content-digest guarantees new segments must satisfy. Commit the index \
+                 directly, or keep the table in the legacy layout.",
+            ));
+        }
         let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
@@ -1051,6 +1168,13 @@ impl<'a> CreateIndexBuilder<'a> {
             .await?;
             let mut index_metadata = segment.into_metadata(&index_name);
             index_metadata.base_id = self.index_base;
+            if self.dataset.manifest.has_column_groups()
+                && let Some(files) = index_metadata.files.as_deref()
+            {
+                // The files were digested while the segment was built; pin the
+                // segment's content identity before it is published.
+                index_metadata.content_digest = Some(content_digest_of(files)?);
+            }
             // Ownership is explicit: a build pinned to a base belongs to the
             // single group whose members cover its columns. A root build keeps
             // `None` (root/global) even when its columns belong to a group.
@@ -1278,7 +1402,12 @@ impl<'a> CreateIndexBuilder<'a> {
             .iter()
             .collect();
         if !train || all_fragment_ids.is_empty() {
-            let segment_uuid = Uuid::new_v4();
+            let column_group_layout = self.dataset.manifest.has_column_groups();
+            let segment_uuid = if column_group_layout {
+                mint_fresh_index_uuid(self.dataset).await?
+            } else {
+                Uuid::new_v4()
+            };
             artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
             let created_index = build_scalar_index(
                 self.dataset,
@@ -1291,6 +1420,14 @@ impl<'a> CreateIndexBuilder<'a> {
                 self.options.progress.clone(),
             )
             .await?;
+            let mut created_files = created_index.files;
+            let content_digest = if column_group_layout {
+                let (store, dir) = self.dataset.new_index_location(segment_uuid);
+                digest_index_files(store.as_ref(), &dir, &mut created_files).await?;
+                Some(content_digest_of(&created_files)?)
+            } else {
+                None
+            };
             let mut metadata = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
@@ -1302,13 +1439,13 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: self.index_base,
-                files: Some(created_index.files),
+                files: Some(created_files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
                 column_group_id: None,
-                content_digest: None,
+                content_digest,
             };
             metadata.minor_version = written_minor_version(&metadata);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
@@ -1356,9 +1493,14 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut segment_metadatas = Vec::with_capacity(num_segments);
         let observed = self.options.observe_build(true)?;
         let progress = observed.progress();
+        let column_group_layout = self.dataset.manifest.has_column_groups();
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
-            let segment_uuid = Uuid::new_v4();
+            let segment_uuid = if column_group_layout {
+                mint_fresh_index_uuid(self.dataset).await?
+            } else {
+                Uuid::new_v4()
+            };
             artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
             let created_index = build_scalar_index(
                 self.dataset,
@@ -1371,6 +1513,14 @@ impl<'a> CreateIndexBuilder<'a> {
                 progress.clone(),
             )
             .await?;
+            let mut created_files = created_index.files;
+            let content_digest = if column_group_layout {
+                let (store, dir) = self.dataset.new_index_location(segment_uuid);
+                digest_index_files(store.as_ref(), &dir, &mut created_files).await?;
+                Some(content_digest_of(&created_files)?)
+            } else {
+                None
+            };
 
             let mut segment = IndexMetadata {
                 uuid: segment_uuid,
@@ -1383,13 +1533,13 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: self.index_base,
-                files: Some(created_index.files),
+                files: Some(created_files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
                 column_group_id: None,
-                content_digest: None,
+                content_digest,
             };
             segment.minor_version = written_minor_version(&segment);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;
@@ -1691,6 +1841,152 @@ fn ensure_index_base_matches_group(
     Ok(())
 }
 
+/// The object key of `location` relative to the index directory `dir`.
+fn relative_object_path(dir: &Path, location: &Path) -> Option<String> {
+    let dir = dir.as_ref().trim_end_matches('/');
+    let rest = location.as_ref().strip_prefix(dir)?.trim_start_matches('/');
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Move one committed segment's files to `target_dir`, using the column-group
+/// layout's same-UUID/same-content relocation protocol.
+///
+/// A relocation only changes where the bytes live: the source must carry a
+/// digest for every file and a matching `content_digest`, and the target may
+/// already exist only as a partial copy of those exact files. Matching files
+/// are reused, missing files are copied, and any extra or different object in
+/// the target directory fails closed (nothing is overwritten or deleted).
+async fn relocate_index_files(
+    index: &IndexMetadata,
+    source_store: &ObjectStore,
+    source_dir: &Path,
+    target_store: &ObjectStore,
+    target_dir: &Path,
+) -> Result<Vec<IndexFile>> {
+    index.validate_new_segment_digests().map_err(|error| {
+        Error::invalid_input(format!(
+            "cannot relocate index '{}' (segment {}): {error}; digest-less legacy/imported \
+             segments are read-only and must be rebuilt under a new UUID with digests instead",
+            index.name, index.uuid
+        ))
+    })?;
+    let files = index.files.clone().unwrap_or_default();
+    let expected: BTreeMap<&str, &IndexFile> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+
+    // A relocation target may already hold part or all of the same content
+    // from an earlier attempt; anything else there means the directory belongs
+    // to someone else and must not be touched.
+    let mut existing: HashSet<String> = HashSet::new();
+    let mut stream = target_store.read_dir_all(target_dir, None);
+    loop {
+        match stream.next().await {
+            None => break,
+            Some(Ok(meta)) => {
+                let relative = relative_object_path(target_dir, &meta.location).ok_or_else(|| {
+                    Error::internal(format!(
+                        "list of relocation target '{}' returned '{}' outside the directory",
+                        target_dir, meta.location
+                    ))
+                })?;
+                if !expected.contains_key(relative.as_str()) {
+                    return Err(Error::invalid_input(format!(
+                        "relocation target directory '{}' for index '{}' (segment {}) already \
+                         contains unexpected object '{}'; a relocation may only resume a partial \
+                         copy of the same files and never deletes or overwrites other objects",
+                        target_dir, index.name, index.uuid, relative
+                    )));
+                }
+                existing.insert(relative);
+            }
+            Some(Err(Error::NotFound { .. })) => break,
+            Some(Err(error)) => return Err(error),
+        }
+    }
+
+    for file in &files {
+        let source_path = source_dir.clone().join(file.path.as_str());
+        let bytes = source_store.read_one_all(&source_path).await.map_err(|error| {
+            Error::io(format!(
+                "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
+                 {error}",
+                source_path, index.name, index.uuid
+            ))
+        })?;
+        let requested_digest = file
+            .digest
+            .as_deref()
+            .expect("validate_new_segment_digests checked every file digest");
+        if bytes.len() as u64 != file.size_bytes
+            || file_digest(&bytes).as_slice() != requested_digest
+        {
+            return Err(Error::invalid_input(format!(
+                "cannot relocate index '{}' (segment {}): source file '{}' does not match its \
+                 recorded size/content digest; refusing to copy corrupt content",
+                index.name, index.uuid, file.path
+            )));
+        }
+        let target_path = target_dir.clone().join(file.path.as_str());
+        if existing.contains(file.path.as_str()) {
+            let target_bytes = target_store
+                .read_one_all(&target_path)
+                .await
+                .map_err(|error| {
+                    Error::io(format!(
+                        "cannot read existing relocation target file '{}' for index '{}' \
+                         (segment {}): {error}",
+                        target_path, index.name, index.uuid
+                    ))
+                })?;
+            if target_bytes.len() as u64 != file.size_bytes
+                || file_digest(&target_bytes).as_slice() != requested_digest
+            {
+                return Err(Error::invalid_input(format!(
+                    "relocation target file '{}' for index '{}' (segment {}) already exists with \
+                     different content; refusing to overwrite. Inspect and clean the partial \
+                     target directory, or rebuild the index under a new UUID",
+                    target_path, index.name, index.uuid
+                )));
+            }
+        } else {
+            target_store.put(&target_path, &bytes).await?;
+        }
+    }
+
+    // Re-read the target once: the files must now contain exactly the expected
+    // bytes, even if a stale worker touched the directory while we copied.
+    for file in &files {
+        let target_path = target_dir.clone().join(file.path.as_str());
+        let bytes = target_store
+            .read_one_all(&target_path)
+            .await
+            .map_err(|error| {
+                Error::io(format!(
+                    "relocation target file '{}' for index '{}' (segment {}) is not readable \
+                     after the copy: {error}",
+                    target_path, index.name, index.uuid
+                ))
+            })?;
+        let requested_digest = file
+            .digest
+            .as_deref()
+            .expect("validate_new_segment_digests checked every file digest");
+        if bytes.len() as u64 != file.size_bytes
+            || file_digest(&bytes).as_slice() != requested_digest
+        {
+            return Err(Error::invalid_input(format!(
+                "relocation target file '{}' for index '{}' (segment {}) does not match the \
+                 expected content after copy; the target directory may be concurrently written. \
+                 Retry the relocation",
+                target_path, index.name, index.uuid
+            )));
+        }
+    }
+    Ok(files)
+}
+
 impl Dataset {
     /// Build an index directly on a registered base.
     ///
@@ -1780,6 +2076,12 @@ impl Dataset {
             .iter()
             .flat_map(|index| index.fields.iter().copied())
             .collect();
+        let column_group_layout = self.manifest.has_column_groups();
+        // TODO(column-group B / WP6-C4): replace the field-subset base inference
+        // with the explicit owner rule from design §10.2 (a group-owned index
+        // may move between co-located and explicit fast placement; ownership
+        // never follows field membership). Until that lands, the existing
+        // group-base guard keeps placement rules consistent with create.
         ensure_index_base_matches_group(self, &field_ids, target_base)?;
         let target_root = self.index_dir_for_base(Some(target_base))?;
         let target_store = self.object_store(Some(target_base)).await?;
@@ -1794,17 +2096,29 @@ impl Dataset {
             let source_store = self.object_store(index.base_id).await?;
             let source_dir = source_root.join(index.uuid.to_string());
             let target_dir = target_root.clone().join(index.uuid.to_string());
-            let files = if let Some(files) = &index.files {
-                files.clone()
+            let files = if column_group_layout {
+                relocate_index_files(
+                    index,
+                    source_store.as_ref(),
+                    &source_dir,
+                    target_store.as_ref(),
+                    &target_dir,
+                )
+                .await?
             } else {
-                list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
+                let files = if let Some(files) = &index.files {
+                    files.clone()
+                } else {
+                    list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
+                };
+                for file in &files {
+                    let source_path = source_dir.clone().join(file.path.as_str());
+                    let target_path = target_dir.clone().join(file.path.as_str());
+                    let bytes = source_store.read_one_all(&source_path).await?;
+                    target_store.put(&target_path, &bytes).await?;
+                }
+                files
             };
-            for file in &files {
-                let source_path = source_dir.clone().join(file.path.as_str());
-                let target_path = target_dir.clone().join(file.path.as_str());
-                let bytes = source_store.read_one_all(&source_path).await?;
-                target_store.put(&target_path, &bytes).await?;
-            }
             let mut moved = index.clone();
             moved.base_id = Some(target_base);
             moved.files = Some(files);
@@ -7009,5 +7323,47 @@ mod tests {
                         && idx.fragment_bitmap.as_ref().unwrap().len() == 1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wp6_index_dir_guard_detects_existing_directories() {
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let dir = Path::from("_indices/existing");
+        assert!(!index_dir_has_objects(store.as_ref(), &dir).await.unwrap());
+        let file = dir.clone().join("index.idx");
+        store
+            .put(&file, &bytes::Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(index_dir_has_objects(store.as_ref(), &dir).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wp6_minted_uuid_never_reuses_an_existing_index_directory() {
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(8))
+            .await
+            .unwrap();
+        let existing = dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let minted = mint_fresh_index_uuid(&dataset).await.unwrap();
+        assert_ne!(minted, existing.uuid);
+        let (store, minted_dir) = dataset.new_index_location(minted);
+        assert!(!index_dir_has_objects(store.as_ref(), &minted_dir)
+            .await
+            .unwrap());
+        let (store, existing_dir) = dataset.new_index_location(existing.uuid);
+        assert!(index_dir_has_objects(store.as_ref(), &existing_dir)
+            .await
+            .unwrap());
     }
 }

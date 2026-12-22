@@ -173,6 +173,52 @@ pub fn content_digest_of(files: &[IndexFile]) -> Result<Vec<u8>> {
     Ok(blake3::hash(&encoded).as_bytes().to_vec())
 }
 
+/// The BLAKE3-256 digest of an index file's raw bytes.
+///
+/// This is the value an [`IndexFile::digest`] records for a column-group layout
+/// write: it pins the exact bytes regardless of the index format, file
+/// extension, or storage metadata.
+pub fn file_digest(bytes: &[u8]) -> Vec<u8> {
+    blake3::hash(bytes).as_bytes().to_vec()
+}
+
+/// Read every file of a newly written index segment and record its BLAKE3-256
+/// digest in place.
+///
+/// `dir` is the segment's index directory (the directory holding `file.path`),
+/// and `store` is the object store that directory lives in. The recorded
+/// `size_bytes` is checked against the bytes actually read: recording a digest
+/// for a file whose size already changed would pin the wrong content.
+pub async fn digest_index_files(
+    store: &ObjectStore,
+    dir: &Path,
+    files: &mut [IndexFile],
+) -> Result<()> {
+    for file in files.iter_mut() {
+        let path = dir.clone().join(file.path.as_str());
+        let bytes = store.read_one_all(&path).await.map_err(|error| {
+            Error::io(format!(
+                "failed to read index file '{}' at '{}' while computing its content digest: \
+                 {error}",
+                file.path, path
+            ))
+        })?;
+        if bytes.len() as u64 != file.size_bytes {
+            return Err(Error::invalid_input(format!(
+                "index file '{}' at '{}' is {} bytes on storage but its metadata records {} \
+                 bytes; refusing to record a content digest for a file that changed while it \
+                 was being written",
+                file.path,
+                path,
+                bytes.len(),
+                file.size_bytes
+            )));
+        }
+        file.digest = Some(file_digest(&bytes));
+    }
+    Ok(())
+}
+
 /// Whether two file lists record the same `(path, size, metadata size, digest)`
 /// entries, regardless of order.
 fn same_file_set(left: &[IndexFile], right: &[IndexFile]) -> bool {
@@ -188,6 +234,28 @@ fn same_file_set(left: &[IndexFile], right: &[IndexFile]) -> bool {
         )
     }
     left.iter().map(key).collect::<BTreeSet<_>>() == right.iter().map(key).collect::<BTreeSet<_>>()
+}
+
+/// Fail closed on duplicate index segment UUIDs in a column-group layout.
+///
+/// Every committed segment UUID is unique across the dataset: the root index
+/// section and all column-group manifests together. The column-group layout
+/// treats a duplicate as corruption rather than silently keeping one of the
+/// two entries, because whichever entry is dropped would change query results.
+/// Legacy (L0) readers keep their upstream behavior.
+pub fn ensure_unique_index_uuids(indices: &[IndexMetadata], scope: &str) -> Result<()> {
+    let mut seen: HashSet<Uuid> = HashSet::with_capacity(indices.len());
+    for index in indices {
+        if !seen.insert(index.uuid) {
+            return Err(Error::invalid_input(format!(
+                "column-group layout index metadata is corrupt: duplicate index segment UUID {} \
+                 in {scope} (index '{}'); a committed segment UUID must be unique across the \
+                 root index section and every column-group manifest",
+                index.uuid, index.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Index metadata
@@ -631,6 +699,82 @@ impl IndexMetadata {
             file.validate_digest(&self.name)?;
         }
         Ok(())
+    }
+
+    /// Validate the content identity a column-group layout write must publish
+    /// for a new or rebuilt segment.
+    ///
+    /// The column-group layout requires every new segment -- root/global and
+    /// group-owned alike -- to persist its file list, record a 32-byte
+    /// BLAKE3-256 digest for every file, and record a `content_digest` that
+    /// matches the canonical encoding of those files. A segment without
+    /// digests can only come from legacy/imported data and stays read-only; it
+    /// cannot be published as new content.
+    ///
+    /// An empty file list is accepted only when it hashes to the canonical
+    /// empty content digest: some index types (for example an untrained vector
+    /// definition) legitimately write no files, and the empty digest still
+    /// pins that fact.
+    pub fn validate_new_segment_digests(&self) -> Result<()> {
+        self.validate_content_digests()?;
+        let Some(files) = self.files.as_deref() else {
+            return Err(Error::invalid_input(format!(
+                "column-group layout requires new index '{}' (segment {}) to persist its file \
+                 list with per-file BLAKE3-256 digests, but it records no files; digest-less \
+                 segments are only readable as legacy/imported data",
+                self.name, self.uuid
+            )));
+        };
+        if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+            return Err(Error::invalid_input(format!(
+                "column-group layout requires new index '{}' (segment {}) file '{}' to record \
+                 its {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest; the column-group layout does \
+                 not accept digest-less new segments",
+                self.name, self.uuid, file.path
+            )));
+        }
+        let Some(recorded) = &self.content_digest else {
+            return Err(Error::invalid_input(format!(
+                "column-group layout requires new index '{}' (segment {}) to record \
+                 content_digest; digest-less segments are only readable as legacy/imported data",
+                self.name, self.uuid
+            )));
+        };
+        let computed = content_digest_of(files)?;
+        if computed != *recorded {
+            return Err(Error::invalid_input(format!(
+                "column-group layout index '{}' (segment {}) records a content_digest that does \
+                 not match its files",
+                self.name, self.uuid
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a column-group layout commit's treatment of one new segment.
+    ///
+    /// When `previous` names a segment already committed under the same UUID,
+    /// the only reuse the layout permits is a relocation: same content digest,
+    /// same owner and metadata, only the base and file materialization change.
+    /// Anything else must be built under a new UUID. A UUID that is new to the
+    /// manifest must carry the full content identity
+    /// ([`Self::validate_new_segment_digests`]).
+    pub fn validate_column_group_commit(&self, previous: Option<&Self>) -> Result<()> {
+        match previous {
+            Some(previous) => {
+                if let Some(reason) = self.relocation_mismatch(previous) {
+                    return Err(Error::invalid_input(format!(
+                        "column-group layout does not allow replacing committed index segment \
+                         {}: {reason}. A committed segment UUID may only be reused for a \
+                         relocation (same content_digest, same owner, only base_id/files \
+                         changed); rebuild the index under a new server-generated UUID instead",
+                        self.uuid
+                    )));
+                }
+                Ok(())
+            }
+            None => self.validate_new_segment_digests(),
+        }
     }
 
     /// Why `candidate` is not a relocation of `previous`, or `None` when it is.
@@ -2876,6 +3020,220 @@ mod tests {
             content_digest_of(&[file("a.idx", good.clone()), file("a.idx", good)]).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("repeats path 'a.idx'"), "{err}");
+    }
+
+    /// Golden vectors for the raw-file BLAKE3-256 digest. These are the
+    /// official BLAKE3 test vectors for the empty input and "abc"; the raw
+    /// bytes -- not a re-encoded metadata form -- are what `IndexFile.digest`
+    /// pins.
+    #[test]
+    fn test_file_digest_golden_vectors() {
+        assert_eq!(
+            hex(&file_digest(b"")),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(
+            hex(&file_digest(b"abc")),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+        // The digest changes with the bytes and is always 32 bytes.
+        assert_eq!(file_digest(b"abc").len(), CONTENT_DIGEST_LEN);
+        assert_ne!(file_digest(b"abc"), file_digest(b"abd"));
+    }
+
+    #[tokio::test]
+    async fn test_digest_index_files_reads_bytes_and_pins_content() {
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let dir = Path::from("_indices/01234567");
+        store
+            .put(&dir.clone().join("index.idx"), &bytes::Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        store
+            .put(&dir.clone().join("aux.idx"), &bytes::Bytes::from_static(b"world!"))
+            .await
+            .unwrap();
+        let mut files = vec![
+            IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 5,
+                file_metadata_size_bytes: None,
+                digest: None,
+            },
+            IndexFile {
+                path: "aux.idx".into(),
+                size_bytes: 6,
+                file_metadata_size_bytes: None,
+                digest: None,
+            },
+        ];
+        digest_index_files(store.as_ref(), &dir, &mut files)
+            .await
+            .unwrap();
+        assert_eq!(files[0].digest, Some(file_digest(b"hello")));
+        assert_eq!(files[1].digest, Some(file_digest(b"world!")));
+        let content = content_digest_of(&files).unwrap();
+        assert_eq!(content.len(), CONTENT_DIGEST_LEN);
+        assert_ne!(
+            content,
+            content_digest_of(&files[..1]).unwrap(),
+            "both files must participate in the segment digest"
+        );
+
+        // A recorded size that disagrees with the bytes actually read fails
+        // closed instead of pinning the wrong content.
+        let mut stale = files.clone();
+        stale[0].size_bytes = 999;
+        let err = digest_index_files(store.as_ref(), &dir, &mut stale)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("changed while it was being written"), "{err}");
+
+        // Missing files fail with an IO error.
+        let mut missing = vec![IndexFile {
+            path: "absent.idx".into(),
+            size_bytes: 1,
+            file_metadata_size_bytes: None,
+            digest: None,
+        }];
+        assert!(digest_index_files(store.as_ref(), &dir, &mut missing)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_validate_new_segment_digests_requires_full_content_identity() {
+        let files = vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0x11; CONTENT_DIGEST_LEN]),
+        }];
+        let mut good = index_metadata_with(vec![0], vec![]);
+        good.files = Some(files.clone());
+        good.content_digest = Some(content_digest_of(&files).unwrap());
+        good.validate_new_segment_digests().unwrap();
+
+        // A new segment must persist its files.
+        let mut no_files = good.clone();
+        no_files.files = None;
+        let err = no_files.validate_new_segment_digests().unwrap_err();
+        assert!(err.to_string().contains("records no files"), "{err}");
+
+        // Every file must carry a 32-byte digest.
+        let mut no_digest = good.clone();
+        no_digest.files = Some(vec![IndexFile {
+            digest: None,
+            ..files[0].clone()
+        }]);
+        no_digest.content_digest = None;
+        let err = no_digest.validate_new_segment_digests().unwrap_err();
+        assert!(err.to_string().contains("digest-less new segments"), "{err}");
+        assert!(err.to_string().contains("index.idx"), "{err}");
+
+        // The segment digest must be present and match its files.
+        let mut no_content_digest = good.clone();
+        no_content_digest.content_digest = None;
+        let err = no_content_digest.validate_new_segment_digests().unwrap_err();
+        assert!(err.to_string().contains("content_digest"), "{err}");
+        let mut mismatched = good.clone();
+        mismatched.content_digest = Some(vec![0x22; CONTENT_DIGEST_LEN]);
+        let err = mismatched.validate_new_segment_digests().unwrap_err();
+        assert!(err.to_string().contains("does not match its files"), "{err}");
+
+        // An empty file list is legal only with the canonical empty digest.
+        let mut empty = good.clone();
+        empty.files = Some(Vec::new());
+        empty.content_digest = Some(content_digest_of(&[]).unwrap());
+        empty.validate_new_segment_digests().unwrap();
+
+        // Legacy/imported digest-less data stays readable (validated for
+        // length only), even though it is not publishable as new content.
+        let mut legacy = index_metadata_with(vec![0], vec![]);
+        legacy.files = Some(vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: None,
+        }]);
+        legacy.validate_content_digests().unwrap();
+        assert!(legacy.validate_new_segment_digests().is_err());
+    }
+
+    #[test]
+    fn test_validate_column_group_commit_allows_only_relocation_reuse() {
+        let files = vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0x33; CONTENT_DIGEST_LEN]),
+        }];
+        let content_digest = content_digest_of(&files).unwrap();
+        let mut previous = index_metadata_with(vec![0], vec![]);
+        previous.files = Some(files.clone());
+        previous.content_digest = Some(content_digest.clone());
+        previous.column_group_id = Some(7);
+
+        // A relocated segment (only base changed) is the one allowed reuse.
+        let mut relocated = previous.clone();
+        relocated.base_id = Some(2);
+        relocated.validate_column_group_commit(Some(&previous)).unwrap();
+
+        // Same UUID with new content must use a new UUID instead.
+        let mut rebuilt = relocated.clone();
+        rebuilt.files = Some(vec![IndexFile {
+            digest: Some(vec![0x44; CONTENT_DIGEST_LEN]),
+            size_bytes: 32,
+            ..files[0].clone()
+        }]);
+        rebuilt.content_digest = Some(content_digest_of(rebuilt.files.as_deref().unwrap()).unwrap());
+        let err = rebuilt.validate_column_group_commit(Some(&previous)).unwrap_err();
+        assert!(err.to_string().contains("does not allow replacing"), "{err}");
+        assert!(err.to_string().contains("content_digest changed"), "{err}");
+
+        // Digest-less legacy/imported segments cannot relocate.
+        let mut legacy = previous.clone();
+        legacy.content_digest = None;
+        legacy.files = Some(vec![IndexFile {
+            digest: None,
+            ..files[0].clone()
+        }]);
+        let mut moved_legacy = legacy.clone();
+        moved_legacy.base_id = Some(2);
+        let err = moved_legacy.validate_column_group_commit(Some(&legacy)).unwrap_err();
+        assert!(err.to_string().contains("cannot relocate"), "{err}");
+
+        // A brand-new UUID must carry the full content identity.
+        let mut fresh = index_metadata_with(vec![0], vec![]);
+        fresh.files = Some(vec![IndexFile {
+            digest: None,
+            ..files[0].clone()
+        }]);
+        assert!(fresh.validate_column_group_commit(None).is_err());
+        let mut fresh = index_metadata_with(vec![0], vec![]);
+        fresh.files = Some(files);
+        fresh.content_digest = Some(content_digest);
+        fresh.validate_column_group_commit(None).unwrap();
+    }
+
+    #[test]
+    fn test_ensure_unique_index_uuids_rejects_duplicates_with_location() {
+        let first = index_metadata_with(vec![0], vec![]);
+        let mut second = index_metadata_with(vec![1], vec![]);
+        second.uuid = first.uuid;
+        second.name = "other_idx".into();
+        let err = ensure_unique_index_uuids(&[first.clone(), second], "the root index section")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains(&first.uuid.to_string()), "{err}");
+        assert!(err.to_string().contains("duplicate index segment UUID"), "{err}");
+        assert!(err.to_string().contains("other_idx"), "{err}");
+        ensure_unique_index_uuids(
+            &[first, index_metadata_with(vec![1], vec![])],
+            "the root index section",
+        )
+        .unwrap();
     }
 
     /// `relocation_mismatch` is the column-group UUID-immutability rule: a

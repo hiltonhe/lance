@@ -22,6 +22,7 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use lance_index::scalar::{RowAddrTranslator, materialize_remap};
 use lance_index::{IndexType, metrics::NoOpMetricsCollector, progress::NoopIndexBuildProgress};
+use lance_table::format::digest_index_files;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -402,7 +403,14 @@ pub(crate) async fn remap_index(
         }
     };
 
-    let (index_details, index_version, files) = created_index;
+    let (index_details, index_version, mut files) = created_index;
+    if dataset.manifest.has_column_groups() {
+        // The column-group layout pins every new segment's files: read the
+        // fresh remap output back and record each file's BLAKE3-256 digest so
+        // the commit path can rebuild the segment's content_digest.
+        let (store, dir) = dataset.new_index_location(new_id);
+        digest_index_files(store.as_ref(), &dir, &mut files).await?;
+    }
     Ok(RemapResult::Remapped(RemappedIndex {
         old_id: *index_id,
         new_id,

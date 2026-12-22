@@ -26,7 +26,7 @@ use lance_index::is_system_index;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::object_store::ObjectStore;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexMetadata, digest_index_files};
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -263,9 +263,18 @@ impl DatasetIndexRemapper {
             remapped_results.push(remapped);
         }
 
-        let merged =
+        let mut merged =
             crate::index::vector::ivf::merge_remapped_segments(&remap_dataset, remapped_segments)
                 .await?;
+        if remap_dataset.manifest.has_column_groups() {
+            // The merged vector segment is a new UUID; read its fresh files
+            // back and record per-file digests so the rewrite commit can pin
+            // the merged segment's content_digest.
+            let mut files = merged.files.take().unwrap_or_default();
+            let (store, dir) = remap_dataset.new_index_location(merged.uuid);
+            digest_index_files(store.as_ref(), &dir, &mut files).await?;
+            merged.files = Some(files);
+        }
         let merged_details = merged.index_details.as_ref().ok_or_else(|| {
             Error::internal(format!(
                 "Merged vector index {} is missing index details",

@@ -34,7 +34,7 @@ use crate::format::overlay::OverlayCoverage;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
     DataFile, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
-    overlay::DataOverlayFile,
+    ensure_unique_index_uuids, overlay::DataOverlayFile,
 };
 use crate::format::{
     apply_complete_clustering_definitions, refuse_key_fields_that_changed_identity,
@@ -237,12 +237,53 @@ pub(super) fn apply_range_segments(
 
 /// Append group-owned index metadata to a root index listing, skipping entries
 /// the root section already carries.
-fn merge_group_indices(indices: &mut Vec<IndexMetadata>, group_indices: Vec<IndexMetadata>) {
+///
+/// On the column-group layout the root listing and every group manifest form
+/// one segment namespace, so a duplicate UUID is corruption and fails closed
+/// instead of being silently deduplicated. The legacy layout keeps its
+/// upstream skip behavior.
+fn merge_group_indices(
+    indices: &mut Vec<IndexMetadata>,
+    group_indices: Vec<IndexMetadata>,
+    column_group_layout: bool,
+) -> Result<()> {
+    if column_group_layout {
+        ensure_unique_index_uuids(indices, "the root index section")?;
+        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
+        for index in &group_indices {
+            if let Some(existing) = indices.iter().find(|existing| existing.uuid == index.uuid) {
+                // A root-section copy of the same logical index, owner and
+                // base is a mirror of one segment and merges to one entry;
+                // anything else sharing the UUID is corruption.
+                if existing.name == index.name
+                    && existing.column_group_id == index.column_group_id
+                    && existing.base_id == index.base_id
+                {
+                    continue;
+                }
+                return Err(Error::invalid_input(format!(
+                    "column-group layout index metadata is corrupt: index segment UUID {} is \
+                     carried as group entry '{}' (owner {:?}, base {:?}) and as root entry '{}' \
+                     (owner {:?}, base {:?}); a committed segment UUID must name one logical \
+                     index, owner and base across the root index section and every column-group \
+                     manifest",
+                    index.uuid,
+                    index.name,
+                    index.column_group_id,
+                    index.base_id,
+                    existing.name,
+                    existing.column_group_id,
+                    existing.base_id,
+                )));
+            }
+        }
+    }
     for index in group_indices {
         if !indices.iter().any(|existing| existing.uuid == index.uuid) {
             indices.push(index);
         }
     }
+    Ok(())
 }
 
 impl Transaction {
@@ -342,7 +383,11 @@ impl Transaction {
             .await?;
             let mut current_indices =
                 read_manifest_indexes(object_store, &location, &read.manifest).await?;
-            merge_group_indices(&mut current_indices, read.group_indices);
+            merge_group_indices(
+                &mut current_indices,
+                read.group_indices,
+                read.manifest.has_column_groups() || current_manifest.has_column_groups(),
+            )?;
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -410,7 +455,11 @@ impl Transaction {
         // reinstates the snapshot's complete index list, so include them; the
         // publish carry-forward then sees the same live index set.
         let mut indices = read_manifest_indexes(object_store, &location, &manifest).await?;
-        merge_group_indices(&mut indices, group_indices);
+        merge_group_indices(
+            &mut indices,
+            group_indices,
+            manifest.has_column_groups() || current_manifest.has_column_groups(),
+        )?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
             object_store,
@@ -1590,6 +1639,7 @@ impl Transaction {
                             &mut final_indices,
                             rewritten_indices,
                             &ordered_groups,
+                            current_manifest,
                         )?;
                     }
                     let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
@@ -1630,6 +1680,7 @@ impl Transaction {
                         &mut final_indices,
                         rewritten_indices,
                         &ordered_groups,
+                        current_manifest,
                     )?;
                 }
 
