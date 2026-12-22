@@ -150,10 +150,12 @@ def test_write_dataset_grouped_overwrite_requires_explicit_specs(tmp_path):
     before = created.version
 
     # A grouped overwrite never clears or re-creates the layout implicitly.
-    with pytest.raises(ValueError, match="column_group_specs"):
+    # Native write errors surface as OSError (the historical write path maps
+    # Lance errors to PyIOError), even when the root cause is invalid input.
+    with pytest.raises(OSError, match="column_group_specs"):
         lance.write_dataset(replacement, uri, mode="overwrite", max_rows_per_file=4)
     # The legacy regroup flag is rejected with a pointer to the explicit API.
-    with pytest.raises(NotImplementedError, match="automatic regrouping"):
+    with pytest.raises(OSError, match="automatic regrouping"):
         lance.write_dataset(
             replacement,
             uri,
@@ -166,7 +168,7 @@ def test_write_dataset_grouped_overwrite_requires_explicit_specs(tmp_path):
             regroup_column_groups=True,
         )
     # The legacy flag is also rejected on a grouped append.
-    with pytest.raises(NotImplementedError, match="RegroupColumnGroupsRequest"):
+    with pytest.raises(OSError, match="RegroupColumnGroupsRequest"):
         lance.write_dataset(replacement, uri, mode="append", regroup_column_groups=True)
     # Rejected writes publish nothing.
     unchanged = lance.dataset(uri)
@@ -216,7 +218,7 @@ def test_write_dataset_plain_overwrite_unchanged(tmp_path):
     assert overwritten.to_table().to_pydict() == replacement.to_pydict()
 
     # A plain table rejects explicit group specs on overwrite.
-    with pytest.raises(NotImplementedError, match="column_group_specs"):
+    with pytest.raises(OSError, match="column_group_specs"):
         lance.write_dataset(
             replacement,
             uri,
@@ -377,20 +379,42 @@ def test_add_columns_with_group_specs_rejects_invalid_specs(tmp_path):
     assert dataset.version == version
 
 
-def test_grouped_add_columns_reads_merge_delta_transaction(tmp_path):
+def test_add_columns_transaction_operations(tmp_path):
     _require_unstable_column_groups()
-    uri = str(tmp_path / "merge_delta_txn.lance")
+    # On a grouped table, add-columns commits one V2 composite operation (the
+    # group state is explicit in the transaction). Transaction V2 has no
+    # Python surface yet, so reading it back fails explicitly instead of being
+    # mis-mapped onto a legacy operation.
+    uri = str(tmp_path / "composite_txn.lance")
     table = pa.table({"id": list(range(8)), "time": list(range(8))})
     dataset = lance.write_dataset(table, uri, column_groups=2)
     dataset.add_columns_with_groups(
         {"label": "id * 2"}, "labels", "v1", mode="new_generation"
     )
+    assert dataset.version == 2
+    assert dataset.schema.names == ["id", "time", "label"]
+    assert {group["name"] for group in dataset.list_column_groups()} == {
+        None,
+        "labels",
+    }
+    with pytest.raises(ValueError, match="CompositeOperation"):
+        dataset.read_transaction(dataset.version)
+    with pytest.raises(ValueError, match="CompositeOperation"):
+        dataset.get_transactions(recent_transactions=2)
 
+    # The legacy ungrouped add-columns path still commits a MergeDelta when
+    # the table carries the legacy pack_size config; Python reads it as before.
+    plain_uri = str(tmp_path / "merge_delta_txn.lance")
+    dataset = lance.write_dataset(table, plain_uri, max_rows_per_file=4)
+    dataset.update_config({"lance.column_groups.pack_size": "2"})
+    dataset.add_columns({"label": "id * 2"})
+    assert dataset.version == 3
+    assert dataset.list_column_groups() == []
     transaction = dataset.read_transaction(dataset.version)
     assert transaction is not None
     operation = transaction.operation
     assert isinstance(operation, lance.LanceOperation.MergeDelta)
-    assert operation.preserves_nullability is False
+    assert operation.preserves_nullability is True
     assert operation.schema.to_pyarrow().names == ["id", "time", "label"]
     # MergeDelta carries only the files this commit added to existing fragments.
     assert len(operation.fragments) == len(dataset.get_fragments())
@@ -577,7 +601,8 @@ def test_create_scalar_index_with_base_id(tmp_path):
     assert default_desc.segments[0].column_group_id is None
 
     # list_indices exposes owner/base/files/digest.
-    listed = {entry["name"]: entry for entry in dataset.list_indices()}
+    with pytest.warns(DeprecationWarning):
+        listed = {entry["name"]: entry for entry in dataset.list_indices()}
     assert listed["label_idx"]["column_group_id"] == labels_id
     assert listed["label_idx"]["base_id"] == 1
     assert listed["label_idx"]["content_digest"] is not None
@@ -756,8 +781,9 @@ def test_regroup_column_groups_explicit_request(tmp_path):
         )
 
     # Merge two groups into one retained group, stating the root base explicitly
-    # with clear_base. No data rewrite is needed: files are already per result
-    # group on the result base.
+    # with clear_base. The unretained source is dropped, so each fragment is
+    # rewritten into one file per result group on the result base: the merged
+    # file is added and both old source files are replaced.
     merge_metrics = dataset.regroup_column_groups(
         {
             "source_groups": [g0, g1],
@@ -770,7 +796,7 @@ def test_regroup_column_groups_explicit_request(tmp_path):
             ],
         }
     )
-    assert merge_metrics == {"fragments": 0, "files_added": 0, "files_removed": 0}
+    assert merge_metrics == {"fragments": 2, "files_added": 2, "files_removed": 4}
     merged = dataset.list_column_groups()
     assert sorted(group["field_names"] for group in merged) == [
         ["c0", "c2", "c3"],
@@ -856,7 +882,7 @@ def test_regroup_column_groups_rejects_invalid_requests(tmp_path):
             )
         )
     # A retained group must keep at least one of its own fields.
-    with pytest.raises(ValueError, match="keeps none of its current members"):
+    with pytest.raises(ValueError, match="keeps none of its fields"):
         dataset.regroup_column_groups(
             RegroupColumnGroupsRequest(
                 source_groups=[g0, g1],

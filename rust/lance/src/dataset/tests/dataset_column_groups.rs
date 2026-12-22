@@ -676,8 +676,7 @@ async fn fixed_width_beyond_the_writer_limit_is_rejected() {
         }),
     )
     .await
-    .err()
-    .expect("544 groups per fragment must be rejected");
+    .expect_err("544 groups per fragment must be rejected");
     assert!(error.to_string().contains("exceeds the limit"), "{error}");
 }
 
@@ -723,8 +722,7 @@ async fn regroup_rejects_more_groups_than_the_writer_limit() {
     let error = dataset
         .regroup_column_groups(request)
         .await
-        .err()
-        .expect("544 groups per fragment must be rejected");
+        .expect_err("544 groups per fragment must be rejected");
     assert!(error.to_string().contains("above the limit"), "{error}");
     assert!(error.to_string().contains("regroup"), "{error}");
     assert_eq!(
@@ -781,8 +779,7 @@ async fn persisted_layout_at_the_writer_limit_is_honored() {
             ColumnGroupMode::Fixed(1),
         )
         .await
-        .err()
-        .expect("a batch that exceeds the group limit must be rejected");
+        .expect_err("a batch that exceeds the group limit must be rejected");
     assert!(error.to_string().contains("limit"), "{error}");
     assert!(error.to_string().contains("regroup"), "{error}");
     assert_eq!(
@@ -1486,7 +1483,7 @@ async fn named_groups_can_use_different_bases() {
     scan.project(&["tl_red", "rain"]).unwrap();
     let batch = scan.try_into_batch().await.unwrap();
     assert_eq!(batch.num_columns(), 2);
-    assert_eq!(batch.num_rows(), 2 * ROWS as usize);
+    assert_eq!(batch.num_rows(), 2 * ROWS);
 }
 
 #[tokio::test]
@@ -2958,8 +2955,7 @@ async fn named_group_requires_existing_column_groups() {
             new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
         )
         .await
-        .err()
-        .expect("a plain table cannot accept a business group");
+        .expect_err("a plain table cannot accept a business group");
     assert!(
         error.to_string().contains("already has column groups"),
         "{error}"
@@ -2994,8 +2990,7 @@ async fn named_group_specs_are_validated() {
             new_group_spec(&["a"], ColumnGroupWriteMode::Append),
         )
         .await
-        .err()
-        .expect("append to a missing group must fail");
+        .expect_err("append to a missing group must fail");
     assert!(error.to_string().contains("does not exist"), "{error}");
 
     // Columns not assigned to the single spec.
@@ -3010,8 +3005,7 @@ async fn named_group_specs_are_validated() {
             new_group_spec(&["a"], ColumnGroupWriteMode::NewGeneration),
         )
         .await
-        .err()
-        .expect("uncovered new column must fail");
+        .expect_err("uncovered new column must fail");
     assert!(error.to_string().contains("not assigned"), "{error}");
 
     // Create the group, then refuse a second NewGeneration with the same key.
@@ -3032,8 +3026,7 @@ async fn named_group_specs_are_validated() {
             new_group_spec(&["b"], ColumnGroupWriteMode::NewGeneration),
         )
         .await
-        .err()
-        .expect("duplicate NewGeneration must fail");
+        .expect_err("duplicate NewGeneration must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
 }
 
@@ -3058,6 +3051,8 @@ fn bench_batches(columns: usize, fragments: usize) -> (Arc<ArrowSchema>, Vec<Rec
     (schema, batches)
 }
 
+// Measurement output is the point of this benchmark helper.
+#[allow(clippy::print_stdout)]
 async fn bench_reads(uri: &str, tag: &str) {
     let start = std::time::Instant::now();
     let full = Dataset::open(uri).await.unwrap();
@@ -3104,6 +3099,8 @@ async fn bench_reads(uri: &str, tag: &str) {
 }
 
 #[ignore = "column-group benchmark; run with --ignored --nocapture"]
+// Measurement output is the point of this benchmark.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn column_group_benchmark() {
     for (columns, fragments) in [(544usize, 64usize), (1056, 64)] {
@@ -3177,9 +3174,15 @@ async fn column_group_benchmark() {
         bench_reads(uri, &format!("{columns}x{fragments}-w{pack_size}")).await;
         drop(dir);
 
-        // Old path: one all-column file, then an explicit-spec overwrite that
-        // rebuilds the layout with the target width (the implicit L0-to-B
-        // regroup is gone; this measures the rebuild equivalent).
+        // Regroup path: begin from a coarse single-group layout (one
+        // all-column file per fragment), then rebuild the layout with the
+        // target width through an explicit-spec overwrite. The implicit
+        // plain-to-B regroup was removed in WP4-M4 and explicit-spec overwrite
+        // now requires an already column-grouped dataset, so the baseline is a
+        // single all-column group (`Fixed(columns)`) instead of a plain table.
+        // The output label stays `path=old` so existing benchmark logs remain
+        // comparable; the measurement is still "all-column file -> target
+        // width" rebuild cost.
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let (schema, batches) = bench_batches(columns, fragments);
@@ -3189,12 +3192,18 @@ async fn column_group_benchmark() {
             uri,
             Some(WriteParams {
                 max_rows_per_file: ROWS,
+                column_groups: ColumnGroupMode::Fixed(columns),
                 skip_auto_cleanup: true,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
+        assert_eq!(
+            plain.manifest().column_manifests.len(),
+            1,
+            "regroup baseline should be a single all-column group"
+        );
         drop(plain);
         let start = std::time::Instant::now();
         let specs = (0..columns)
@@ -3228,6 +3237,11 @@ async fn column_group_benchmark() {
             .as_ref()
             .io_stats_snapshot();
         let groups = dataset.manifest().column_manifests.len();
+        assert_eq!(
+            groups,
+            columns.div_ceil(pack_size),
+            "explicit-spec overwrite should rebuild the target group count"
+        );
         println!(
             "BENCH case={columns}x{fragments} w={pack_size} path=old regroup_ms={regroup_ms:.1} \
              total_write_bytes={} total_write_iops={} groups={groups}",
@@ -4200,7 +4214,8 @@ async fn w5_65k_group_limit_probe() {
 }
 
 #[ignore = "OSS multi-bucket benchmark; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2"]
-#[allow(clippy::print_stdout)]
+// Measurement and skip-reason output are the point of this benchmark.
+#[allow(clippy::print_stdout, clippy::print_stderr)]
 #[tokio::test]
 async fn oss_multibucket_benchmark() {
     let Ok(root_uri) = std::env::var("LANCE_OSS_ROOT") else {
@@ -4447,7 +4462,7 @@ async fn concurrent_add_batch(mut dataset: Dataset, batch_idx: usize) -> lance_c
         },
         mode: ColumnGroupWriteMode::NewGeneration,
         columns,
-        base_id: Some(if batch_idx % 2 == 0 { 1 } else { 2 }),
+        base_id: Some(if batch_idx.is_multiple_of(2) { 1 } else { 2 }),
     };
     dataset
         .add_columns_with_groups(
@@ -4609,9 +4624,7 @@ async fn w1g_failure_retry_benchmark() {
         )
         .await;
     let fail_ms = start.elapsed().as_secs_f64() * 1_000.0;
-    let error = result
-        .err()
-        .expect("injected failure should fail the write");
+    let error = result.expect_err("injected failure should fail the write");
     assert_eq!(dataset.manifest().column_manifests.len(), groups_before);
     let base2_after_fail = local_object_audit(base2.path());
     for method in ["put", "put_multipart", "put_opts"] {
@@ -4730,24 +4743,34 @@ async fn w5_history_update_benchmark() {
         base2_after.0
     );
 
-    // Plain table turned into a grouped layout through an explicit-spec
-    // overwrite (the legacy implicit L0-to-B regroup is gone).
-    let plain_dir = tempfile::tempdir().unwrap();
-    let plain_uri = plain_dir.path().to_str().unwrap();
+    // Coarse single-group layout turned into a target-width grouped layout
+    // through an explicit-spec overwrite. The legacy implicit plain-to-B
+    // regroup is gone (explicit-spec overwrite requires an already-grouped
+    // dataset since WP4-M4), so the baseline is one all-column group
+    // (`Fixed(64)`); the measurement is still "coarse layout -> target width"
+    // rebuild cost.
+    let regroup_dir = tempfile::tempdir().unwrap();
+    let regroup_uri = regroup_dir.path().to_str().unwrap();
     let (schema, batches) = bench_batches(64, 16);
     let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema.clone());
-    let plain = Dataset::write(
+    let coarse = Dataset::write(
         reader,
-        plain_uri,
+        regroup_uri,
         Some(WriteParams {
             max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(64),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    drop(plain);
+    assert_eq!(
+        coarse.manifest().column_manifests.len(),
+        1,
+        "regroup baseline should be a single all-column group"
+    );
+    drop(coarse);
     let start = std::time::Instant::now();
     let specs = (0..64usize)
         .collect::<Vec<_>>()
@@ -4760,9 +4783,9 @@ async fn w5_history_update_benchmark() {
         })
         .collect::<Vec<_>>();
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    let plain = Dataset::write(
+    let regrouped = Dataset::write(
         reader,
-        plain_uri,
+        regroup_uri,
         Some(WriteParams {
             mode: WriteMode::Overwrite,
             max_rows_per_file: ROWS,
@@ -4774,10 +4797,9 @@ async fn w5_history_update_benchmark() {
     .await
     .unwrap();
     let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
-    println!(
-        "HIST plain_to_grouped groups={} overwrite_ms={regroup_ms:.1}",
-        plain.manifest().column_manifests.len()
-    );
+    let groups = regrouped.manifest().column_manifests.len();
+    assert_eq!(groups, 4, "explicit-spec overwrite should rebuild 4 groups");
+    println!("HIST grouped_to_regrouped groups={groups} overwrite_ms={regroup_ms:.1}");
 
     // Current UpdateBuilder path (RewriteRows) on a grouped table.
     let update_dir = tempfile::tempdir().unwrap();
@@ -4895,7 +4917,7 @@ async fn append_and_compaction_write_grouped_fragments() {
     let columns = (0..64)
         .map(|column| {
             Arc::new(Int32Array::from_iter_values(
-                (0..ROWS as i32).map(|row| (column * 7 + row) as i32),
+                (0..ROWS as i32).map(|row| column * 7 + row),
             )) as ArrayRef
         })
         .collect::<Vec<_>>();
@@ -4991,6 +5013,8 @@ async fn append_and_compaction_write_grouped_fragments() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn grouped_manifest_roundtrips_and_shrinks_root() {
     let grouped_dir = tempfile::tempdir().unwrap();
@@ -5082,6 +5106,8 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
 /// Compaction keeps the persisted groups: the grouped writer already emits one
 /// file per group, so the rewrite needs no repair commit and publishes one
 /// version with the definitions, ids and bases unchanged.
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn compaction_keeps_groups_and_writes_one_file_per_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -5162,6 +5188,8 @@ async fn compaction_keeps_groups_and_writes_one_file_per_group() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn compact_files_consolidates_files_within_a_column_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -5382,6 +5410,8 @@ async fn compact_files_respects_column_group_consolidation_threshold() {
     assert_eq!(metrics.files_added, 0);
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn regroup_splits_oversized_base_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -5489,6 +5519,8 @@ async fn regroup_splits_oversized_base_group() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn grouped_version_refresh_reads_less_than_plain() {
     let grouped_dir = tempfile::tempdir().unwrap();
@@ -5550,6 +5582,8 @@ async fn grouped_version_refresh_reads_less_than_plain() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn add_column_reuses_unchanged_group_objects() {
     let dir = tempfile::tempdir().unwrap();
@@ -5748,6 +5782,8 @@ async fn create_dataset_derives_column_group_pack_size() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn sharded_schema_roundtrips_and_projects() {
     let dir = tempfile::tempdir().unwrap();
@@ -5968,7 +6004,7 @@ fn nested_batch(rows: usize) -> RecordBatch {
     let values = Arc::new(Int32Array::from_iter_values(0..(rows * 2) as i32)) as ArrayRef;
     let l = ListArray::new(
         Arc::new(ArrowField::new("item", DataType::Int32, true)),
-        OffsetBuffer::from_lengths(std::iter::repeat(2).take(rows)),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows)),
         values,
         None,
     );
@@ -6739,6 +6775,8 @@ async fn overwrite_with_explicit_specs_rebuilds_groups() {
     assert_eq!(historical.manifest().fragments.len(), FRAGMENTS);
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn concurrent_add_columns_retry_keeps_both() {
     let dir = tempfile::tempdir().unwrap();
@@ -6854,6 +6892,8 @@ async fn concurrent_add_columns_retry_keeps_both() {
 
 #[tokio::test]
 #[ignore = "large wide-table benchmark; run explicitly with --ignored"]
+// Measurement output is the point of this benchmark.
+#[allow(clippy::print_stdout)]
 async fn large_wide_table_metrics() {
     let grouped_dir = tempfile::tempdir().unwrap();
     let plain_dir = tempfile::tempdir().unwrap();
@@ -6897,6 +6937,8 @@ async fn large_wide_table_metrics() {
 /// ```
 #[tokio::test]
 #[ignore = "metadata composition measurement; run explicitly with --ignored --nocapture"]
+// Measurement output is the point of this benchmark.
+#[allow(clippy::print_stdout)]
 async fn root_metadata_composition() {
     for (base_columns, fragments) in [(512usize, 64usize), (1024, 64)] {
         let dir = tempfile::tempdir().unwrap();
@@ -7043,6 +7085,8 @@ async fn root_metadata_composition() {
     }
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn lazy_open_defers_groups_until_a_scan() {
     let dir = tempfile::tempdir().unwrap();
@@ -7142,6 +7186,8 @@ async fn lazy_open_defers_groups_until_a_scan() {
     );
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn projected_open_reads_only_the_needed_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -8637,7 +8683,7 @@ const ETL_LABELS_A: usize = 10;
 const ETL_LABELS_B: usize = 10;
 const ETL_FRAGMENTS: usize = 4;
 const ETL_ROWS: usize = 8;
-const ETL_GROUP_SEED: u64 = 2026_12_21;
+const ETL_GROUP_SEED: u64 = 20_261_221;
 
 fn etl_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     let mut fields = vec![
@@ -8687,6 +8733,8 @@ fn etl_group_selection() -> (Vec<String>, Vec<String>, Vec<String>) {
     )
 }
 
+// Measurement output is the point of this test.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn mb_e15_historical_etl_100_labels() {
     let dir = tempfile::tempdir().unwrap();

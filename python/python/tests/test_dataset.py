@@ -3242,9 +3242,17 @@ def test_pickle_grouped_column_manifest(tmp_path: Path):
 
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     uri = str(tmp_path / "grouped.lance")
-    dataset = lance.write_dataset(table, uri)
-    dataset.update_config({"lance.column_groups.pack_size": "1"})
-    dataset.add_columns({"c": "a + 1"})
+    # Grouped layouts must be requested explicitly at write time: a plain table
+    # no longer derives groups from a pack_size config or from add_columns, and
+    # an explicit-spec overwrite requires an already column-grouped dataset.
+    # Width 1 gives each column its own group so the manifest is grouped.
+    dataset = lance.write_dataset(table, uri, column_groups=1)
+    groups = dataset.list_column_groups()
+    assert len(groups) == 2
+    assert sorted(name for group in groups for name in group["field_names"]) == [
+        "a",
+        "b",
+    ]
 
     # A grouped manifest cannot be stripped to a group-free serialized form
     # without losing group identity/schema sharding/group-owned indices, so

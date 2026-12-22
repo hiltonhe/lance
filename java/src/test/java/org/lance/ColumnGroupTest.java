@@ -49,8 +49,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -472,13 +474,47 @@ public class ColumnGroupTest {
           Optional.of(2),
           Arrays.asList("tl_red", "tl_green"));
 
-      dataset.dropColumnGroup("traffic_light", "v1");
+      // Dropping a whole group whose data lives on a non-root base is refused
+      // conservatively until per-base group object removal lands: apply cannot
+      // verify from the root manifest that the group's object holds no data.
+      long versionBeforeDrop = dataset.version();
+      UnsupportedOperationException refused =
+          assertThrows(
+              UnsupportedOperationException.class,
+              () -> dataset.dropColumnGroup("traffic_light", "v1"));
+      assertTrue(refused.getMessage().contains("stores its data on base"), refused.getMessage());
+      assertEquals(versionBeforeDrop, dataset.version());
+      assertGroup(
+          dataset.listColumnGroups(),
+          "traffic_light",
+          Optional.of(2),
+          Arrays.asList("tl_red", "tl_green"));
+
+      // A root-based named group can still be dropped as a whole.
+      dataset.addColumnsWithGroups(
+          new SqlExpressions.Builder().withExpression("root_only", "id + 3").build(),
+          ColumnGroupSpec.builder("root_labels", "v1", Collections.singletonList("root_only"))
+              .mode(ColumnGroupWriteMode.NEW_GENERATION)
+              .build(),
+          Optional.empty());
+      assertGroup(
+          dataset.listColumnGroups(),
+          "root_labels",
+          Optional.empty(),
+          Collections.singletonList("root_only"));
+      dataset.dropColumnGroup("root_labels", "v1");
       List<String> names =
           dataset.getSchema().getFields().stream().map(Field::getName).collect(Collectors.toList());
-      assertEquals(Arrays.asList("id", "time"), names);
+      assertEquals(Arrays.asList("id", "time", "tl_red", "tl_green"), names);
+      // The non-root group stays in place: only the root group was dropped.
+      assertGroup(
+          dataset.listColumnGroups(),
+          "traffic_light",
+          Optional.of(2),
+          Arrays.asList("tl_red", "tl_green"));
       assertFalse(
           dataset.listColumnGroups().stream()
-              .anyMatch(group -> group.getName().equals(Optional.of("traffic_light"))));
+              .anyMatch(group -> group.getName().equals(Optional.of("root_labels"))));
       assertArrayEquals(IntStream.rangeClosed(0, 7).toArray(), readIntColumn(dataset, "id", 8));
     }
   }
@@ -741,9 +777,25 @@ public class ColumnGroupTest {
             Arrays.asList("id", "time"),
             8,
             ColumnGroupMode.fixed(2),
-            Arrays.asList(
-                new BasePath(baseIdBits, Optional.of("archive"), highBase.toString(), false)),
+            Collections.emptyList(),
             4)) {
+      // A grouped create registers its initial bases through V2 `AddBase`,
+      // which mints IDs from the base high-water mark (1, 2, ...), so caller
+      // IDs passed in initial_bases are not preserved. Registering an explicit
+      // high-bit ID on an existing grouped dataset uses `addBases` and must
+      // keep the caller's unsigned 32-bit bits end to end.
+      dataset.addBases(
+          Arrays.asList(
+              new BasePath(baseIdBits, Optional.of("archive"), highBase.toString(), false)));
+      BasePath registered =
+          dataset.getBasePaths().stream()
+              .filter(base -> base.getId() == baseIdBits)
+              .findFirst()
+              .orElseThrow(() -> new AssertionError("high-bit base was not registered"));
+      assertEquals(baseId, Integer.toUnsignedLong(registered.getId()));
+      assertEquals(highBase.toString(), registered.getPath());
+      assertFalse(registered.isDatasetRoot());
+
       dataset.addColumnsWithGroups(
           new SqlExpressions.Builder().withExpression("label", "id * 2").build(),
           ColumnGroupSpec.builder("labels", "v1", Collections.singletonList("label"))
@@ -758,6 +810,11 @@ public class ColumnGroupTest {
           baseId,
           Integer.toUnsignedLong(labels.getBaseId().orElseThrow(AssertionError::new)),
           "listColumnGroups() must preserve high-bit baseId bits");
+      assertTrue(
+          dataset.getFragments().stream()
+              .flatMap(fragment -> fragment.metadata().getFiles().stream())
+              .anyMatch(file -> file.getBaseId().map(id -> id == baseIdBits).orElse(false)),
+          "group data must land on the high-bit base");
 
       ScalarIndexParams btree = ScalarIndexParams.create("btree");
       IndexParams indexParams = IndexParams.builder().setScalarIndexParams(btree).build();
@@ -776,8 +833,12 @@ public class ColumnGroupTest {
   }
 
   @Test
-  public void testGroupedAddColumnsReadsMergeDeltaTransaction() throws Exception {
+  public void testAddColumnsTransactionOperations() throws Exception {
     requireColumnGroups();
+    // On a grouped table, add-columns commits one V2 composite operation (the
+    // group state is explicit in the transaction). Transaction V2 has no Java
+    // surface yet, so reading it back fails explicitly instead of being
+    // mis-mapped onto a legacy operation.
     String uri = tempDir.resolve("merge_delta_txn").toString();
     try (Dataset dataset =
         writeDataset(uri, Arrays.asList("id", "time"), 8, ColumnGroupMode.fixed(2), bases(), 4)) {
@@ -787,11 +848,38 @@ public class ColumnGroupTest {
               .mode(ColumnGroupWriteMode.NEW_GENERATION)
               .build(),
           Optional.empty());
+      assertEquals(2, dataset.version());
+      assertEquals(
+          Arrays.asList("id", "time", "label"),
+          dataset.getSchema().getFields().stream()
+              .map(Field::getName)
+              .collect(Collectors.toList()));
+      UnsupportedOperationException composite =
+          assertThrows(UnsupportedOperationException.class, dataset::readTransaction);
+      assertTrue(composite.getMessage().contains("CompositeOperation"), composite.getMessage());
+    }
 
+    // The legacy ungrouped add-columns path still commits a MergeDelta when
+    // the table carries the legacy pack_size config; Java reads it as before.
+    String plainUri = tempDir.resolve("merge_delta_plain").toString();
+    try (Dataset dataset =
+        writeDataset(
+            plainUri,
+            Arrays.asList("id", "time"),
+            8,
+            ColumnGroupMode.disabled(),
+            Collections.emptyList(),
+            4)) {
+      Map<String, String> config = new HashMap<>();
+      config.put("lance.column_groups.pack_size", "2");
+      dataset.updateConfig(config);
+      dataset.addColumns(
+          new SqlExpressions.Builder().withExpression("label", "id + 1").build(), Optional.empty());
       try (Transaction transaction = dataset.readTransaction().orElseThrow()) {
         assertEquals(2L, transaction.readVersion());
         MergeDelta operation = assertInstanceOf(MergeDelta.class, transaction.operation());
-        assertFalse(operation.preservesNullability());
+        // Adding nullable SQL expression columns does not tighten nullability.
+        assertTrue(operation.preservesNullability());
         assertEquals(
             Arrays.asList("id", "time", "label"),
             operation.schema().getFields().stream()
