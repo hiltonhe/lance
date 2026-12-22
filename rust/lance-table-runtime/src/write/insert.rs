@@ -813,7 +813,8 @@ impl<'a> InsertBuilder<'a> {
             WriteMode::Create if is_v2_create(&context.params) => {
                 // Grouped create: one atomic V2 composite carries the bases,
                 // fields, definitions and data files the writer produced.
-                // `initial_groups` and the tail `regroup_columns` are not used.
+                // The legacy initial split and the tail `regroup_columns` are
+                // not used.
                 let plan = plan_create_groups(&context.params, &schema)?.ok_or_else(|| {
                     Error::internal("a grouped create did not produce a column group plan")
                 })?;

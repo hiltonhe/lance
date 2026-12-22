@@ -27,10 +27,11 @@ use lance_core::Error;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::column_manifest::field_contains_blob;
 use lance_table::format::{
-    BasePath, ColumnGroupDefinition, DataFile, Fragment, file_top_level_fields,
-    top_level_owner_map,
+    BasePath, ColumnGroupDefinition, DataFile, Fragment, ManifestBuildConfig,
+    file_top_level_fields, top_level_owner_map,
 };
 
 use crate::Dataset;
@@ -520,9 +521,10 @@ async fn single_root_group_splits_ungrouped_blob_on_append() {
     let definitions = group_snapshot(&dataset);
     assert_eq!(definitions.len(), 1);
     let blob_id = dataset.schema().field("blob").unwrap().id;
-    // `publish` packs the uncovered blob into the anonymous group at create,
-    // but the writer never puts a blob in a group file.
-    assert!(definitions[0].1.contains(&blob_id), "{definitions:?}");
+    // The blob column is outside the explicit spec, and the strict split keeps
+    // uncovered fields ungrouped at the root: the group holds only the named
+    // columns and the writer never puts a blob in a group file.
+    assert!(!definitions[0].1.contains(&blob_id), "{definitions:?}");
     let group_members = member_ids(&dataset, &["col_0", "col_1"]);
 
     let version = dataset.version_id();
@@ -952,17 +954,15 @@ async fn single_file_fallbacks_are_refused_on_a_grouped_table() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
             max_rows_per_file: ROWS,
+            // Create-time layout: the V1 all-column file spans both groups and
+            // stays at the root, so later writes face a persisted layout.
+            column_groups: crate::dataset::ColumnGroupMode::Fixed(1),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    v1_dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-    v1_dataset = Dataset::open(v1_uri).await.unwrap();
     assert!(v1_dataset.manifest().has_column_groups());
     let v1_version = v1_dataset.version_id();
     let v1_batch = flat_batch(&v1_schema, 500);
@@ -1041,7 +1041,7 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = flat_schema(2);
-    let mut dataset = Dataset::write(
+    let dataset = Dataset::write(
         RecordBatchIterator::new(
             vec![Ok(flat_batch(&schema, 0))],
             schema.clone(),
@@ -1056,11 +1056,11 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
     .await
     .unwrap();
     let l0_version = dataset.version_id();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-    let grouped = Dataset::open(uri).await.unwrap();
+    // M7 removed the implicit L0→B conversion, so the grouped-then-restored
+    // state is built as a test fixture: commit the sticky B state (layout flag
+    // + high-water mark, no definitions) on top of the L0 version, then restore
+    // to the pre-group snapshot.
+    let grouped = commit_flag_only_b_layout(&dataset, uri).await;
     assert!(grouped.manifest().has_column_groups());
     let high_water = grouped.manifest().max_column_group_id;
     let mut old = dataset.checkout_version(l0_version).await.unwrap();
@@ -1069,6 +1069,10 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
     let mut restored = Dataset::open(uri).await.unwrap();
     assert!(restored.manifest().has_column_groups());
     assert!(restored.manifest().column_groups.is_empty());
+    assert!(
+        restored.manifest().column_groups_pack_size().unwrap().is_none(),
+        "a flag-only empty B layout has no configured pack size"
+    );
     assert_eq!(restored.manifest().max_column_group_id, high_water);
     let version = restored.version_id();
     restored
@@ -1514,4 +1518,34 @@ async fn repack_and_compaction_output_bases_are_guarded_on_grouped_tables() {
             }
         }
     }
+}
+
+/// Commit a flag-only empty B layout on top of the current manifest.
+///
+/// M7 removed every implicit L0→B conversion, so a test that needs "this
+/// lineage was grouped before" commits the sticky state directly: the paired
+/// layout flag plus a group-id high-water mark, with no definitions or
+/// references. This is a test fixture for the restore/append paths, not a
+/// production write path.
+async fn commit_flag_only_b_layout(dataset: &Dataset, uri: &str) -> Dataset {
+    let mut manifest = dataset.manifest().clone();
+    manifest.version = dataset.version_id() + 1;
+    manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.max_column_group_id = Some(0);
+    let naming_scheme = dataset.table_state.manifest_location.naming_scheme;
+    crate::dataset::write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default(),
+        naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .expect("a flag-only empty B layout is a valid manifest");
+    Dataset::open(uri).await.unwrap()
 }

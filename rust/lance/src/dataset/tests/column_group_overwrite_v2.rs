@@ -22,7 +22,7 @@ use lance_core::{Error, ROW_ID};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
-use lance_table::format::{BasePath, ColumnGroupDefinition, ColumnManifest};
+use lance_table::format::{BasePath, ColumnGroupDefinition, ColumnManifest, ManifestBuildConfig};
 use lance_table::io::column_manifest::read_column_manifest_checked;
 
 use crate::Dataset;
@@ -278,20 +278,17 @@ async fn overwrite_of_an_empty_b_layout_requires_specs_and_keeps_the_high_water(
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     // Version 1: a plain (L0) table.
-    let mut dataset = create_flat(uri, 2, 1, grouped_params()).await;
+    let dataset = create_flat(uri, 2, 1, grouped_params()).await;
     let l0_version = dataset.version_id();
     assert!(!dataset.manifest().has_column_groups());
 
-    // Enable grouping with a persisted pack size so the next commit splits the
-    // legacy files into groups, then restore the pre-group snapshot. The
-    // restore keeps the B layout sticky: empty definitions, no refs,
-    // high-water mark and flags. (The implicit zero-argument regroup is gone;
-    // M7 replaces the remaining `initial_groups` path.)
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-    let grouped = Dataset::open(uri).await.unwrap();
+    // M7 removed the implicit L0→B conversion, so a lineage that was grouped
+    // after a legacy version is constructed as a test fixture: commit the
+    // sticky B state (layout flag + high-water mark, no definitions) on top of
+    // the L0 version, then restore to the pre-group snapshot. The restore keeps
+    // the B layout sticky: empty definitions, no refs, high-water mark and
+    // flags.
+    let grouped = commit_flag_only_b_layout(&dataset, uri).await;
     let high_water = grouped
         .manifest()
         .max_column_group_id
@@ -1421,4 +1418,34 @@ async fn overwrite_advances_the_high_water_for_later_add_columns() {
         Some(after_overwrite + 1)
     );
     assert_eq!(column_values(&dataset, "extra").await, expected);
+}
+
+/// Commit a flag-only empty B layout on top of the current manifest.
+///
+/// M7 removed every implicit L0→B conversion, so a test that needs "this
+/// lineage was grouped before" commits the sticky state directly: the paired
+/// layout flag plus a group-id high-water mark, with no definitions or
+/// references. This is a test fixture for the overwrite/restore paths, not a
+/// production write path.
+async fn commit_flag_only_b_layout(dataset: &Dataset, uri: &str) -> Dataset {
+    let mut manifest = dataset.manifest().clone();
+    manifest.version = dataset.version_id() + 1;
+    manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.max_column_group_id = Some(0);
+    let naming_scheme = dataset.table_state.manifest_location.naming_scheme;
+    crate::dataset::write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default(),
+        naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .expect("a flag-only empty B layout is a valid manifest");
+    Dataset::open(uri).await.unwrap()
 }

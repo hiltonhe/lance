@@ -140,12 +140,12 @@ pub(super) fn plan_create_groups(
 /// Plan and validate the explicit group layout of a grouped overwrite.
 ///
 /// The spec list is the whole new layout: it must be non-empty and cover every
-/// groupable top-level column exactly once. (Until the strict storage split
-/// lands, an uncovered groupable column would be auto-packed by publish, so it
-/// is rejected rather than silently placed outside the requested layout; blob
-/// and row-lineage columns stay ungrouped at the root and are not named by a
-/// spec.) Every spec base must already be registered as a data-only base on the
-/// dataset: an overwrite preserves `base_paths` and cannot register new bases.
+/// groupable top-level column exactly once. The storage split no longer packs
+/// uncovered columns into groups, so an uncovered groupable column is rejected
+/// here rather than silently left ungrouped at the root (blob and row-lineage
+/// columns stay ungrouped and are not named by a spec). Every spec base must
+/// already be registered as a data-only base on the dataset: an overwrite
+/// preserves `base_paths` and cannot register new bases.
 /// `WriteParams::column_groups` does not apply to overwrite.
 pub(super) fn plan_overwrite_groups(
     params: &WriteParams,

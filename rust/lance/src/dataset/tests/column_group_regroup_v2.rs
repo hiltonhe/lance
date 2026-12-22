@@ -25,8 +25,8 @@ use crate::Dataset;
 use crate::dataset::blob::test_util::complete_blob_v2_field;
 use crate::dataset::optimize::{CompactionOptions, RegroupMetrics, compact_files};
 use crate::dataset::{
-    CreateColumnGroupSpec, NewColumnTransform, RegroupColumnGroupsRequest, RegroupGroup,
-    UpdateBuilder, WriteDestination, WriteMode, WriteParams,
+    ColumnGroupMode, CreateColumnGroupSpec, NewColumnTransform, RegroupColumnGroupsRequest,
+    RegroupGroup, UpdateBuilder, WriteDestination, WriteMode, WriteParams,
 };
 use crate::index::DatasetIndexExt;
 
@@ -1376,17 +1376,17 @@ async fn regroup_refuses_to_rewrite_legacy_v1_files() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
             max_rows_per_file: ROWS,
+            // Create-time layout: the legacy V1 all-column file spans the one
+            // explicit group and moves into it; the new column opens a second
+            // group.
+            column_groups: ColumnGroupMode::Fixed(2),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    // Group the V1 all-column file and add one more column/group.
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
+    // Add one more column/group.
     dataset
         .add_columns(
             NewColumnTransform::SqlExpressions(vec![("label_v1".into(), "col_0".into())]),

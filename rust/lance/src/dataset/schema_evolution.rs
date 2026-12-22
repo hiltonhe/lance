@@ -1489,9 +1489,8 @@ pub(super) async fn add_columns_to_fragments(
     let column_groups = normalized_column_groups.as_slice();
     // A grouped table plans its writer placement per group before any data is
     // written: one file per target group, on that group's base. On the legacy
-    // L0 path the writer keeps its single-file/auto-split behavior.
+    // L0 path the writer keeps its single-file placement.
     let plan_writer = |output_schema: &ArrowSchema| -> Result<(
-        bool,
         Option<u32>,
         Option<Vec<ColumnGroupWriteTarget>>,
     )> {
@@ -1507,12 +1506,12 @@ pub(super) async fn add_columns_to_fragments(
                 column_groups,
                 grouping,
             )?;
-            Ok((true, None, Some(targets)))
+            Ok((None, Some(targets)))
         } else {
             // Legacy: specs cannot reach here (validation rejects them without
-            // column groups), so every new column is split from the persisted
-            // layout and written to the root.
-            Ok((true, None, None))
+            // column groups), so new columns are written in one file placed at
+            // the root; there is no implicit per-group split.
+            Ok((None, None))
         }
     };
     let only_nulls = adds_only_nulls(dataset, &transforms)?;
@@ -1542,8 +1541,7 @@ pub(super) async fn add_columns_to_fragments(
     let (output_schema, new_fragments, fragments_to_cleanup) = match transforms {
         NewColumnTransform::BatchUDF(udf) => {
             check_names(udf.output_schema.as_ref())?;
-            let (split_by_column_group, target_base, explicit_targets) =
-                plan_writer(udf.output_schema.as_ref())?;
+            let (target_base, explicit_targets) = plan_writer(udf.output_schema.as_ref())?;
             let result = add_columns_impl(
                 fragments,
                 read_columns,
@@ -1552,7 +1550,6 @@ pub(super) async fn add_columns_to_fragments(
                 udf.result_checkpoint
                     .map(|cache| (cache, udf.output_schema.clone())),
                 None,
-                split_by_column_group,
                 target_base,
                 explicit_targets,
             )
@@ -1609,8 +1606,7 @@ pub(super) async fn add_columns_to_fragments(
                     .collect::<Result<Vec<_>>>()?,
             ));
             check_names(output_schema.as_ref())?;
-            let (split_by_column_group, target_base, explicit_targets) =
-                plan_writer(output_schema.as_ref())?;
+            let (target_base, explicit_targets) = plan_writer(output_schema.as_ref())?;
 
             let schema_ref = output_schema.clone();
             let mapper = move |batch: &RecordBatch| {
@@ -1640,7 +1636,6 @@ pub(super) async fn add_columns_to_fragments(
                 batch_size,
                 None,
                 None,
-                split_by_column_group,
                 target_base,
                 explicit_targets,
             )
@@ -1650,14 +1645,12 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::Stream(stream) => {
             let output_schema = stream.schema();
             check_names(output_schema.as_ref())?;
-            let (split_by_column_group, target_base, explicit_targets) =
-                plan_writer(output_schema.as_ref())?;
+            let (target_base, explicit_targets) = plan_writer(output_schema.as_ref())?;
             let fragments = add_columns_from_stream(
                 fragments,
                 stream,
                 None,
                 batch_size,
-                split_by_column_group,
                 target_base,
                 explicit_targets,
             )
@@ -1667,15 +1660,13 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::Reader(reader) => {
             let output_schema = reader.schema();
             check_names(output_schema.as_ref())?;
-            let (split_by_column_group, target_base, explicit_targets) =
-                plan_writer(output_schema.as_ref())?;
+            let (target_base, explicit_targets) = plan_writer(output_schema.as_ref())?;
             let stream = reader.into_stream();
             let fragments = add_columns_from_stream(
                 fragments,
                 stream,
                 None,
                 batch_size,
-                split_by_column_group,
                 target_base,
                 explicit_targets,
             )
@@ -2206,7 +2197,6 @@ async fn add_columns_impl(
     batch_size: Option<u32>,
     result_cache: Option<(Arc<dyn UDFCheckpointStore>, Arc<ArrowSchema>)>,
     schemas: Option<(Schema, Schema)>,
-    split_by_column_group: bool,
     target_base: Option<u32>,
     column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
 ) -> Result<AddColumnFragments> {
@@ -2268,13 +2258,11 @@ async fn add_columns_impl(
             }
         };
         updater.set_target_base(target_base).await?;
-        // New columns that land in several column groups go into one file per
-        // group, so no file spans groups and none falls back to the root. A
-        // single business group is written as one file and disables this split.
+        // New columns placed into explicit business groups go into one file per
+        // group, so no file spans groups and none falls back to the root. The
+        // legacy L0 path has no targets and keeps the single-file placement.
         if let Some(targets) = column_group_targets.clone() {
             updater.set_column_group_targets(targets);
-        } else if split_by_column_group {
-            updater.enable_column_group_splits();
         }
         let fragment_result = async {
             let mut batch_index = 0;
@@ -2375,7 +2363,6 @@ async fn add_columns_from_stream(
     mut stream: SendableRecordBatchStream,
     schemas: Option<(Schema, Schema)>,
     batch_size: Option<u32>,
-    split_by_column_group: bool,
     target_base: Option<u32>,
     column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
 ) -> Result<Vec<Fragment>> {
@@ -2395,8 +2382,6 @@ async fn add_columns_from_stream(
         updater.set_target_base(target_base).await?;
         if let Some(targets) = column_group_targets.clone() {
             updater.set_column_group_targets(targets);
-        } else if split_by_column_group {
-            updater.enable_column_group_splits();
         }
         let result: Result<Fragment> = async {
             while let Some(batch) = updater.next().await? {
@@ -2843,7 +2828,6 @@ pub(super) async fn alter_columns(
             None,
             None,
             Some((new_col_schema, new_schema.clone())),
-            true,
             None,
             None,
         )
@@ -5885,7 +5869,6 @@ mod test {
             None,
             None,
             None,
-            true,
             None,
             None,
         )

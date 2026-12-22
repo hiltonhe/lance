@@ -529,7 +529,7 @@ async fn restore_to_an_older_grouped_version_keeps_the_high_water_mark() {
     assert!(!group.fragments.is_empty());
 }
 
-/// A table that became grouped after a legacy (pre-group) version restores to
+/// A table that was grouped after a legacy (pre-group) version restores to
 /// that pre-group version: the result is still an empty B layout, with the
 /// high-water mark and the paired layout flag kept.
 #[tokio::test]
@@ -539,7 +539,7 @@ async fn restore_to_a_pre_group_version_publishes_an_empty_b_layout() {
     let schema = ab_schema();
     let batches = ab_batches(&schema, 2);
     // Legacy L0 version 1.
-    let mut dataset = Dataset::write(
+    let dataset = Dataset::write(
         RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
         uri,
         Some(WriteParams {
@@ -553,15 +553,11 @@ async fn restore_to_a_pre_group_version_publishes_an_empty_b_layout() {
     let l0_version = dataset.version_id();
     assert!(!dataset.manifest().has_column_groups());
 
-    // Enable grouping: the first commit with a persisted pack size splits the
-    // legacy files into groups (`initial_groups`), producing the first B
-    // version. (The implicit zero-argument regroup is gone; M7 replaces the
-    // remaining `initial_groups` path.)
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-    let grouped = Dataset::open(uri).await.unwrap();
+    // M7 removed the implicit L0→B conversion, so a lineage that was grouped
+    // after a legacy version is constructed as a test fixture: commit the
+    // sticky B state (layout flag + high-water mark, no definitions) on top of
+    // the L0 version, then restore to the pre-group snapshot.
+    let grouped = commit_flag_only_b_layout(&dataset, uri).await;
     assert!(grouped.manifest().has_column_groups());
     let high_water = grouped.manifest().max_column_group_id;
     assert!(high_water.is_some());
@@ -587,6 +583,10 @@ async fn restore_to_a_pre_group_version_publishes_an_empty_b_layout() {
     assert!(
         manifest.schema_directory.is_empty(),
         "a pre-group target carries no group schema directory"
+    );
+    assert!(
+        manifest.column_groups_pack_size().unwrap().is_none(),
+        "a flag-only empty B layout has no configured pack size, so publish skips the split"
     );
     assert_eq!(
         manifest.max_column_group_id, high_water,
@@ -639,13 +639,13 @@ async fn restore_to_a_pre_group_version_rejects_true_extra_base_data() {
         "precondition: the L0 target stores data on the true extra base"
     );
 
-    // Rewrite the data at the root (an L0 overwrite), then enable grouping
-    // with a persisted pack size so the next commit splits it into a B
-    // version. The older L0 version still holds the true-base data.
+    // Rewrite the data at the root (an L0 overwrite), then commit the sticky B
+    // state on top of it as a fixture. The older L0 version still holds the
+    // true-base data.
     let schema = ab_schema();
     let batches = ab_batches(&schema, 2);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    let mut dataset = Dataset::write(
+    let dataset = Dataset::write(
         reader,
         WriteDestination::Dataset(Arc::new(dataset.clone())),
         Some(WriteParams {
@@ -657,11 +657,7 @@ async fn restore_to_a_pre_group_version_rejects_true_extra_base_data() {
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-    let grouped = Dataset::open(uri).await.unwrap();
+    let grouped = commit_flag_only_b_layout(&dataset, uri).await;
     assert!(grouped.manifest().has_column_groups());
     let latest_before = grouped.version_id();
 
@@ -837,6 +833,25 @@ async fn commit_manifest(
         false,
     )
     .await
+}
+
+/// Commit a flag-only empty B layout on top of the current manifest.
+///
+/// M7 removed every implicit L0→B conversion, so a test that needs "this
+/// lineage was grouped before" commits the sticky state directly: the paired
+/// layout flag plus a group-id high-water mark, with no definitions or
+/// references. This is a test fixture for the restore/overwrite paths, not a
+/// production write path.
+async fn commit_flag_only_b_layout(dataset: &Dataset, uri: &str) -> Dataset {
+    let mut manifest = dataset.manifest().clone();
+    manifest.version = dataset.version_id() + 1;
+    manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+    manifest.max_column_group_id = Some(0);
+    commit_manifest(dataset, &mut manifest, None)
+        .await
+        .expect("a flag-only empty B layout is a valid manifest");
+    Dataset::open(uri).await.unwrap()
 }
 
 /// Direct writes must either name the exact content-addressed group object or

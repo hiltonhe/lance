@@ -265,49 +265,31 @@ fn planned_write_groups(
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
     let groupable = |field: &Field| is_groupable_top_level(field);
-    let (groups, persisted): (Vec<Vec<i32>>, bool) = if let Some(dataset) = dataset {
-        if let Some(definitions) = persisted_definitions.as_ref() {
-            // Keep the persisted layout: appends and rewrites add files to the
-            // groups the table already has. Membership comes from the
-            // authoritative definitions; the references carry no membership.
-            let groups = definitions
-                .iter()
-                .map(|definition| {
-                    definition
-                        .field_ids
-                        .iter()
-                        .copied()
-                        .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|group| !group.is_empty())
-                .collect();
-            (groups, true)
-        } else {
-            // A plain table that has never held data has no refs yet: derive
-            // the layout from the width it was configured with. A B layout
-            // (including an empty one after every group was dropped) never
-            // derives groups from a pack size.
-            if !dataset.manifest.fragments.is_empty() {
-                return Ok(None);
-            }
-            let Some(pack_size) = dataset.manifest.column_groups_pack_size()? else {
-                return Ok(None);
-            };
-            if pack_size == 0 {
-                return Ok(None);
-            }
-            let fields: Vec<i32> = schema
-                .fields
-                .iter()
-                .filter(|field| groupable(field))
-                .map(|field| field.id)
-                .collect();
-            (
-                fields.chunks(pack_size).map(<[i32]>::to_vec).collect(),
-                false,
-            )
-        }
+    let (groups, persisted): (Vec<Vec<i32>>, bool) = if dataset.is_some() {
+        // Only persisted definitions produce per-group files on an existing
+        // table: a plain (L0) table keeps the single-file writer, and a
+        // configured pack size no longer derives groups for its first write
+        // (including an empty table). Groups come from explicit definitions
+        // only.
+        let Some(definitions) = persisted_definitions.as_ref() else {
+            return Ok(None);
+        };
+        // Keep the persisted layout: appends and rewrites add files to the
+        // groups the table already has. Membership comes from the
+        // authoritative definitions; the references carry no membership.
+        let groups = definitions
+            .iter()
+            .map(|definition| {
+                definition
+                    .field_ids
+                    .iter()
+                    .copied()
+                    .filter(|field| schema.field_by_id(*field).is_some_and(&groupable))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|group| !group.is_empty())
+            .collect();
+        (groups, true)
     } else {
         let pack_size = match params.column_groups {
             ColumnGroupMode::Disabled => return Ok(None),
@@ -1983,6 +1965,85 @@ mod tests {
                 false
             ),
             Some(expected_16)
+        );
+    }
+
+    #[tokio::test]
+    async fn planned_write_groups_follows_persisted_definitions_and_ignores_l0_pack_size() {
+        use arrow_array::{ArrayRef, Int32Array};
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..16)
+                .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = assigned_schema(arrow_schema.as_ref());
+        let expected: Vec<Vec<i32>> = schema
+            .fields
+            .iter()
+            .map(|field| field.id)
+            .collect::<Vec<_>>()
+            .chunks(8)
+            .map(<[i32]>::to_vec)
+            .collect();
+        let columns = (0..16)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..4).map(|row| (column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+        let fixed = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            column_groups: ColumnGroupMode::Fixed(8),
+            ..Default::default()
+        };
+
+        // A plain (L0) table ignores a configured width on later writes: it
+        // keeps the single-file writer and never derives groups from files.
+        let plain = InsertBuilder::new("memory://plain")
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        assert!(!plain.manifest().has_column_groups());
+        assert_eq!(
+            planned_write_groups(
+                ConcreteFileVersion::V2_3,
+                Some(&plain),
+                &schema,
+                &fixed,
+                false,
+                false,
+            )
+            .unwrap(),
+            None,
+            "a plain table must not derive groups from a configured pack size"
+        );
+
+        // A table with persisted definitions keeps its layout on later writes.
+        let grouped = InsertBuilder::new("memory://grouped")
+            .with_params(&fixed)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(grouped.manifest().column_groups.len(), 2);
+        assert_eq!(
+            planned_write_groups(
+                ConcreteFileVersion::V2_3,
+                Some(&grouped),
+                &schema,
+                &WriteParams::default(),
+                false,
+                false,
+            )
+            .unwrap(),
+            Some(expected)
         );
     }
 

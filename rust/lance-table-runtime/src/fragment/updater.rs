@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU32,
     sync::Arc,
 };
@@ -188,9 +188,6 @@ pub struct Updater {
     /// When a backfill's new columns span several column groups, one writer per
     /// group so every output file lands in exactly one group.
     group_writers: Option<Vec<ColumnGroupWriter>>,
-    /// Split new columns by column group. Only `add_columns` enables this: other
-    /// callers of [`Updater`] rely on one file per update.
-    split_by_column_group: bool,
     /// Explicit business-group placement for a multi-group backfill. Each
     /// target owns one output file and may select its own base.
     column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
@@ -405,7 +402,6 @@ impl Updater {
             writer: None,
             seeds: SeedCollector::disabled(),
             group_writers: None,
-            split_by_column_group: false,
             column_group_targets: None,
             seed_hook: None,
             write_schema,
@@ -543,123 +539,63 @@ impl Updater {
         self.allow_external_blob_outside_bases = true;
     }
 
-    /// Split a multi-column backfill into one output file per column group.
+    /// Use the explicit business-group placement for a multi-group backfill.
     ///
-    /// `add_columns` enables this; other callers keep the one-file-per-update
-    /// contract they rely on.
-    pub fn enable_column_group_splits(&mut self) {
-        self.split_by_column_group = true;
-    }
-
-    /// Split the new-column schema into one output file per column group.
-    ///
-    /// Returns `None` when splitting is disabled, the dataset has no persisted
-    /// groups, all new columns land in one group, or a blob column is involved
-    /// (blob files stay in the root, so the single-file path is kept).
-    /// Use the explicit business-group placement for this backfill.
+    /// Each target owns one output file on its own base. This is the only way a
+    /// backfill splits into per-group files; there is no implicit grouping
+    /// derived from the persisted layout or the pack width.
     pub fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
-        self.split_by_column_group = true;
         self.column_group_targets = Some(targets);
     }
 
     /// Split the new-column schema into one output file per column group.
     ///
-    /// Returns `None` when splitting is disabled, the dataset has no persisted
-    /// groups, all new columns land in one group, or a blob column is involved
-    /// (blob files stay in the root, so the single-file path is kept).
+    /// Returns `None` when the caller supplied no explicit group targets or the
+    /// write schema is empty; a backfill never derives group placement from the
+    /// table's persisted layout. A blob column is refused when targets are set
+    /// (blob files stay in the root, so they cannot share a group file).
     fn column_group_parts(&self, write_schema: &Schema) -> Result<Option<Vec<ColumnGroupPart>>> {
-        if !self.split_by_column_group {
+        // Only an explicit per-group placement splits a backfill: the persisted
+        // layout never auto-packs new columns into one file per existing group.
+        let Some(targets) = &self.column_group_targets else {
             return Ok(None);
-        }
+        };
         if write_schema.fields.is_empty() {
             return Ok(None);
         }
         if write_schema.fields.iter().any(field_contains_blob) {
-            if self.column_group_targets.is_some() {
-                return Err(Error::not_supported(
-                    "a multi-group add-columns batch cannot include a blob column; \
-                     split the batch so blob columns are added separately"
-                        .to_string(),
-                ));
-            }
-            return Ok(None);
+            return Err(Error::not_supported(
+                "a multi-group add-columns batch cannot include a blob column; \
+                 split the batch so blob columns are added separately"
+                    .to_string(),
+            ));
         }
 
         // A business call can name several groups in one batch. The caller has
         // already validated that every new top-level field belongs to exactly
         // one target; use that placement verbatim so each target gets its own
         // file and base, including when width packing would differ.
-        if let Some(targets) = &self.column_group_targets {
-            let mut assigned = HashSet::with_capacity(write_schema.fields.len());
-            let mut parts = Vec::with_capacity(targets.len());
-            for target in targets {
-                let mut indices = Vec::with_capacity(target.columns.len());
-                for (position, field) in write_schema.fields.iter().enumerate() {
-                    if target.columns.contains(&field.name) {
-                        indices.push(position);
-                    }
+        let mut assigned = HashSet::with_capacity(write_schema.fields.len());
+        let mut parts = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut indices = Vec::with_capacity(target.columns.len());
+            for (position, field) in write_schema.fields.iter().enumerate() {
+                if target.columns.contains(&field.name) {
+                    indices.push(position);
                 }
-                if indices.is_empty() {
-                    return Err(Error::invalid_input(
-                        "a multi-group add-columns target matched no new fields".to_string(),
-                    ));
-                }
-                for position in &indices {
-                    if !assigned.insert(*position) {
-                        return Err(Error::invalid_input(
-                            "a new column was assigned to more than one column group".to_string(),
-                        ));
-                    }
-                }
-                let ids: Vec<i32> = indices
-                    .iter()
-                    .map(|position| write_schema.fields[*position].id)
-                    .collect();
-                parts.push(ColumnGroupPart {
-                    schema: write_schema.project_by_ids(&ids, true),
-                    indices,
-                    base_id: target.base_id,
-                });
             }
-            if assigned.len() != write_schema.fields.len() {
+            if indices.is_empty() {
                 return Err(Error::invalid_input(
-                    "every new column must be assigned to exactly one column group".to_string(),
+                    "a multi-group add-columns target matched no new fields".to_string(),
                 ));
             }
-            return Ok(Some(parts));
-        }
-
-        let manifest = self.fragment.table().manifest();
-        let Some(pack_size) = manifest.column_groups_pack_size()? else {
-            return Ok(None);
-        };
-        if manifest.column_manifests.is_empty() {
-            return Ok(None);
-        }
-        let new_fields: Vec<i32> = write_schema.fields.iter().map(|field| field.id).collect();
-        let groups = manifest.planned_column_groups(pack_size, &new_fields)?;
-        if groups.len() < 2 {
-            return Ok(None);
-        }
-        let mut field_to_group: HashMap<i32, usize> = HashMap::new();
-        for (index, group) in groups.iter().enumerate() {
-            for field in group {
-                field_to_group.insert(*field, index);
+            for position in &indices {
+                if !assigned.insert(*position) {
+                    return Err(Error::invalid_input(
+                        "a new column was assigned to more than one column group".to_string(),
+                    ));
+                }
             }
-        }
-        let single_base = self.target_base.as_ref().map(|base| base.base_id);
-        let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (position, field) in write_schema.fields.iter().enumerate() {
-            let Some(group) = field_to_group.get(&field.id) else {
-                return Ok(None);
-            };
-            buckets.entry(*group).or_default().push(position);
-        }
-        if buckets.len() < 2 {
-            return Ok(None);
-        }
-        let mut parts = Vec::with_capacity(buckets.len());
-        for indices in buckets.into_values() {
             let ids: Vec<i32> = indices
                 .iter()
                 .map(|position| write_schema.fields[*position].id)
@@ -667,8 +603,13 @@ impl Updater {
             parts.push(ColumnGroupPart {
                 schema: write_schema.project_by_ids(&ids, true),
                 indices,
-                base_id: single_base,
+                base_id: target.base_id,
             });
+        }
+        if assigned.len() != write_schema.fields.len() {
+            return Err(Error::invalid_input(
+                "every new column must be assigned to exactly one column group".to_string(),
+            ));
         }
         Ok(Some(parts))
     }

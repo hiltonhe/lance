@@ -500,9 +500,11 @@ async fn create_writes_one_file_per_column_group() {
     assert_same_batches(&actual, &expected);
 }
 
-/// A table created without rows still commits its initial layout: the create
-/// persists the definitions and empty (S2) group objects, and the first write
-/// fills those groups instead of collapsing every column into one group.
+/// A table created without rows still commits its explicit initial layout: the
+/// create persists the definitions and empty (S2) group objects, and the first
+/// write fills those groups instead of collapsing every column into one group.
+/// A pack size configured on a plain table does not derive a layout: the first
+/// write stays on the single-file path.
 #[tokio::test]
 async fn empty_table_groups_its_first_write() {
     // Created empty with an explicit width.
@@ -580,7 +582,9 @@ async fn empty_table_groups_its_first_write() {
     assert_eq!(reopened.manifest().column_manifests.len(), 8);
     assert_eq!(single_column_values(&reopened, "col_3").await.len(), ROWS);
 
-    // The width may also arrive through the table config.
+    // A width configured on a plain (L0) table no longer derives groups: the
+    // first write stays on the single-file path. An empty grouped table is
+    // created with an explicit layout (as above), never from a config value.
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let (schema, _) = bench_batches(64, 1);
@@ -604,14 +608,13 @@ async fn empty_table_groups_its_first_write() {
     let (_, batches) = bench_batches(64, 1);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     dataset.append(reader, None).await.unwrap();
-    assert_eq!(dataset.manifest().column_manifests.len(), 8);
     assert!(
-        dataset
-            .manifest()
-            .fragments
-            .iter()
-            .all(|fragment| fragment.files.len() == 8)
+        dataset.manifest().column_manifests.is_empty(),
+        "a configured pack size must not derive groups for a plain table"
     );
+    assert!(!dataset.manifest().has_column_groups());
+    assert_eq!(dataset.manifest().fragments.len(), 1);
+    assert_eq!(dataset.manifest().fragments[0].files.len(), 1);
 }
 
 /// A width that yields more files than the old 64-per-fragment fallback used to
@@ -754,16 +757,16 @@ async fn persisted_layout_at_the_writer_limit_is_honored() {
         uri,
         Some(WriteParams {
             max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(1),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
+    // The create layout gives the base `id` column its own group; a plain
+    // (L0) table would not derive one from a configured pack size.
+    assert_eq!(dataset.manifest().column_groups.len(), 1);
     let version_before = dataset.version_id();
 
     // One base group plus 260 fixed-width groups exceeds the 256-group limit.
@@ -6201,17 +6204,15 @@ async fn compact_files_consolidates_nested_column_groups() {
 async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let mut dataset = build_sized(uri, false, 16, 0, FRAGMENTS).await;
+    // The base columns form one explicit group of 16 columns, wider than the
+    // width an explicit regroup later splits to.
+    let mut dataset = build_explicit_base_group(uri, 16, 0, FRAGMENTS).await;
     let expected = dataset.scan().try_into_batch().await.unwrap();
 
-    dataset
-        .update_config([("lance.column_groups.pack_size", "4")])
-        .await
-        .unwrap();
-    // The first split anchors the all-column file, so the base group is wider
-    // than the requested width; only an explicit regroup may split it. The two
-    // added columns share one explicit group, so that group holds two files per
-    // fragment (a plain add would mint one anonymous group per call).
+    // The base group is an explicit 16-column group; only an explicit regroup
+    // may split it. The two added columns share one explicit group, so that
+    // group holds two files per fragment (a plain add would mint one anonymous
+    // group per call).
     let extra_spec = |column: &str| ColumnGroupSpec {
         key: ColumnGroupKey {
             name: "extra".to_string(),
@@ -6241,7 +6242,7 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
             .max()
             .unwrap_or(0)
     };
-    assert!(widest(&dataset) > 4, "the anchored base group is wider");
+    assert_eq!(widest(&dataset), 16, "the explicit base group holds 16 columns");
     let definitions_before_compact = dataset.manifest().column_groups.clone();
     let version_before_compact = dataset.version_id();
 
@@ -6257,9 +6258,10 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
     .await
     .unwrap();
     assert!(metrics.files_removed > 0);
-    assert!(
-        widest(&dataset) > 4,
-        "routine compaction must not split the anchored group"
+    assert_eq!(
+        widest(&dataset),
+        16,
+        "routine compaction must not split the explicit base group"
     );
     assert_eq!(
         dataset.version_id(),
@@ -6395,10 +6397,11 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
 async fn all_null_columns_get_a_group_before_schema_sharding() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let mut dataset = build(uri, false).await;
+    let mut dataset = build(uri, true).await;
 
     // An all-null column is metadata-only: no fragment holds a file for it, so
-    // it cannot be derived from the physical layout.
+    // its group is an explicit empty (S2) definition rather than something a
+    // split could derive from the physical layout.
     let null_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "nn",
         DataType::Int32,
@@ -6409,16 +6412,13 @@ async fn all_null_columns_get_a_group_before_schema_sharding() {
         .await
         .unwrap();
 
-    // Enabling grouping and sharding in one commit takes the first-split path,
-    // where groups are derived from files: the null column has no file.
+    // Schema sharding requires every top-level field to belong to a group; the
+    // all-null column's S2 definition already covers it.
     dataset
-        .update_config([
-            ("lance.column_groups.pack_size", "8"),
-            ("lance.column_groups.shard_schema", "true"),
-        ])
+        .update_config([("lance.column_groups.shard_schema", "true")])
         .await
         .unwrap();
-    // A data commit takes the first split against the new config.
+    // A data commit under sharding must keep every field covered by a group.
     dataset
         .add_columns(
             NewColumnTransform::SqlExpressions(vec![("extra".to_string(), "col_0".to_string())]),
@@ -7454,16 +7454,15 @@ async fn blob_v2_dataset_keeps_blob_files_in_the_root() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             max_rows_per_file: ROWS,
+            // Create-time layout: the groupable column forms one group, while
+            // the blob column stays ungrouped at the root.
+            column_groups: ColumnGroupMode::Fixed(8),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "8")])
-        .await
-        .unwrap();
     dataset
         .add_columns(
             NewColumnTransform::SqlExpressions(vec![(
@@ -7672,16 +7671,13 @@ async fn stable_row_ids_group_and_read() {
             enable_stable_row_ids: true,
             data_storage_version: Some(LanceFileVersion::Stable),
             max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Fixed(4),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "4")])
-        .await
-        .unwrap();
     dataset
         .add_columns(
             NewColumnTransform::SqlExpressions(vec![(
@@ -7816,16 +7812,15 @@ async fn legacy_v1_files_group_and_read() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
             max_rows_per_file: ROWS,
+            // Create-time layout: the legacy V1 all-column file spans the two
+            // groups and stays at the root; the new column forms its own group.
+            column_groups: ColumnGroupMode::Fixed(4),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "4")])
-        .await
-        .unwrap();
     dataset
         .add_columns(
             NewColumnTransform::SqlExpressions(vec![("label_v1".to_string(), "col_3".to_string())]),

@@ -51,12 +51,6 @@ impl Updater {
         self.inner.allow_external_blob_outside_bases();
     }
 
-    /// Split new columns into one output file per column group when adding
-    /// columns to a grouped dataset.
-    pub(super) fn enable_column_group_splits(&mut self) {
-        self.inner.enable_column_group_splits();
-    }
-
     /// Use the explicit business-group placement for a multi-group backfill.
     pub(super) fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
         self.inner.set_column_group_targets(targets);

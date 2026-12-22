@@ -2193,9 +2193,8 @@ impl DefaultCompactionPlanner {
             .fields_pre_order()
             .map(|field| field.id)
             .collect();
-        // Use the persisted group definitions. `column_group_field_sets_for_regroup`
-        // would split oversized groups, which would rewrite the base data into
-        // many small files instead of consolidating the current groups.
+        // Use the persisted group definitions verbatim: a maintenance pass
+        // consolidates the current groups and never re-packs or splits them.
         let groups: Vec<Vec<i32>> = definitions
             .iter()
             .map(|definition| {
