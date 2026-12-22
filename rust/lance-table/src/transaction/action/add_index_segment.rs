@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(indices[0].content_digest, None);
 
         let digested = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-            files: vec![file(Some(digest.clone()))],
+            files: vec![file(Some(digest))],
             ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
         })
         .unwrap();
@@ -1118,7 +1118,7 @@ mod tests {
         let mut owned = sample_index_metadata("by_a");
         owned.column_group_id = Some(3);
         owned.files = Some(files.clone());
-        owned.content_digest = Some(content_digest.clone());
+        owned.content_digest = Some(content_digest);
         let action = AddIndexSegment::from_metadata_unchecked(&owned).unwrap();
         assert_eq!(action.parts().column_group, Some(Ref::Committed(3)));
         assert_eq!(action.parts().files, files);
@@ -2746,7 +2746,7 @@ mod tests {
         let error = apply_with_indices(
             &b_layout,
             vec![
-                true_base.clone(),
+                true_base,
                 Action::AddIndexSegment(owned_segment(
                     "by_a",
                     vec![FieldRef::Committed(0)],

@@ -298,7 +298,7 @@ async fn cleanup_refuses_to_skip_a_manifest_whose_group_object_is_missing() {
         .map(|reference| reference.manifest_path.clone())
         .collect();
     let mut removed = 0usize;
-    for relative in files_under(&root) {
+    for relative in files_under(root) {
         if !relative.starts_with("_column_manifests/") || current_refs.contains(&relative) {
             continue;
         }
@@ -309,7 +309,7 @@ async fn cleanup_refuses_to_skip_a_manifest_whose_group_object_is_missing() {
         removed >= 1,
         "fixture must have version-1 group objects distinct from version 2"
     );
-    let before = files_under(&root);
+    let before = files_under(root);
 
     let error = dataset
         .cleanup(CleanupPolicy {
@@ -325,7 +325,7 @@ async fn cleanup_refuses_to_skip_a_manifest_whose_group_object_is_missing() {
         "unexpected cleanup error: {error:?}"
     );
     assert_eq!(
-        files_under(&root),
+        files_under(root),
         before,
         "a failed cleanup must not delete any file"
     );

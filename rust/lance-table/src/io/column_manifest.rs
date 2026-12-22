@@ -78,7 +78,7 @@ struct CanonicalMessageSpec {
     map_tags: &'static [u32],
     /// Length-delimited fields holding nested messages that are canonicalized
     /// recursively. Fields not listed here are opaque and preserved verbatim.
-    nested: &'static [(u32, &'static CanonicalMessageSpec)],
+    nested: &'static [(u32, &'static Self)],
 }
 
 static DATA_FILE_SPEC: CanonicalMessageSpec = CanonicalMessageSpec {
@@ -1390,7 +1390,7 @@ mod tests {
         let mut prost_order = name.clone();
         prost_order.extend_from_slice(&meta);
         prost_order.extend_from_slice(&encoding);
-        let mut canonical_order = name.clone();
+        let mut canonical_order = name;
         canonical_order.extend_from_slice(&encoding);
         canonical_order.extend_from_slice(&meta);
         assert_eq!(
@@ -1554,7 +1554,7 @@ mod tests {
         // re-encode them from the decoded manifest: publishing such bytes would
         // not be stable under decode plus canonical re-encoding, so it is
         // refused.
-        let mut raw = payload.clone();
+        let mut raw = payload;
         raw.extend_from_slice(&length_delimited(99, b"future"));
         let err = verify_canonical_payload_roundtrip(&raw).unwrap_err();
         assert!(matches!(err, Error::Internal { .. }), "{err}");

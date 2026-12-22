@@ -861,12 +861,12 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(
+    let (result, logs) = Box::pin(capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
             .with_max_retries(2)
             .execute(staged.clone()),
-    )
+    ))
     .await;
     let committed = result.unwrap();
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
@@ -938,7 +938,7 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
+    let (result, logs) = Box::pin(capture_conflict_logs(builder.execute(staged))).await;
     let error = result.unwrap_err();
 
     #[cfg(feature = "metrics")]
@@ -1127,12 +1127,12 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(
+    let (result, logs) = Box::pin(capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
             .with_max_retries(2)
             .execute(staged),
-    )
+    ))
     .await;
 
     #[cfg(feature = "metrics")]

@@ -1321,11 +1321,10 @@ async fn l0_overwrite_keeps_the_upstream_path() {
     assert!(dataset.manifest().column_groups.is_empty());
     assert!(dataset.manifest().column_manifests.is_empty());
     assert!(dataset.manifest().max_column_group_id.is_none());
-    assert!(dataset
+    assert!(!dataset
         .manifest()
         .config
-        .get("lance.column_groups.pack_size")
-        .is_none());
+        .contains_key("lance.column_groups.pack_size"));
     assert!(!dataset.manifest().fragments.is_empty());
     assert_eq!(
         column_values(&dataset, "col_1").await,

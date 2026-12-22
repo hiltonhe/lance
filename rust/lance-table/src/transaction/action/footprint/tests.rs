@@ -3702,7 +3702,7 @@ mod column_groups {
             &read,
         );
         let window = Window::new(&read, &latest, vec![Footprint::of(
-            &Transaction::new(read.version, committed.clone(), None),
+            &Transaction::new(read.version, committed, None),
             &read,
         )]);
         assert!(matches!(pending.check(&window), Verdict::Conflict(_)));

@@ -759,7 +759,7 @@ impl TableView<'_> {
         reference: &ColumnManifestRef,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         self.storage()
-            .group_manifest_location(&self.manifest, reference)
+            .group_manifest_location(self.manifest, reference)
             .await
     }
 

@@ -763,9 +763,8 @@ async fn read_rejects_duplicate_uuid_across_root_and_group_objects() {
     assert!(error.to_string().contains(&root.uuid.to_string()), "{error}");
 
     // describe_indices goes through the same read path and fails too.
-    let error = match opened.describe_indices(None).await {
-        Err(error) => error,
-        Ok(_) => panic!("describe_indices must fail closed on duplicate UUIDs"),
+    let Err(error) = opened.describe_indices(None).await else {
+        panic!("describe_indices must fail closed on duplicate UUIDs");
     };
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(

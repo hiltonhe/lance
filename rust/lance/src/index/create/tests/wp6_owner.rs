@@ -40,7 +40,7 @@ fn c4_batches(
             let rows = 8;
             let column = |offset: i32| {
                 Arc::new(Int32Array::from_iter_values(
-                    (0..rows).map(|row| (fragment * 100) as i32 + offset + row as i32),
+                    (0..rows).map(|row| (fragment * 100) as i32 + offset + row),
                 )) as ArrayRef
             };
             let nested_fields = Fields::from(vec![

@@ -1721,7 +1721,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN);
+        const { assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN) };
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1955,7 +1955,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
+        const { assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN) };
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2364,8 +2364,8 @@ mod tests {
         // 1<<29.
         const RELEASED_UNKNOWN_BOUNDARY: u64 = 1 << 27;
         const PROTOTYPE_UNKNOWN_BOUNDARY: u64 = 1 << 29;
-        assert!(FLAG_COLUMN_GROUP_LAYOUT >= RELEASED_UNKNOWN_BOUNDARY);
-        assert!(FLAG_COLUMN_GROUP_LAYOUT >= PROTOTYPE_UNKNOWN_BOUNDARY);
+        const { assert!(FLAG_COLUMN_GROUP_LAYOUT >= RELEASED_UNKNOWN_BOUNDARY) };
+        const { assert!(FLAG_COLUMN_GROUP_LAYOUT >= PROTOTYPE_UNKNOWN_BOUNDARY) };
         // Bits below an old reader's boundary are its known mask; bit 29 is
         // outside both, so R0 and RP refuse a B table regardless of RP's env
         // gate on bit 28.
@@ -2378,9 +2378,9 @@ mod tests {
             0
         );
         assert_eq!(FLAG_UNKNOWN, FLAG_COLUMN_GROUP_LAYOUT << 1);
-        assert!(FLAG_TYPE_PROMOTION < FLAG_RESERVED_GAP);
-        assert!(FLAG_RESERVED_GAP < FLAG_COLUMN_GROUP_LAYOUT);
-        assert!(FLAG_COLUMN_GROUP_LAYOUT < FLAG_UNKNOWN);
+        const { assert!(FLAG_TYPE_PROMOTION < FLAG_RESERVED_GAP) };
+        const { assert!(FLAG_RESERVED_GAP < FLAG_COLUMN_GROUP_LAYOUT) };
+        const { assert!(FLAG_COLUMN_GROUP_LAYOUT < FLAG_UNKNOWN) };
 
         // The layout flag is supported unconditionally: no environment gate.
         let supported = supported_flags_when(false);
@@ -2816,7 +2816,7 @@ mod tests {
         );
         // References without definitions are refused rather than synthesized
         // from legacy ref fields that no longer exist.
-        let mut refs_only = grouped.clone();
+        let mut refs_only = grouped;
         refs_only.column_groups.clear();
         let error = ensure_can_read_manifest(&refs_only).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
@@ -3367,7 +3367,7 @@ mod tests {
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
         // The unknown boundary sits above the allocated flags; the dedicated
         // layout test pins the current column-group budget.
-        assert!(FLAG_DELETION_FILE_PATHS < FLAG_UNKNOWN);
+        const { assert!(FLAG_DELETION_FILE_PATHS < FLAG_UNKNOWN) };
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

@@ -151,10 +151,7 @@ fn group_snapshot(dataset: &Dataset) -> Vec<(u32, Vec<i32>, Option<u32>)> {
         .collect()
 }
 
-fn group_of_field<'a>(
-    defs: &'a [ColumnGroupDefinition],
-    field_id: i32,
-) -> Option<&'a ColumnGroupDefinition> {
+fn group_of_field(defs: &[ColumnGroupDefinition], field_id: i32) -> Option<&ColumnGroupDefinition> {
     defs.iter()
         .find(|definition| definition.field_ids.contains(&field_id))
 }

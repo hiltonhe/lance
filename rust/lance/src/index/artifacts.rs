@@ -1035,7 +1035,7 @@ impl IndexArtifacts {
     /// Both listings must describe the same dataset: same `table_uuid` when both
     /// record one, otherwise the same normalized root URI. The diff is a pure
     /// function of the two listings and supports `from` later than `to`.
-    pub fn diff(&self, to: &IndexArtifacts) -> Result<IndexArtifactDiff> {
+    pub fn diff(&self, to: &Self) -> Result<IndexArtifactDiff> {
         diff_index_artifacts(self, to)
     }
 }

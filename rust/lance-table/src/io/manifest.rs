@@ -4,6 +4,7 @@
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use lance_derive::async_trait;
 use lance_file::{
     version::ConcreteFileVersion,
@@ -15,9 +16,7 @@ use object_store::path::Path;
 use prost::Message;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::num::NonZero;
-use std::pin::Pin;
 use std::{ops::Range, sync::Arc};
 use tokio::io::AsyncWriteExt;
 use tracing::instrument;
@@ -609,7 +608,7 @@ pub trait GroupManifestResolver: Send + Sync {
         &'a self,
         base_paths: &'a HashMap<u32, BasePath>,
         base_id: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<(Arc<ObjectStore>, Path)>>;
 }
 
 /// A root manifest reassembled with its immutable column-group manifests.
@@ -1789,7 +1788,7 @@ mod test {
         let uuid = Uuid::new_v4();
         let root = segment_index("idx", uuid, Some(4), Some(7));
         let mut listing = vec![root.clone()];
-        merge_group_index_listing(&mut listing, 1, &[root.clone()]).unwrap();
+        merge_group_index_listing(&mut listing, 1, std::slice::from_ref(&root)).unwrap();
         assert_eq!(listing.len(), 1, "the mirror collapses to the root entry");
         assert_eq!(listing[0], root);
 
@@ -1829,7 +1828,7 @@ mod test {
         assert!(listing.is_empty());
 
         let mut listing = Vec::new();
-        merge_group_index_listing(&mut listing, 0, &[first.clone()]).unwrap();
+        merge_group_index_listing(&mut listing, 0, &[first]).unwrap();
         let second_group = segment_index("idx", uuid, Some(5), Some(7));
         let error = merge_group_index_listing(&mut listing, 0, &[second_group]).unwrap_err();
         assert!(
@@ -1859,8 +1858,11 @@ mod test {
             content_digest: None,
             files: None,
         };
-        validate_root_and_group_index_listing([summary.segment_identity()], &[root.clone()])
-            .unwrap();
+        validate_root_and_group_index_listing(
+            [summary.segment_identity()],
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
 
         let error = validate_root_and_group_index_listing(
             [summary.segment_identity()],
@@ -1963,8 +1965,7 @@ mod test {
         for error in [
             read_manifest_with_groups(&store, &root_path, &dataset_base, None)
                 .await
-                .err()
-                .expect("a duplicate group UUID must fail closed"),
+                .expect_err("a duplicate group UUID must fail closed"),
             read_manifest_with_groups_on_bases(
                 &store,
                 &root_path,
@@ -2368,7 +2369,7 @@ mod test {
             &'a self,
             base_paths: &'a HashMap<u32, BasePath>,
             base_id: u32,
-        ) -> Pin<Box<dyn Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a>> {
+        ) -> BoxFuture<'a, Result<(Arc<ObjectStore>, Path)>> {
             let is_expected = base_id == self.expected_base_id && base_paths.contains_key(&base_id);
             let store = self.store.clone();
             let base_dir = self.base_dir.clone();

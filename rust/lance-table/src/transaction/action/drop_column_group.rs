@@ -93,17 +93,16 @@ impl DropColumnGroup {
         // snapshot. A commit entry whose landing manifest is complete marks
         // that in the build config; without that certification the drop stays
         // conservative rather than orphaning data.
-        if definition.base_id.is_some()
+        if let Some(base_id) = definition.base_id
             && !state.group_is_new(group_id)
             && !state.group_manifests_loaded()
         {
             return Err(ApplyError::rejected(format!(
                 "DropColumnGroup names committed column group {group_id}, whose data base is \
-                 base {}; apply cannot verify from the root manifest that the group's object \
-                 holds no data files, so dropping it is refused conservatively. Drop it on a \
-                 commit whose manifest was loaded with its column-group objects, or remove the \
-                 group's data on the root first",
-                definition.base_id.expect("checked above")
+                 base {base_id}; apply cannot verify from the root manifest that the group's \
+                 object holds no data files, so dropping it is refused conservatively. Drop it \
+                 on a commit whose manifest was loaded with its column-group objects, or remove \
+                 the group's data on the root first"
             )));
         }
 

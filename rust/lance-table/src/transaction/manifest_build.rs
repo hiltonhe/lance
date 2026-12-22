@@ -381,6 +381,10 @@ impl Transaction {
         }
     }
 
+    // The restore entry point receives the commit context as distinct handles;
+    // folding them into a struct would change the public signature used by the
+    // runtime without changing what the caller supplies.
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_old_manifest(
         object_store: &ObjectStore,
         commit_handler: &dyn CommitHandler,
@@ -9292,7 +9296,7 @@ mod tests {
         let mut reused = first.clone();
         reused.name = "other".to_string();
         let fresh = group_segment("new", Uuid::new_v4(), None, None);
-        let mut indices = vec![first.clone()];
+        let mut indices = vec![first];
         merge_group_indices(&mut indices, vec![reused, fresh.clone()], false).unwrap();
         assert_eq!(
             indices.len(),
@@ -9378,7 +9382,7 @@ mod tests {
 
         // A B table that already carries the policy (a legacy state) refuses an
         // update that keeps it, and allows one that removes it.
-        let mut with_policy = grouped.clone();
+        let mut with_policy = grouped;
         with_policy
             .table_metadata
             .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());

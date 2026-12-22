@@ -2394,7 +2394,7 @@ fn test_same_logical_index_requires_same_owner_and_group_base() {
     let group = IndexMetadata {
         column_group_id: Some(0),
         base_id: Some(2),
-        ..base.clone()
+        ..base
     };
     assert!(same_logical_index(&group, &group.clone()));
 

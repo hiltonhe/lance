@@ -1595,7 +1595,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         (Some(dataset), Some(_groups)) if is_v2_overwrite(&params, Some(dataset)) => {
             // An overwrite replaces the persisted layout: each group's file
             // goes to the base its explicit spec names, not the old definition.
-            let plan = plan_group_layout(Some(dataset), &params, &schema)?;
+            let plan = plan_group_layout(Some(dataset), &params, schema)?;
             Some(plan_group_base_ids(&plan))
         }
         (Some(dataset), Some(groups)) => {
@@ -1622,7 +1622,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         (None, Some(groups)) => {
             if is_v2_create(&params) {
-                let plan = plan_create_groups(&params, &schema)?.ok_or_else(|| {
+                let plan = plan_create_groups(&params, schema)?.ok_or_else(|| {
                     Error::internal("a grouped create did not produce a column group plan")
                 })?;
                 Some(plan_group_base_ids(&plan))
@@ -1990,7 +1990,7 @@ mod tests {
         let columns = (0..16)
             .map(|column| {
                 Arc::new(Int32Array::from_iter_values(
-                    (0..4).map(|row| (column * 10 + row) as i32),
+                    (0..4).map(|row| column * 10 + row),
                 )) as ArrayRef
             })
             .collect::<Vec<_>>();

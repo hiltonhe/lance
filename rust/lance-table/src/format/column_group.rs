@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn definitions_and_refs_must_match_one_to_one() {
-        let definitions = vec![
+        let definitions = [
             ColumnGroupDefinition::anonymous(0, vec![0, 1]),
             ColumnGroupDefinition::named(3, "price", "v1", vec![2]),
         ];

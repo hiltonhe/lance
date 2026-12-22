@@ -1230,7 +1230,7 @@ async fn empty_b_layout_refuses_copies_and_keeps_its_state_on_append() {
         fragment
             .files
             .iter()
-            .any(|file| file.fields.iter().any(|id| *id == blob_id)),
+            .any(|file| file.fields.contains(&blob_id)),
         "the appended row carries the remaining ungrouped blob column"
     );
 

@@ -294,7 +294,7 @@ pub struct IndexOwners {
 
 /// The ownership facts one read-version index segment contributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IndexOwner {
+pub struct IndexOwner {
     column_group_id: Option<u32>,
     /// The base that belongs to the logical index's identity (group-owned
     /// segments keep one base; root/global segments compare per segment).
@@ -306,7 +306,7 @@ pub(crate) struct IndexOwner {
 /// What a pending index action claims, resolved from the read-version
 /// snapshot: the groups it depends on and the ownership fields it states.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ResolvedIndexOwner {
+pub struct ResolvedIndexOwner {
     /// Group ids whose definition and data state the action must claim.
     pub(crate) groups: Vec<u32>,
     /// The common owner when the action names one group-owned index; `None`

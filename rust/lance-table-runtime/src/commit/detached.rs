@@ -36,6 +36,9 @@ use super::transaction::{
 };
 use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
+// The detached commit path receives the commit context as separate handles;
+// folding them into a struct would only move the list to the call site.
+#[allow(clippy::too_many_arguments)]
 async fn do_commit_detached_transaction(
     dataset: &Table,
     object_store: &ObjectStore,

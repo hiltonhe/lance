@@ -69,7 +69,7 @@ pub(super) struct CreateGroupPlan {
 ///
 /// `Disabled` with no explicit specs keeps the legacy un-grouped `Overwrite`
 /// create; every other create mode commits one V2 composite.
-pub(crate) fn is_v2_create(params: &WriteParams) -> bool {
+pub fn is_v2_create(params: &WriteParams) -> bool {
     matches!(params.mode, WriteMode::Create)
         && (!matches!(params.column_groups, ColumnGroupMode::Disabled)
             || !params.column_group_specs.is_empty())
@@ -82,7 +82,7 @@ pub(crate) fn is_v2_create(params: &WriteParams) -> bool {
 /// old groups and indices are cleared, so the new layout must be stated) and
 /// rejects specs on a plain (L0) table. This predicate is only true for the
 /// supported combination: an existing B-layout table and a non-empty spec list.
-pub(crate) fn is_v2_overwrite(params: &WriteParams, dataset: Option<&Table>) -> bool {
+pub fn is_v2_overwrite(params: &WriteParams, dataset: Option<&Table>) -> bool {
     matches!(params.mode, WriteMode::Overwrite)
         && dataset.is_some_and(|table| table.manifest.has_column_groups())
         && !params.column_group_specs.is_empty()
@@ -92,7 +92,7 @@ pub(crate) fn is_v2_overwrite(params: &WriteParams, dataset: Option<&Table>) -> 
 ///
 /// Blob files carry sidecars and spilled row lineage must stay in the root, so
 /// neither can share (or own) a group file.
-pub(crate) fn is_groupable_top_level(field: &Field) -> bool {
+pub fn is_groupable_top_level(field: &Field) -> bool {
     !field_contains_blob(field) && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
 }
 

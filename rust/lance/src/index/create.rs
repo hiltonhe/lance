@@ -427,7 +427,7 @@ async fn mint_fresh_index_uuid(dataset: &Dataset) -> Result<Uuid> {
 /// the files are already on storage: on the column-group layout every new
 /// segment -- root/global and group-owned -- must record each file's
 /// BLAKE3-256 digest and the matching `content_digest` before it is committed.
-pub(crate) async fn complete_index_metadata_digests(
+pub async fn complete_index_metadata_digests(
     dataset: &Dataset,
     metadata: &mut IndexMetadata,
 ) -> Result<()> {
@@ -2296,6 +2296,9 @@ impl Dataset {
     /// data base (co-located) or on another false base (an explicit fast base);
     /// a root group's index may use the root or a false base. A `true`
     /// (`is_dataset_root=true`) base is rejected.
+    // Index builders take each option as its own argument; folding the
+    // placement options into a struct would change the public API for a lint.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_group_index(
         &mut self,
         group_id: u32,

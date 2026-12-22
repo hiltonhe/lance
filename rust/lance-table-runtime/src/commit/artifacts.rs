@@ -241,7 +241,7 @@ impl CommitArtifacts {
                 base_scoped
             );
         }
-        let root_only = CommitArtifacts {
+        let root_only = Self {
             base_minted_index_dirs: self
                 .base_minted_index_dirs
                 .iter()
@@ -330,16 +330,15 @@ impl CommitArtifacts {
             }
         }
         for artifact in self.base_minted_index_dirs {
-            let (store, _) = match resolve_artifact_base(&artifact, object_store, base_path, base_targets) {
-                Some(target) => target,
-                None => {
-                    log::warn!(
-                        "Leaving uncommitted index directory '{}' on base {:?} for per-base GC: base store binding is unavailable",
-                        artifact.path,
-                        artifact.base_id
-                    );
-                    continue;
-                }
+            let Some((store, _)) =
+                resolve_artifact_base(&artifact, object_store, base_path, base_targets)
+            else {
+                log::warn!(
+                    "Leaving uncommitted index directory '{}' on base {:?} for per-base GC: base store binding is unavailable",
+                    artifact.path,
+                    artifact.base_id
+                );
+                continue;
             };
             if let Err(error) = store.remove_dir_all(artifact.path.clone()).await
                 && !error.is_not_found()
@@ -352,16 +351,15 @@ impl CommitArtifacts {
             }
         }
         for artifact in self.written_group_objects {
-            let (store, _) = match resolve_artifact_base(&artifact, object_store, base_path, base_targets) {
-                Some(target) => target,
-                None => {
-                    log::warn!(
-                        "Leaving uncommitted column-group object '{}' on base {:?} for per-base GC: base store binding is unavailable",
-                        artifact.path,
-                        artifact.base_id
-                    );
-                    continue;
-                }
+            let Some((store, _)) =
+                resolve_artifact_base(&artifact, object_store, base_path, base_targets)
+            else {
+                log::warn!(
+                    "Leaving uncommitted column-group object '{}' on base {:?} for per-base GC: base store binding is unavailable",
+                    artifact.path,
+                    artifact.base_id
+                );
+                continue;
             };
             if let Err(error) = store.delete(&artifact.path).await
                 && !error.is_not_found()
@@ -539,7 +537,7 @@ mod tests {
         left.extend(right);
         assert_eq!(left.written_group_objects, vec![a, b]);
         assert_eq!(left.base_minted_index_dirs, vec![dir]);
-        assert!(left.base_minted_index_dirs[0].is_root() == false);
+        assert!(!left.base_minted_index_dirs[0].is_root());
         assert!(BaseArtifactPath::root(Path::from("dataset/x")).is_root());
     }
 }

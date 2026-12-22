@@ -172,6 +172,9 @@ const COMMIT_VERIFICATION_ATTEMPTS: u32 = 3;
 ///
 /// Never returns an error. Read failures and non-definitive not-found results
 /// are retried briefly, then collapse to [`CommitOutcome::Unknown`].
+// The verification path receives the commit attempt as separate handles;
+// folding them into a struct would only move the list to the callers.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_commit_outcome(
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
@@ -1239,11 +1242,11 @@ async fn publish_manifest(
     // whose definition changes base must write a fresh object at the new base
     // even when its content address is unchanged.
     let previous_definition_bases: HashMap<u32, Option<u32>> = if is_restore {
-        definition_bases(&manifest)
+        definition_bases(manifest)
     } else if let Some(previous) = prev_manifest {
         definition_bases(previous)
     } else {
-        definition_bases(&manifest)
+        definition_bases(manifest)
     };
     let live_index_uuids: Option<HashSet<Uuid>> = live_index_uuids.or_else(|| {
         indices
@@ -1498,7 +1501,7 @@ async fn publish_manifest(
             )
             .map_err(CommitError::OtherError)?;
         }
-        validate_group_data_placement(&manifest, &[], is_restore && definitions.is_empty())
+        validate_group_data_placement(manifest, &[], is_restore && definitions.is_empty())
             .map_err(CommitError::OtherError)?;
         ensure_can_read_manifest(manifest).map_err(CommitError::OtherError)?;
     }
@@ -1824,7 +1827,7 @@ mod tests {
             base_id: Some(1),
             ..ColumnGroupDefinition::anonymous(0, vec![0])
         }];
-        let base_paths = HashMap::from([(1, base_path(1, false)), (2, base_path(2, true))]);
+        let mut base_paths = HashMap::from([(1, base_path(1, false)), (2, base_path(2, true))]);
         let previous_root_group = HashMap::from([(0, None)]);
         let previous_false_base = HashMap::from([(0, Some(1))]);
 
@@ -1842,14 +1845,8 @@ mod tests {
 
         // Co-located group-owned index.
         let colocated = owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0));
-        validate_index_ownership(
-            &[colocated.clone()],
-            &groups,
-            &base_paths,
-            false,
-            &HashMap::new(),
-        )
-        .unwrap();
+        validate_index_ownership(&[colocated], &groups, &base_paths, false, &HashMap::new())
+            .unwrap();
 
         // A group-owned index may not live on a dataset-root-layout (true) base.
         let on_true_base = owned_index(Uuid::new_v4(), "idx", vec![0], Some(2), Some(0));
@@ -1870,7 +1867,7 @@ mod tests {
         // version (or a restore of one).
         let root_intermediate = owned_index(Uuid::new_v4(), "idx", vec![0], None, Some(0));
         let error = validate_index_ownership(
-            &[root_intermediate.clone()],
+            std::slice::from_ref(&root_intermediate),
             &groups,
             &base_paths,
             false,
@@ -1879,7 +1876,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("Q4"), "{error}");
         validate_index_ownership(
-            &[root_intermediate.clone()],
+            std::slice::from_ref(&root_intermediate),
             &groups,
             &base_paths,
             false,
@@ -1928,7 +1925,6 @@ mod tests {
             owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
             owned_index(Uuid::new_v4(), "idx", vec![0], Some(3), Some(0)),
         ];
-        let mut base_paths = base_paths.clone();
         base_paths.insert(3, base_path(3, false));
         let error = validate_index_ownership(
             &mixed_bases,
@@ -1983,7 +1979,7 @@ mod tests {
             },
         ];
         // Group 1's file on its false base and group 0's file at the root pass.
-        let mut root = group_manifest(groups.clone());
+        let mut root = group_manifest(groups);
         root.fragments = Arc::new(vec![Fragment {
             files: vec![file("a.lance", vec![0], None)],
             ..Fragment::new(0)

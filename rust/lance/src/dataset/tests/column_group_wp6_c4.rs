@@ -264,7 +264,7 @@ async fn base_root_entries(dataset: &Dataset, base_id: u32) -> Vec<String> {
 
 fn true_base_is_empty(base: &tempfile::TempDir) -> bool {
     std::fs::read_dir(base.path())
-        .map(|entries| entries.filter_map(Result::ok).next().is_none())
+        .map(|mut entries| entries.find_map(Result::ok).is_none())
         .unwrap_or(true)
 }
 

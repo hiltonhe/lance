@@ -939,7 +939,7 @@ impl Dataset {
                     WriteDestination::Dataset(dataset) => {
                         dataset.manifest.has_column_groups()
                     }
-                    WriteDestination::Uri(uri) => Dataset::open(uri)
+                    WriteDestination::Uri(uri) => Self::open(uri)
                         .await
                         .map(|dataset| dataset.manifest.has_column_groups())
                         .unwrap_or(false),

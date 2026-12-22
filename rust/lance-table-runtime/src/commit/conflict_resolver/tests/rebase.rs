@@ -232,7 +232,7 @@ async fn test_conflicting_rebase(
     assert_io_eq!(io_stats, read_iops, 0);
     assert_io_eq!(io_stats, write_iops, 0);
 
-    let res = rebase.finish(&latest_dataset).await;
+    let res = Box::pin(rebase.finish(&latest_dataset)).await;
     assert!(matches!(res, Err(Error::RetryableCommitConflict { .. })));
 
     let io_stats = dataset.state.object_store.as_ref().io_stats_incremental();

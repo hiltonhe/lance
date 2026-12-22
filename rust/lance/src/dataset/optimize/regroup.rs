@@ -67,7 +67,7 @@ pub struct RegroupMetrics {
 /// the dataset and its storage untouched. An identity plan (nothing changes
 /// and no data needs rewriting) returns `Ok(None)` without committing a
 /// version. See [`crate::Dataset::regroup_column_groups`] for the rules.
-pub(crate) async fn regroup_column_groups(
+pub async fn regroup_column_groups(
     dataset: &mut Dataset,
     request: RegroupColumnGroupsRequest,
 ) -> Result<Option<RegroupMetrics>> {
@@ -665,8 +665,10 @@ mod tests {
         ArrowField::new(name, DataType::Int32, true)
     }
 
+    type FalseBaseFixture = (Schema, HashMap<i32, usize>, Vec<Option<u32>>, HashMap<i32, i32>);
+
     /// One group on a false base, one root group and an ungrouped blob.
-    fn false_base_fixture() -> (Schema, HashMap<i32, usize>, Vec<Option<u32>>, HashMap<i32, i32>) {
+    fn false_base_fixture() -> FalseBaseFixture {
         let schema = test_schema(vec![
             int_field("a"),
             int_field("b"),

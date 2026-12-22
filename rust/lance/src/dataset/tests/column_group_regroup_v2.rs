@@ -530,7 +530,7 @@ async fn regroup_splits_and_reuses_the_high_water_allocator() {
         .await
         .unwrap();
     assert!(
-        dataset.version_id() >= version_before_compact + 1,
+        dataset.version_id() > version_before_compact,
         "compaction publishes at least its rewrite version"
     );
     assert!(
@@ -724,10 +724,10 @@ async fn regroup_merges_across_false_bases_and_moves_groups() {
             "all merged data moved to base 1"
         );
     }
-    for column in 0..6 {
+    for (column, values) in expected.iter().enumerate() {
         assert_eq!(
             column_values(&dataset, &format!("col_{column}")).await,
-            expected[column]
+            *values
         );
     }
 

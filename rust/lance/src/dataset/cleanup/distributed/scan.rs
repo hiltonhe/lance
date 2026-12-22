@@ -29,7 +29,7 @@ pub fn scan_partition<'a>(
                 ..Default::default()
             },
         };
-        output.scan(dataset, work, inventory_shard).await?;
+        Box::pin(output.scan(dataset, work, inventory_shard)).await?;
         output
             .tx
             .send(CleanupRecord {

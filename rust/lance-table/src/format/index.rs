@@ -686,14 +686,14 @@ impl IndexMetadata {
     /// A present `content_digest` or `files[*].digest` must be 32 bytes
     /// (BLAKE3-256). `None` is allowed for legacy and imported segments.
     pub fn validate_content_digests(&self) -> Result<()> {
-        if let Some(digest) = &self.content_digest {
-            if digest.len() != CONTENT_DIGEST_LEN {
-                return Err(Error::invalid_input(content_digest_length_error(
-                    &self.name,
-                    "content_digest",
-                    digest.len(),
-                )));
-            }
+        if let Some(digest) = &self.content_digest
+            && digest.len() != CONTENT_DIGEST_LEN
+        {
+            return Err(Error::invalid_input(content_digest_length_error(
+                &self.name,
+                "content_digest",
+                digest.len(),
+            )));
         }
         for file in self.files.iter().flatten() {
             file.validate_digest(&self.name)?;
@@ -1543,26 +1543,26 @@ impl IndexMetadata {
         };
         // A persisted digest of the wrong length is corrupt data, not a caller
         // mistake, so report it as a corrupt file rather than dropping it.
-        if let Some(digest) = &metadata.content_digest {
-            if digest.len() != CONTENT_DIGEST_LEN {
-                return Err(Error::corrupt_file_named(
-                    "index metadata",
-                    content_digest_length_error(&metadata.name, "content_digest", digest.len()),
-                ));
-            }
+        if let Some(digest) = &metadata.content_digest
+            && digest.len() != CONTENT_DIGEST_LEN
+        {
+            return Err(Error::corrupt_file_named(
+                "index metadata",
+                content_digest_length_error(&metadata.name, "content_digest", digest.len()),
+            ));
         }
         for file in metadata.files.iter().flatten() {
-            if let Some(digest) = &file.digest {
-                if digest.len() != CONTENT_DIGEST_LEN {
-                    return Err(Error::corrupt_file_named(
-                        "index metadata",
-                        content_digest_length_error(
-                            &metadata.name,
-                            &format!("file '{}' digest", file.path),
-                            digest.len(),
-                        ),
-                    ));
-                }
+            if let Some(digest) = &file.digest
+                && digest.len() != CONTENT_DIGEST_LEN
+            {
+                return Err(Error::corrupt_file_named(
+                    "index metadata",
+                    content_digest_length_error(
+                        &metadata.name,
+                        &format!("file '{}' digest", file.path),
+                        digest.len(),
+                    ),
+                ));
             }
         }
         Ok(metadata)
@@ -2043,7 +2043,7 @@ mod tests {
         assert_eq!(proto.content_digest, None);
         assert!(proto.files.is_empty());
 
-        let mut with_file = legacy.clone();
+        let mut with_file = legacy;
         with_file.files = Some(vec![IndexFile {
             path: "index.idx".to_string(),
             size_bytes: 8,
@@ -2155,7 +2155,7 @@ mod tests {
         legacy.validate_content_digests().unwrap();
         IndexMetadata::try_from(pb::IndexMetadata::from(&legacy)).unwrap();
 
-        let mut legacy_files = legacy.clone();
+        let mut legacy_files = legacy;
         legacy_files.files = Some(vec![
             IndexFile {
                 path: "index.idx".to_string(),
@@ -2919,7 +2919,7 @@ mod tests {
         same_base.base_id = previous.base_id;
         assert!(!same_base.is_relocated_from(&previous));
 
-        let mut changed_coverage = moved.clone();
+        let mut changed_coverage = moved;
         changed_coverage.fragment_bitmap = Some(RoaringBitmap::from_iter([0]));
         assert!(!changed_coverage.is_relocated_from(&previous));
 
@@ -2948,7 +2948,7 @@ mod tests {
         changed_digest.content_digest = Some(vec![0x22; CONTENT_DIGEST_LEN]);
         assert!(!changed_digest.is_relocated_from(&owned));
 
-        let mut changed_owner = owned_moved.clone();
+        let mut changed_owner = owned_moved;
         changed_owner.column_group_id = Some(4);
         assert!(!changed_owner.is_relocated_from(&owned));
 
@@ -2956,7 +2956,7 @@ mod tests {
         // move: adding a digest changes content identity, not location.
         let mut legacy_moved = previous.clone();
         legacy_moved.base_id = Some(2);
-        legacy_moved.content_digest = Some(digest.clone());
+        legacy_moved.content_digest = Some(digest);
         assert!(!legacy_moved.is_relocated_from(&previous));
 
         // Per-file digests are compared as part of the materialization.
@@ -2964,12 +2964,12 @@ mod tests {
             digest: Some(vec![digest; CONTENT_DIGEST_LEN]),
             ..file("index.idx")
         };
-        let mut with_file_digest = with_files.clone();
+        let mut with_file_digest = with_files;
         with_file_digest.files = Some(vec![file_digest(0x33)]);
         let mut moved_file_digest = with_file_digest.clone();
         moved_file_digest.base_id = Some(2);
         assert!(moved_file_digest.is_relocated_from(&with_file_digest));
-        let mut replaced_file_digest = moved_file_digest.clone();
+        let mut replaced_file_digest = moved_file_digest;
         replaced_file_digest.files = Some(vec![file_digest(0x44)]);
         assert!(!replaced_file_digest.is_relocated_from(&with_file_digest));
     }
@@ -3041,7 +3041,7 @@ mod tests {
         let mut changed = files.clone();
         changed[0].file_metadata_size_bytes = NonZero::new(1);
         assert_ne!(hex(&content_digest_of(&changed).unwrap()), expected);
-        let mut changed = files.clone();
+        let mut changed = files;
         changed[0].digest = Some(vec![0xAB; CONTENT_DIGEST_LEN]);
         assert_ne!(hex(&content_digest_of(&changed).unwrap()), expected);
     }
@@ -3198,7 +3198,7 @@ mod tests {
         assert!(err.to_string().contains("does not match its files"), "{err}");
 
         // An empty file list is legal only with the canonical empty digest.
-        let mut empty = good.clone();
+        let mut empty = good;
         empty.files = Some(Vec::new());
         empty.content_digest = Some(content_digest_of(&[]).unwrap());
         empty.validate_new_segment_digests().unwrap();
@@ -3236,7 +3236,7 @@ mod tests {
         relocated.validate_column_group_commit(Some(&previous)).unwrap();
 
         // Same UUID with new content must use a new UUID instead.
-        let mut rebuilt = relocated.clone();
+        let mut rebuilt = relocated;
         rebuilt.files = Some(vec![IndexFile {
             digest: Some(vec![0x44; CONTENT_DIGEST_LEN]),
             size_bytes: 32,
@@ -3248,7 +3248,7 @@ mod tests {
         assert!(err.to_string().contains("content_digest changed"), "{err}");
 
         // Digest-less legacy/imported segments cannot relocate.
-        let mut legacy = previous.clone();
+        let mut legacy = previous;
         legacy.content_digest = None;
         legacy.files = Some(vec![IndexFile {
             digest: None,
@@ -3315,7 +3315,7 @@ mod tests {
         previous.base_id = Some(1);
         previous.column_group_id = Some(3);
         previous.files = Some(files.clone());
-        previous.content_digest = Some(content_digest.clone());
+        previous.content_digest = Some(content_digest);
 
         // Same content, owner and metadata, moved to another base: valid.
         let mut moved = previous.clone();
@@ -3370,7 +3370,7 @@ mod tests {
         );
 
         // Digest-less entries cannot relocate, in either direction.
-        let mut digestless = moved.clone();
+        let mut digestless = moved;
         digestless.content_digest = None;
         let reason = digestless.relocation_mismatch(&previous).unwrap();
         assert!(reason.contains("content_digest"), "{reason}");
@@ -3389,7 +3389,7 @@ mod tests {
 
         // Materializing a previously unrecorded file list is allowed when the
         // digests agree.
-        let mut no_files = previous.clone();
+        let mut no_files = previous;
         no_files.files = None;
         let mut materialized = no_files.clone();
         materialized.base_id = Some(2);
