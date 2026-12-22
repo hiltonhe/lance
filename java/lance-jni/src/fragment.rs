@@ -362,6 +362,7 @@ fn create_fragment<'a>(
         &file_write_options,
         None,
         None,
+        None,
     )?;
 
     write_params.session = session_from_handle(session_handle);

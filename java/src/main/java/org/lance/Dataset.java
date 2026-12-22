@@ -257,7 +257,8 @@ public class Dataset implements Closeable {
               namespaceClientManagedVersioning,
               enableNamespaceStorageOptions,
               params.getColumnGroups().map(ColumnGroupMode::toRustString),
-              params.getRegroupColumnGroups());
+              params.getRegroupColumnGroups(),
+              params.getColumnGroupSpecs());
       dataset.allocator = allocator;
       return dataset;
     }
@@ -302,7 +303,8 @@ public class Dataset implements Closeable {
       boolean namespaceClientManagedVersioning,
       boolean enableNamespaceStorageOptions,
       Optional<String> columnGroups,
-      Optional<Boolean> regroupColumnGroups);
+      Optional<Boolean> regroupColumnGroups,
+      Optional<List<CreateColumnGroupSpec>> columnGroupSpecs);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -332,7 +334,8 @@ public class Dataset implements Closeable {
    * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
    *     the namespace client
    * @param columnGroups column group layout, if any
-   * @param regroupColumnGroups whether to regroup newly written fragments
+   * @param regroupColumnGroups legacy automatic-regroup flag (rejected on grouped tables)
+   * @param columnGroupSpecs explicit column-group layout for a create or grouped overwrite
    * @return Dataset
    */
   private static native Dataset createWithFfiStream(
@@ -358,7 +361,8 @@ public class Dataset implements Closeable {
       boolean namespaceClientManagedVersioning,
       boolean enableNamespaceStorageOptions,
       Optional<String> columnGroups,
-      Optional<Boolean> regroupColumnGroups);
+      Optional<Boolean> regroupColumnGroups,
+      Optional<List<CreateColumnGroupSpec>> columnGroupSpecs);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
@@ -418,7 +422,8 @@ public class Dataset implements Closeable {
             namespaceClientManagedVersioning,
             enableNamespaceStorageOptions,
             params.getColumnGroups().map(ColumnGroupMode::toRustString),
-            params.getRegroupColumnGroups());
+            params.getRegroupColumnGroups(),
+            params.getColumnGroupSpecs());
     dataset.allocator = allocator;
     return dataset;
   }
@@ -1283,6 +1288,14 @@ public class Dataset implements Closeable {
    * <p>Data and index relocation are two idempotent commits; old versions keep reading the old
    * base, and root/global indices stay in place. If the process is interrupted between the two
    * commits, call this method again to finish the index relocation.
+   *
+   * <p>Only indices whose explicit owner is this group and whose files are co-located on the
+   * group's current data base follow the move. A group-owned index on an explicit fast base
+   * (created with a different {@code is_dataset_root=false} base) stays where it is, and the
+   * version between the data commit and the index relocation commit is a readable Q4 intermediate
+   * state in which the co-located index still records the old base. The target must be a registered
+   * {@code is_dataset_root=false} base; a {@code true} ({@code is_dataset_root=true}) base is
+   * rejected.
    */
   public void moveColumnGroup(String name, String version, int targetBase) {
     Preconditions.checkArgument(name != null, "name must not be null");
@@ -1296,20 +1309,181 @@ public class Dataset implements Closeable {
   private native void nativeMoveColumnGroup(String name, String version, int targetBase);
 
   /**
-   * Rewrite fragments that span column groups into one file per group.
+   * Apply an explicit regroup/split/merge/rename/rebase plan.
    *
-   * <p>A fresh dataset can be given {@code lance.column_groups.pack_size} via a config update and
-   * then grouped with this method. Returns empty when no rewrite was needed, otherwise the
-   * fragment/file counts of the rewrite.
+   * <p>Automatic regrouping was removed: a column-group table changes its group layout only through
+   * a caller-stated plan. {@code request} names the existing groups taking part and how their
+   * fields are partitioned into result groups; nothing is inferred (no default retention, no
+   * width-based packing, no derived names). The whole change commits as one atomic version:
+   * fragments whose files are not already one file per result group on the result group's base are
+   * rewritten without moving rows, and the definitions are updated, added and dropped in the same
+   * commit. A plain (un-grouped) table has no groups to regroup and is rejected.
+   *
+   * <p>A group-owned index keeps its owner group, all of its dependency columns and its base:
+   * dropping the owner, moving a dependency column to another result group, or changing the owner's
+   * base is rejected. Root/global indices are untouched. A rejected plan leaves the dataset
+   * untouched.
+   *
+   * @param request explicit regroup plan
+   * @return empty for an identity plan (nothing changes and no version is committed), otherwise the
+   *     fragment and file counts of the rewrite
+   * @throws IllegalArgumentException if the request is invalid or an index would change
    */
-  public Optional<RegroupMetrics> regroupColumnGroups() {
+  public Optional<RegroupMetrics> regroupColumnGroups(RegroupColumnGroupsRequest request) {
+    Preconditions.checkNotNull(request, "request must not be null");
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return Optional.ofNullable(nativeRegroupColumnGroups());
+      return Optional.ofNullable(nativeRegroupColumnGroups(request));
     }
   }
 
-  private native RegroupMetrics nativeRegroupColumnGroups();
+  private native RegroupMetrics nativeRegroupColumnGroups(RegroupColumnGroupsRequest request);
+
+  /**
+   * Create an index explicitly owned by one column group.
+   *
+   * <p>The complete dependency set of the built index (key, covering and plugin dependencies, with
+   * nested fields counted through their top-level ancestor) must belong to {@code groupId}, or the
+   * build is rejected. The index is recorded in the group's object rather than the root index
+   * section, uses a server-generated UUID and carries a content digest.
+   *
+   * @param groupId stable group id as unsigned int bits
+   * @param columns columns to index
+   * @param indexType index type
+   * @param params index parameters
+   * @param name optional index name; generated from the column when omitted
+   * @param replace whether to replace an existing index of the same name
+   * @param baseId optional registered {@code is_dataset_root=false} base; empty uses the group's
+   *     data base (the dataset root for a root group), and any other false base is an explicit fast
+   *     base. A {@code true} ({@code is_dataset_root=true}) base or an unregistered base is
+   *     rejected.
+   * @return the metadata of the created index
+   */
+  public Index createGroupIndex(
+      int groupId,
+      List<String> columns,
+      IndexType indexType,
+      IndexParams params,
+      Optional<String> name,
+      boolean replace,
+      Optional<Integer> baseId) {
+    Preconditions.checkNotNull(columns, "columns must not be null");
+    Preconditions.checkNotNull(indexType, "indexType must not be null");
+    Preconditions.checkNotNull(params, "params must not be null");
+    IndexOptions.Builder builder =
+        IndexOptions.builder(columns, indexType, params)
+            .replace(replace)
+            .withColumnGroupId(groupId);
+    name.ifPresent(builder::withIndexName);
+    baseId.ifPresent(builder::withBaseId);
+    return createIndex(builder.build());
+  }
+
+  /**
+   * Move an existing index's files to another registered base.
+   *
+   * <p>This is a same-UUID relocation taken with one commit: the logical index keeps its ownership,
+   * UUID, content digest, coverage and metadata, and only its placement changes. A root/global
+   * index stays root/global and a group-owned index stays owned by its group (moving a co-located
+   * index to another false base makes it an explicit fast index; moving it back makes it co-located
+   * again).
+   *
+   * <p>The target must be a registered {@code is_dataset_root=false} base; a {@code true} ({@code
+   * is_dataset_root=true}) base is rejected. A digest-less legacy/imported segment cannot prove
+   * unchanged content and is rejected. Old files stay for older versions and are reclaimed by
+   * cleanup.
+   *
+   * @param name logical index name
+   * @param targetBase target base id as unsigned int bits
+   */
+  public void moveIndexToBase(String name, int targetBase) {
+    Preconditions.checkArgument(name != null, "name must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeMoveIndexToBase(name, targetBase);
+    }
+  }
+
+  private native void nativeMoveIndexToBase(String name, int targetBase);
+
+  /**
+   * Move an existing index's files back to the dataset root.
+   *
+   * <p>A root/global index or a root group's co-located index may return to the root, while a
+   * non-root group's index has no root placement and is rejected. Ownership, UUID and content
+   * digest are preserved.
+   *
+   * @param name logical index name
+   */
+  public void moveIndexToRoot(String name) {
+    Preconditions.checkArgument(name != null, "name must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeMoveIndexToRoot(name);
+    }
+  }
+
+  private native void nativeMoveIndexToRoot(String name);
+
+  /**
+   * Read-only inventory of the dataset's index artifacts for one version, as JSON.
+   *
+   * <p>The JSON document is the Rust {@code IndexArtifacts} serde shape with {@code schema_version
+   * = 1}: dataset identity, layout, bases, column groups, logical indices and their segments/files
+   * with ownership ({@code column_group_id}), placement ({@code base_id}), content digests,
+   * coverage and advisory {@code warnings}. It is metadata-only: it never reads index file
+   * contents, writes objects, commits versions, pins objects, changes GC/tag/retention state or
+   * prewarms caches.
+   *
+   * <p>The retired prototype and old port layouts are rejected, and a duplicate committed segment
+   * UUID on the column-group layout is reported as corrupt metadata rather than silently
+   * deduplicated.
+   *
+   * <p>Cache consumption is advisory: use the dataset {@code table_uuid} (or its normalized-URI
+   * fallback), logical index name, segment UUID, relative file path, size and digest to build
+   * content-addressed cache keys; treat {@code added} and changed {@code relocation}/{@code
+   * owner_changed}/{@code unknown} entries as warmup hints, {@code coverage_only}/{@code
+   * metadata_only} as mapping updates without re-warming, and {@code removed} as invalidation
+   * hints. Lance does not execute storage warmup or invalidation; the Java binding exposes no
+   * separate storage-warmup API.
+   *
+   * @param version committed version to inspect; empty reads the current snapshot. The version is
+   *     not pinned against GC.
+   * @return JSON document string
+   */
+  public String indexArtifactsJson(Optional<Long> version) {
+    Preconditions.checkNotNull(version, "version must not be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIndexArtifactsJson(version);
+    }
+  }
+
+  private native String nativeIndexArtifactsJson(Optional<Long> version);
+
+  /**
+   * Read-only diff of index artifacts between two committed versions, as JSON.
+   *
+   * <p>The JSON document is the Rust {@code IndexArtifactDiff} serde shape with {@code
+   * schema_version = 1}: {@code added}, {@code changed} (with {@code change_kind} and {@code
+   * suggested_action}), {@code removed}, {@code unchanged}, {@code rebuilt}, {@code group_changes},
+   * and {@code warnings}. The baseline may be later than the target (rollback) and may equal it
+   * (empty diff); an unreachable baseline degrades to a full listing with a warning. The call is
+   * advisory and read-only: it never writes, pins objects, triggers storage warmup/invalidation or
+   * touches a cache.
+   *
+   * @param fromVersion baseline committed version
+   * @param toVersion target committed version
+   * @return JSON document string
+   */
+  public String indexArtifactDiffJson(long fromVersion, long toVersion) {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIndexArtifactDiffJson(fromVersion, toVersion);
+    }
+  }
+
+  private native String nativeIndexArtifactDiffJson(long fromVersion, long toVersion);
 
   /**
    * Drop columns from the dataset.
@@ -2060,7 +2234,9 @@ public class Dataset implements Closeable {
               options.getFragmentIds(),
               options.getIndexUUID(),
               options.getPreprocessedData().map(ArrowArrayStream::memoryAddress),
-              options.getBaseId());
+              options.getBaseId(),
+              options.getColumnGroupId(),
+              options.isGlobalOwnership());
         }
         return nativeCreateIndexWithProgress(
             options.getColumns(),
@@ -2073,7 +2249,9 @@ public class Dataset implements Closeable {
             options.getIndexUUID(),
             options.getPreprocessedData().map(ArrowArrayStream::memoryAddress),
             new ContextIndexBuildProgress(this, progress),
-            options.getBaseId());
+            options.getBaseId(),
+            options.getColumnGroupId(),
+            options.isGlobalOwnership());
       } finally {
         if (commits) {
           indexBuildLock.unlock();
@@ -2106,7 +2284,9 @@ public class Dataset implements Closeable {
       Optional<List<Integer>> fragments,
       Optional<String> indexUUID,
       Optional<Long> arrowStreamMemoryAddress,
-      Optional<Integer> baseId);
+      Optional<Integer> baseId,
+      Optional<Integer> columnGroupId,
+      boolean globalOwnership);
 
   private native Index nativeCreateIndexWithProgress(
       List<String> columns,
@@ -2119,7 +2299,9 @@ public class Dataset implements Closeable {
       Optional<String> indexUUID,
       Optional<Long> arrowStreamMemoryAddress,
       IndexBuildProgress progress,
-      Optional<Integer> baseId);
+      Optional<Integer> baseId,
+      Optional<Integer> columnGroupId,
+      boolean globalOwnership);
 
   /**
    * Drop an index by name.

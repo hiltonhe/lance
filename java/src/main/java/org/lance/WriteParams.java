@@ -50,6 +50,7 @@ public class WriteParams {
   private final Optional<Long> blobPackFileSizeThreshold;
   private final Optional<ColumnGroupMode> columnGroups;
   private final Optional<Boolean> regroupColumnGroups;
+  private final Optional<List<CreateColumnGroupSpec>> columnGroupSpecs;
 
   private WriteParams(
       Optional<Integer> maxRowsPerFile,
@@ -68,7 +69,8 @@ public class WriteParams {
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
       Optional<ColumnGroupMode> columnGroups,
-      Optional<Boolean> regroupColumnGroups) {
+      Optional<Boolean> regroupColumnGroups,
+      Optional<List<CreateColumnGroupSpec>> columnGroupSpecs) {
     this.maxRowsPerFile = maxRowsPerFile;
     this.maxRowsPerGroup = maxRowsPerGroup;
     this.maxBytesPerFile = maxBytesPerFile;
@@ -86,6 +88,7 @@ public class WriteParams {
     this.blobPackFileSizeThreshold = blobPackFileSizeThreshold;
     this.columnGroups = columnGroups;
     this.regroupColumnGroups = regroupColumnGroups;
+    this.columnGroupSpecs = columnGroupSpecs;
   }
 
   public Optional<Integer> getMaxRowsPerFile() {
@@ -179,12 +182,35 @@ public class WriteParams {
   }
 
   /**
-   * Whether to regroup newly written fragments after an append or overwrite.
+   * Legacy automatic-regroup flag.
+   *
+   * <p>Automatic regrouping was removed: a column-group table only changes its layout through an
+   * explicit {@link RegroupColumnGroupsRequest}. On a grouped table this flag is rejected for
+   * appends and overwrites, with an error pointing to the explicit request or {@link
+   * #getColumnGroupSpecs()}; on a plain (un-grouped) table it is ignored and never activates
+   * grouping implicitly. Default is false.
    *
    * @return configured flag, or empty for the Rust default
    */
   public Optional<Boolean> getRegroupColumnGroups() {
     return regroupColumnGroups;
+  }
+
+  /**
+   * Explicit column-group layout for a grouped create or grouped overwrite.
+   *
+   * <p>On a {@code CREATE}, a non-empty list defines the initial layout: every groupable top-level
+   * column belongs to exactly one spec, and {@link #getColumnGroups()} only decides whether a pack
+   * size is persisted for later add-columns routing. On an {@code OVERWRITE} of a dataset that
+   * carries column-group state (including an empty layout), the list is required and is the
+   * complete new layout: the commit resets the table, clears the old groups and indices, and
+   * rebuilds definitions and per-group data files from the specs. A plain (un-grouped) table
+   * overwrites without groups and rejects specs.
+   *
+   * @return configured layout specs, or empty when none were given
+   */
+  public Optional<List<CreateColumnGroupSpec>> getColumnGroupSpecs() {
+    return columnGroupSpecs;
   }
 
   @Override
@@ -199,6 +225,7 @@ public class WriteParams {
         .add("dataStorageVersion", dataStorageVersion.orElse(null))
         .add("columnGroups", columnGroups.orElse(null))
         .add("regroupColumnGroups", regroupColumnGroups.orElse(null))
+        .add("columnGroupSpecs", columnGroupSpecs.orElse(null))
         .toString();
   }
 
@@ -221,6 +248,7 @@ public class WriteParams {
     private Optional<Long> blobPackFileSizeThreshold = Optional.empty();
     private Optional<ColumnGroupMode> columnGroups = Optional.empty();
     private Optional<Boolean> regroupColumnGroups = Optional.empty();
+    private Optional<List<CreateColumnGroupSpec>> columnGroupSpecs = Optional.empty();
 
     public Builder withMaxRowsPerFile(int maxRowsPerFile) {
       this.maxRowsPerFile = Optional.of(maxRowsPerFile);
@@ -366,8 +394,8 @@ public class WriteParams {
     /**
      * Set the column-group layout for a CREATE write.
      *
-     * <p>The mode is ignored for APPEND/OVERWRITE; see {@link #withRegroupColumnGroups(boolean)} to
-     * re-apply an existing layout after an overwrite.
+     * <p>The mode is used only for CREATE. A grouped overwrite takes its layout from {@link
+     * #withColumnGroupSpecs(List)} alone.
      *
      * @param columnGroups column-group mode
      * @return this builder
@@ -379,9 +407,29 @@ public class WriteParams {
     }
 
     /**
-     * Rewrite newly written fragments into the dataset's persisted column-group layout.
+     * Set the explicit column-group layout for a grouped create or grouped overwrite.
      *
-     * @param regroupColumnGroups whether to regroup after the write
+     * <p>A grouped create may use this instead of a pack-size mode; a grouped overwrite requires
+     * it, because the overwrite resets the table and never clears or recreates groups implicitly.
+     *
+     * @param columnGroupSpecs complete group layout
+     * @return this builder
+     */
+    public Builder withColumnGroupSpecs(List<CreateColumnGroupSpec> columnGroupSpecs) {
+      this.columnGroupSpecs =
+          Optional.of(
+              Preconditions.checkNotNull(columnGroupSpecs, "columnGroupSpecs must not be null"));
+      return this;
+    }
+
+    /**
+     * Legacy automatic-regroup flag.
+     *
+     * <p>Automatic regrouping was removed. On a grouped table the flag is rejected for appends and
+     * overwrites (use an explicit {@link RegroupColumnGroupsRequest} or {@link
+     * #withColumnGroupSpecs(List)}); on a plain table it is ignored.
+     *
+     * @param regroupColumnGroups legacy flag value
      * @return this builder
      */
     public Builder withRegroupColumnGroups(boolean regroupColumnGroups) {
@@ -407,7 +455,8 @@ public class WriteParams {
           allowExternalBlobOutsideBases,
           blobPackFileSizeThreshold,
           columnGroups,
-          regroupColumnGroups);
+          regroupColumnGroups,
+          columnGroupSpecs);
     }
   }
 }

@@ -51,7 +51,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -316,8 +315,12 @@ public class ColumnGroupTest {
     requireColumnGroups();
     String uri = tempDir.resolve("mb_e15_java").toString();
     List<String> rootControls = rootReachable(ETL_BUCKET_A, ETL_BUCKET_B);
+    Path trueBasePath = Files.createDirectories(tempDir.resolve("true_base_e15"));
+    List<BasePath> basesWithTrue = new ArrayList<>(bases());
+    basesWithTrue.add(new BasePath(3, Optional.of("true_base"), trueBasePath.toString(), true));
     try (Dataset dataset =
-        writeDataset(uri, Arrays.asList("id", "time"), 8, ColumnGroupMode.fixed(2), bases(), 4)) {
+        writeDataset(
+            uri, Arrays.asList("id", "time"), 8, ColumnGroupMode.fixed(2), basesWithTrue, 4)) {
       SqlExpressions.Builder expressions = new SqlExpressions.Builder();
       for (int index = 0; index < 100; index++) {
         expressions.withExpression(String.format("label_%03d", index), "id + " + index);
@@ -344,6 +347,8 @@ public class ColumnGroupTest {
       assertGroup(groups, "etl_bucket_b", Optional.of(2), ETL_BUCKET_B);
       assertGroup(groups, "etl_unmigrated", Optional.empty(), rootControls);
       assertEquals(1, groups.stream().filter(group -> group.getName().isEmpty()).count());
+      int idA = findGroup(groups, "etl_bucket_a").getGroupId();
+      int idB = findGroup(groups, "etl_bucket_b").getGroupId();
 
       List<Field> fields = dataset.getSchema().getFields();
       assertEquals(102, fields.size());
@@ -377,8 +382,40 @@ public class ColumnGroupTest {
                   .build());
       assertEquals(Optional.of(1), indexA.baseId());
       assertEquals(Optional.of(2), indexB.baseId());
+      // A base-pinned build is owned by the single group covering its complete
+      // dependency set, and carries a content digest.
+      assertEquals(Optional.of(idA), indexA.columnGroupId());
+      assertEquals(Optional.of(idB), indexB.columnGroupId());
+      assertTrue(indexA.contentDigest().isPresent());
+      assertTrue(indexB.contentDigest().isPresent());
 
-      IllegalArgumentException mismatch =
+      // An explicit fast base is legal: ownership stays with the group while
+      // the files live on another registered data-only base.
+      Index indexFast =
+          dataset.createIndex(
+              IndexOptions.builder(
+                      Collections.singletonList(ETL_BUCKET_A.get(0)), IndexType.BTREE, indexParams)
+                  .withIndexName("etl_a_fast")
+                  .withBaseId(2)
+                  .build());
+      assertEquals(Optional.of(2), indexFast.baseId());
+      assertEquals(Optional.of(idA), indexFast.columnGroupId());
+      assertTrue(indexFast.contentDigest().isPresent());
+
+      // Explicit root/global ownership overrides the automatic single-group rule.
+      Index indexGlobal =
+          dataset.createIndex(
+              IndexOptions.builder(
+                      Collections.singletonList(ETL_BUCKET_A.get(0)), IndexType.BTREE, indexParams)
+                  .withIndexName("etl_a_global")
+                  .withBaseId(2)
+                  .withGlobalOwnership()
+                  .build());
+      assertEquals(Optional.of(2), indexGlobal.baseId());
+      assertTrue(indexGlobal.columnGroupId().isEmpty());
+
+      // A true (is_dataset_root=true) base is never an index target.
+      IllegalArgumentException trueBase =
           assertThrows(
               IllegalArgumentException.class,
               () ->
@@ -387,10 +424,10 @@ public class ColumnGroupTest {
                               Collections.singletonList(ETL_BUCKET_A.get(0)),
                               IndexType.BTREE,
                               indexParams)
-                          .withIndexName("wrong_base")
-                          .withBaseId(2)
+                          .withIndexName("wrong_true_base")
+                          .withBaseId(3)
                           .build()));
-      assertTrue(mismatch.getMessage().contains("does not match column group"));
+      assertTrue(trueBase.getMessage().contains("is_dataset_root=true"), trueBase.getMessage());
     }
   }
 
@@ -447,8 +484,7 @@ public class ColumnGroupTest {
   }
 
   @Test
-  @SuppressWarnings("deprecation")
-  public void testRegroupPlainTable() throws Exception {
+  public void testRegroupExplicitRequest() throws Exception {
     requireColumnGroups();
     String uri = tempDir.resolve("regroup_plain").toString();
     try (Dataset dataset =
@@ -456,20 +492,70 @@ public class ColumnGroupTest {
             uri,
             Arrays.asList("c0", "c1", "c2", "c3"),
             8,
+            ColumnGroupMode.fixed(2),
+            Collections.emptyList(),
+            4)) {
+      List<ColumnGroupInfo> initial = dataset.listColumnGroups();
+      assertEquals(2, initial.size());
+      int g0 =
+          initial.stream()
+              .filter(group -> group.getFieldNames().contains("c0"))
+              .findFirst()
+              .orElseThrow()
+              .getGroupId();
+
+      // Split one group: retain it for c0 and mint a new group for c1.
+      RegroupColumnGroupsRequest split =
+          RegroupColumnGroupsRequest.builder()
+              .addSourceGroup(g0)
+              .addGroup(RegroupGroup.retain(g0, Collections.singletonList("c0")))
+              .addGroup(RegroupGroup.of(Collections.singletonList("c1")))
+              .build();
+      RegroupMetrics metrics = dataset.regroupColumnGroups(split).orElseThrow();
+      assertEquals(2, metrics.getFragments());
+      assertEquals(4, metrics.getFilesAdded());
+      assertEquals(2, metrics.getFilesRemoved());
+      assertEquals(3, dataset.listColumnGroups().size());
+
+      // An identity plan commits nothing.
+      assertTrue(
+          dataset
+              .regroupColumnGroups(
+                  RegroupColumnGroupsRequest.builder()
+                      .addSourceGroup(g0)
+                      .addGroup(RegroupGroup.retain(g0, Collections.singletonList("c0")))
+                      .build())
+              .isEmpty());
+
+      // A rejected plan publishes nothing.
+      RegroupColumnGroupsRequest bad =
+          RegroupColumnGroupsRequest.builder()
+              .addSourceGroup(999)
+              .addGroup(RegroupGroup.of(Collections.singletonList("c0")))
+              .build();
+      assertThrows(IllegalArgumentException.class, () -> dataset.regroupColumnGroups(bad));
+      assertArrayEquals(IntStream.rangeClosed(0, 7).toArray(), readIntColumn(dataset, "c0", 8));
+      assertArrayEquals(IntStream.rangeClosed(3, 10).toArray(), readIntColumn(dataset, "c3", 8));
+    }
+
+    // A plain (un-grouped) table has no groups to regroup.
+    String plainUri = tempDir.resolve("regroup_plain_table").toString();
+    try (Dataset plain =
+        writeDataset(
+            plainUri,
+            Arrays.asList("c0", "c1", "c2", "c3"),
+            8,
             ColumnGroupMode.disabled(),
             Collections.emptyList(),
             4)) {
-      assertTrue(dataset.listColumnGroups().isEmpty());
-      dataset.updateConfig(Map.of("lance.column_groups.pack_size", "2"));
-      Optional<RegroupMetrics> metrics = dataset.regroupColumnGroups();
-      assertTrue(metrics.isPresent());
-      assertEquals(2, metrics.get().getFragments());
-      assertEquals(4, metrics.get().getFilesAdded());
-      assertEquals(2, metrics.get().getFilesRemoved());
-      assertEquals(2, dataset.listColumnGroups().size());
-      assertTrue(dataset.regroupColumnGroups().isEmpty());
-      assertArrayEquals(IntStream.rangeClosed(0, 7).toArray(), readIntColumn(dataset, "c0", 8));
-      assertArrayEquals(IntStream.rangeClosed(3, 10).toArray(), readIntColumn(dataset, "c3", 8));
+      RegroupColumnGroupsRequest request =
+          RegroupColumnGroupsRequest.builder()
+              .addSourceGroup(0)
+              .addGroup(RegroupGroup.of(Collections.singletonList("c0")))
+              .build();
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, () -> plain.regroupColumnGroups(request));
+      assertTrue(error.getMessage().contains("does not exist"), error.getMessage());
     }
   }
 
@@ -527,7 +613,7 @@ public class ColumnGroupTest {
   }
 
   @Test
-  public void testOverwriteWithRegroupColumnGroups() throws Exception {
+  public void testGroupedOverwriteRequiresExplicitSpecs() throws Exception {
     requireColumnGroups();
     String uri = tempDir.resolve("overwrite_regroup").toString();
     try (Dataset created =
@@ -541,6 +627,48 @@ public class ColumnGroupTest {
       assertEquals(2, created.listColumnGroups().size());
     }
 
+    // A grouped overwrite never clears or re-creates the layout implicitly.
+    try (ArrowStreamReader reader = makeIntReader(Arrays.asList("c0", "c1", "c2", "c3"), 100, 8)) {
+      IllegalArgumentException missing =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  Dataset.write()
+                      .allocator(allocator)
+                      .reader(reader)
+                      .uri(uri)
+                      .mode(WriteParams.WriteMode.OVERWRITE)
+                      .maxRowsPerFile(4)
+                      .execute());
+      assertTrue(missing.getMessage().contains("column_group_specs"), missing.getMessage());
+    }
+
+    // The legacy regroup flag is rejected on a grouped overwrite with specs.
+    try (ArrowStreamReader reader = makeIntReader(Arrays.asList("c0", "c1", "c2", "c3"), 100, 8)) {
+      UnsupportedOperationException flagged =
+          assertThrows(
+              UnsupportedOperationException.class,
+              () ->
+                  Dataset.write()
+                      .allocator(allocator)
+                      .reader(reader)
+                      .uri(uri)
+                      .mode(WriteParams.WriteMode.OVERWRITE)
+                      .columnGroupSpecs(
+                          Arrays.asList(
+                              CreateColumnGroupSpec.builder(Arrays.asList("c0", "c1"))
+                                  .name("a")
+                                  .version("v1")
+                                  .build(),
+                              CreateColumnGroupSpec.builder(Arrays.asList("c2", "c3")).build()))
+                      .regroupColumnGroups(true)
+                      .maxRowsPerFile(4)
+                      .execute());
+      assertTrue(flagged.getMessage().contains("automatic regrouping"), flagged.getMessage());
+    }
+
+    // Explicit specs are the complete new layout; the old groups and indices
+    // are reset in the same commit.
     try (ArrowStreamReader reader = makeIntReader(Arrays.asList("c0", "c1", "c2", "c3"), 100, 8)) {
       try (Dataset overwritten =
           Dataset.write()
@@ -548,12 +676,53 @@ public class ColumnGroupTest {
               .reader(reader)
               .uri(uri)
               .mode(WriteParams.WriteMode.OVERWRITE)
-              .regroupColumnGroups(true)
+              .columnGroupSpecs(
+                  Arrays.asList(
+                      CreateColumnGroupSpec.builder(Arrays.asList("c0", "c1"))
+                          .name("a")
+                          .version("v1")
+                          .build(),
+                      CreateColumnGroupSpec.builder(Arrays.asList("c2", "c3")).build()))
               .maxRowsPerFile(4)
               .execute()) {
         assertEquals(2, overwritten.listColumnGroups().size());
+        assertEquals(
+            Optional.of("a"),
+            overwritten.listColumnGroups().stream()
+                .map(ColumnGroupInfo::getName)
+                .filter(Optional::isPresent)
+                .map(Optional::get)
+                .findFirst());
         assertArrayEquals(
             IntStream.rangeClosed(100, 107).toArray(), readIntColumn(overwritten, "c0", 8));
+      }
+    }
+
+    // A plain (un-grouped) overwrite keeps its upstream behavior.
+    String plainUri = tempDir.resolve("overwrite_plain").toString();
+    try (Dataset plain =
+        writeDataset(
+            plainUri,
+            Arrays.asList("c0", "c1", "c2", "c3"),
+            8,
+            ColumnGroupMode.disabled(),
+            Collections.emptyList(),
+            4)) {
+      assertTrue(plain.listColumnGroups().isEmpty());
+      try (ArrowStreamReader reader =
+          makeIntReader(Arrays.asList("c0", "c1", "c2", "c3"), 100, 8)) {
+        try (Dataset overwritten =
+            Dataset.write()
+                .allocator(allocator)
+                .reader(reader)
+                .uri(plainUri)
+                .mode(WriteParams.WriteMode.OVERWRITE)
+                .maxRowsPerFile(4)
+                .execute()) {
+          assertTrue(overwritten.listColumnGroups().isEmpty());
+          assertArrayEquals(
+              IntStream.rangeClosed(100, 107).toArray(), readIntColumn(overwritten, "c0", 8));
+        }
       }
     }
   }
@@ -663,6 +832,156 @@ public class ColumnGroupTest {
           "all_labels",
           Optional.empty(),
           Arrays.asList("all_a", "all_b"));
+    }
+  }
+
+  @Test
+  public void testCreateGroupIndexAndMoveIndex() throws Exception {
+    requireColumnGroups();
+    String uri = tempDir.resolve("group_index_owner").toString();
+    Path trueBasePath = Files.createDirectories(tempDir.resolve("true_base_index"));
+    List<BasePath> createBases = new ArrayList<>(bases());
+    createBases.add(new BasePath(3, Optional.of("true_base"), trueBasePath.toString(), true));
+
+    try (ArrowStreamReader reader = makeIntReader(Arrays.asList("id", "label"), 8, 8)) {
+      try (Dataset dataset =
+          Dataset.write()
+              .allocator(allocator)
+              .reader(reader)
+              .uri(uri)
+              .mode(WriteParams.WriteMode.CREATE)
+              .initialBases(createBases)
+              .columnGroupSpecs(
+                  Arrays.asList(
+                      CreateColumnGroupSpec.builder(Collections.singletonList("id"))
+                          .name("ids")
+                          .version("v1")
+                          .build(),
+                      CreateColumnGroupSpec.builder(Collections.singletonList("label"))
+                          .name("labels")
+                          .version("v1")
+                          .baseId(1)
+                          .build()))
+              .maxRowsPerFile(4)
+              .execute()) {
+        int labelsId = findGroup(dataset.listColumnGroups(), "labels").getGroupId();
+        ScalarIndexParams btree = ScalarIndexParams.create("btree");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(btree).build();
+
+        // Explicit group ownership resolves the group's data base by default.
+        Index owned =
+            dataset.createGroupIndex(
+                labelsId,
+                Collections.singletonList("label"),
+                IndexType.BTREE,
+                indexParams,
+                Optional.of("label_idx"),
+                false,
+                Optional.empty());
+        assertEquals(Optional.of(1), owned.baseId());
+        assertEquals(Optional.of(labelsId), owned.columnGroupId());
+        assertTrue(owned.contentDigest().isPresent());
+        assertTrue(
+            owned.getFiles().orElseThrow().stream().allMatch(file -> file.getDigest().isPresent()));
+        byte[] digest = owned.contentDigest().orElseThrow();
+
+        // Moving the index keeps owner, UUID and digest; base 2 is an explicit
+        // fast placement.
+        dataset.moveIndexToBase("label_idx", 2);
+        Index moved = indexByName(dataset, "label_idx");
+        assertEquals(Optional.of(2), moved.baseId());
+        assertEquals(Optional.of(labelsId), moved.columnGroupId());
+        assertEquals(owned.uuid(), moved.uuid());
+        assertArrayEquals(digest, moved.contentDigest().orElseThrow());
+        dataset.moveIndexToBase("label_idx", 1);
+        // A non-root group's index has no root placement.
+        assertThrows(IllegalArgumentException.class, () -> dataset.moveIndexToRoot("label_idx"));
+
+        // A default create stays root/global and moves freely between the root
+        // and data-only bases.
+        Index global =
+            dataset.createIndex(
+                IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                    .withIndexName("id_idx")
+                    .build());
+        assertTrue(global.baseId().isEmpty());
+        assertTrue(global.columnGroupId().isEmpty());
+        dataset.moveIndexToBase("id_idx", 2);
+        Index globalMoved = indexByName(dataset, "id_idx");
+        assertEquals(Optional.of(2), globalMoved.baseId());
+        assertTrue(globalMoved.columnGroupId().isEmpty());
+        assertEquals(global.uuid(), globalMoved.uuid());
+        dataset.moveIndexToRoot("id_idx");
+        assertTrue(indexByName(dataset, "id_idx").baseId().isEmpty());
+
+        // A true base is never a target; unknown names fail closed.
+        assertThrows(IllegalArgumentException.class, () -> dataset.moveIndexToBase("id_idx", 3));
+        assertThrows(IllegalArgumentException.class, () -> dataset.moveIndexToBase("missing", 1));
+      }
+    }
+  }
+
+  private Index indexByName(Dataset dataset, String name) {
+    return dataset.describeIndices().stream()
+        .filter(description -> description.getName().equals(name))
+        .flatMap(description -> description.getSegments().stream())
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("Missing index " + name));
+  }
+
+  @Test
+  public void testIndexArtifactsJson() throws Exception {
+    requireColumnGroups();
+    String uri = tempDir.resolve("index_artifacts").toString();
+    try (Dataset dataset =
+        writeDataset(uri, Arrays.asList("id", "time"), 8, ColumnGroupMode.fixed(2), bases(), 4)) {
+      long baseVersion = dataset.version();
+      dataset.addColumnsWithGroups(
+          new SqlExpressions.Builder().withExpression("label", "id * 2").build(),
+          ColumnGroupSpec.builder("labels", "v1", Collections.singletonList("label"))
+              .mode(ColumnGroupWriteMode.NEW_GENERATION)
+              .baseId(1)
+              .build(),
+          Optional.empty());
+      long beforeIndex = dataset.version();
+      ScalarIndexParams btree = ScalarIndexParams.create("btree");
+      IndexParams indexParams = IndexParams.builder().setScalarIndexParams(btree).build();
+      Index created =
+          dataset.createIndex(
+              IndexOptions.builder(Collections.singletonList("label"), IndexType.BTREE, indexParams)
+                  .withIndexName("label_idx")
+                  .withBaseId(1)
+                  .build());
+      long afterIndex = dataset.version();
+      assertTrue(afterIndex > beforeIndex);
+
+      String artifactsJson = dataset.indexArtifactsJson(Optional.empty());
+      assertTrue(artifactsJson.contains("\"schema_version\":1"), artifactsJson);
+      assertTrue(artifactsJson.contains("\"layout\":\"LB\""), artifactsJson);
+      assertTrue(artifactsJson.contains("\"name\":\"labels\""), artifactsJson);
+      assertTrue(artifactsJson.contains("\"name\":\"label_idx\""), artifactsJson);
+      assertTrue(artifactsJson.contains("\"content_digest\":\""), artifactsJson);
+      // Read-only: listing does not advance the version.
+      assertEquals(afterIndex, dataset.version());
+      String historicalJson = dataset.indexArtifactsJson(Optional.of(baseVersion));
+      assertTrue(historicalJson.contains("\"version\":" + baseVersion), historicalJson);
+      assertFalse(historicalJson.contains("\"name\":\"label_idx\""), historicalJson);
+
+      // Diff: the new index is added; equal versions produce an empty diff.
+      String addedJson = dataset.indexArtifactDiffJson(beforeIndex, afterIndex);
+      assertTrue(addedJson.contains("\"schema_version\":1"), addedJson);
+      assertTrue(addedJson.contains("\"name\":\"label_idx\""), addedJson);
+      assertTrue(addedJson.contains("\"from_available\":true"), addedJson);
+      String emptyJson = dataset.indexArtifactDiffJson(afterIndex, afterIndex);
+      assertTrue(emptyJson.contains("\"added\":[]"), emptyJson);
+
+      // Relocation is classified as such, with the same UUID and digest.
+      dataset.moveIndexToBase("label_idx", 2);
+      long afterMove = dataset.version();
+      String movedJson = dataset.indexArtifactDiffJson(afterIndex, afterMove);
+      assertTrue(movedJson.contains("\"change_kind\":\"relocation\""), movedJson);
+      assertTrue(movedJson.contains("\"suggested_action\":\"prewarm\""), movedJson);
+      assertTrue(movedJson.contains(created.uuid().toString()), movedJson);
     }
   }
 }

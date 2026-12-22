@@ -335,7 +335,6 @@ pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByBatchUdf(
     )
 }
 
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByReaderWithGroups(
     mut env: JNIEnv,
@@ -477,8 +476,7 @@ fn inner_add_columns_by_reader_with_groups(
     // reader through the shared preparation so Java narrow decimals are
     // rejected consistently with the other add-columns paths.
     let no_target_decimal_schema = JObject::null();
-    let reader =
-        prepare_new_columns_reader(env, reader, &no_target_decimal_schema, None)?;
+    let reader = prepare_new_columns_reader(env, reader, &no_target_decimal_schema, None)?;
     let transform = NewColumnTransform::Reader(reader);
     let groups = super::column_groups::column_group_specs_from_java(env, &group_specs)?;
     let batch_size = batch_size_from_java(env, &batch_size)?;

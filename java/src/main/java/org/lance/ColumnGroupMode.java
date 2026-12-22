@@ -21,8 +21,11 @@ import java.util.Optional;
 /**
  * Column-group layout to use when creating a dataset.
  *
- * <p>Corresponds to Rust {@code ColumnGroupMode}. The mode only takes effect for a CREATE write;
- * append and overwrite keep their existing layout unless {@code regroupColumnGroups} is set.
+ * <p>Corresponds to Rust {@code ColumnGroupMode}. The mode only takes effect for a CREATE write. An
+ * APPEND keeps the existing layout; an OVERWRITE of a column-group table requires an explicit
+ * layout via {@link WriteParams#getColumnGroupSpecs()}. The legacy {@code regroupColumnGroups} flag
+ * no longer activates grouping or re-applies a layout: a column-group table changes its layout only
+ * through an explicit {@link RegroupColumnGroupsRequest}.
  */
 public final class ColumnGroupMode {
   private enum Kind {

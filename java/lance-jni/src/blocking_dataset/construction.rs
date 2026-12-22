@@ -254,6 +254,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
     column_groups: JObject,                     // Optional<String>
     regroup_column_groups: JObject,             // Optional<Boolean>
+    column_group_specs: JObject,                // Optional<List<CreateColumnGroupSpec>>
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -282,6 +283,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             enable_namespace_storage_options != 0,
             column_groups,
             regroup_column_groups,
+            column_group_specs,
         )
     )
 }
@@ -310,8 +312,9 @@ fn inner_create_with_ffi_schema<'local>(
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
     enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
-    column_groups: JObject,                     // Optional<String>
-    regroup_column_groups: JObject,             // Optional<Boolean>
+    column_groups: JObject,                 // Optional<String>
+    regroup_column_groups: JObject,         // Optional<Boolean>
+    column_group_specs: JObject,            // Optional<List<CreateColumnGroupSpec>>
 ) -> Result<JObject<'local>> {
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
@@ -341,6 +344,7 @@ fn inner_create_with_ffi_schema<'local>(
         file_write_options,
         column_groups,
         regroup_column_groups,
+        column_group_specs,
         reader,
         false, // Schema only, no Java-produced data to narrow or reject
         namespace_info,
@@ -479,8 +483,9 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
     enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
-    column_groups: JObject,                        // Optional<String>
-    regroup_column_groups: JObject,                // Optional<Boolean>
+    column_groups: JObject,                     // Optional<String>
+    regroup_column_groups: JObject,             // Optional<Boolean>
+    column_group_specs: JObject,                // Optional<List<CreateColumnGroupSpec>>
 ) -> JObject<'local> {
     // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
     let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
@@ -509,6 +514,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             enable_namespace_storage_options != 0,
             column_groups,
             regroup_column_groups,
+            column_group_specs,
         )
     });
     ok_or_throw!(env, result)
@@ -538,8 +544,9 @@ fn inner_create_with_ffi_stream<'local>(
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
     enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
-    column_groups: JObject,                     // Optional<String>
-    regroup_column_groups: JObject,             // Optional<Boolean>
+    column_groups: JObject,                 // Optional<String>
+    regroup_column_groups: JObject,         // Optional<Boolean>
+    column_group_specs: JObject,            // Optional<List<CreateColumnGroupSpec>>
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -567,6 +574,7 @@ fn inner_create_with_ffi_stream<'local>(
         file_write_options,
         column_groups,
         regroup_column_groups,
+        column_group_specs,
         reader,
         true,
         namespace_info,
@@ -647,6 +655,7 @@ fn create_dataset<'local>(
     file_write_options: JObject,
     column_groups: JObject,
     regroup_column_groups: JObject,
+    column_group_specs: JObject,
     reader: impl RecordBatchReader + Send + 'static,
     is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
@@ -673,6 +682,7 @@ fn create_dataset<'local>(
         &file_write_options,
         Some(&column_groups),
         Some(&regroup_column_groups),
+        Some(&column_group_specs),
     )?;
 
     write_params.enable_table_uuid = enable_table_uuid != 0;

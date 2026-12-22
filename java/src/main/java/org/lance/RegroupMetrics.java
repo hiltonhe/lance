@@ -13,7 +13,10 @@
  */
 package org.lance;
 
-/** Counts returned by {@link Dataset#regroupColumnGroups()} when a rewrite occurred. */
+/**
+ * Counts returned by {@link Dataset#regroupColumnGroups(RegroupColumnGroupsRequest)} when a rewrite
+ * occurred.
+ */
 public final class RegroupMetrics {
   private final int fragments;
   private final int filesAdded;

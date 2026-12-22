@@ -10,7 +10,10 @@ use crate::traits::{FromJString, IntoJava, export_vec};
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use jni::sys::jint;
-use lance::dataset::{ColumnGroupInfo, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode};
+use lance::dataset::{
+    ColumnGroupInfo, ColumnGroupKey, ColumnGroupSpec, ColumnGroupWriteMode, CreateColumnGroupSpec,
+    RegroupColumnGroupsRequest, RegroupGroup,
+};
 
 pub(crate) fn column_group_specs_from_java(
     env: &mut JNIEnv,
@@ -52,6 +55,34 @@ fn parse_column_group_write_mode(value: &str) -> Result<ColumnGroupWriteMode> {
             "unknown column group mode `{other}`; expected new_generation, append, or ensure"
         ))),
     }
+}
+
+/// Extract the explicit column-group layout specs of a grouped create/overwrite.
+pub(crate) fn create_column_group_specs_from_java(
+    env: &mut JNIEnv,
+    specs_obj: &JObject,
+) -> Result<Vec<CreateColumnGroupSpec>> {
+    let list = env.get_list(specs_obj)?;
+    let mut specs = Vec::new();
+    let mut iterator = list.iter(env)?;
+    while let Some(item) = iterator.next(env)? {
+        let columns_obj = env
+            .call_method(&item, "getColumns", "()Ljava/util/List;", &[])?
+            .l()?;
+        let columns = env.get_strings(&columns_obj)?;
+        let name = env.get_optional_string_from_method(&item, "getName")?;
+        let version = env.get_optional_string_from_method(&item, "getVersion")?;
+        let base_id = env.get_optional_from_method(&item, "getBaseId", |env, value| {
+            env.get_u32_bits_from_method(&value, "intValue")
+        })?;
+        specs.push(CreateColumnGroupSpec {
+            name,
+            version,
+            columns,
+            base_id,
+        });
+    }
+    Ok(specs)
 }
 
 fn optional_of_nullable<'a>(env: &mut JNIEnv<'a>, value: JObject<'a>) -> Result<JObject<'a>> {
@@ -241,18 +272,24 @@ fn inner_move_column_group(
 pub extern "system" fn Java_org_lance_Dataset_nativeRegroupColumnGroups<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
+    request: JObject,
 ) -> JObject<'local> {
-    ok_or_throw!(env, inner_regroup_column_groups(&mut env, java_dataset))
+    ok_or_throw!(
+        env,
+        inner_regroup_column_groups(&mut env, java_dataset, request)
+    )
 }
 
 fn inner_regroup_column_groups<'local>(
     env: &mut JNIEnv<'local>,
     java_dataset: JObject,
+    request_obj: JObject,
 ) -> Result<JObject<'local>> {
+    let request = regroup_request_from_java(env, &request_obj)?;
     let metrics = {
         let mut dataset_guard =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
-        block_on(dataset_guard.inner.regroup_column_groups())?
+        block_on(dataset_guard.inner.regroup_column_groups(request))?
     };
     let Some(metrics) = metrics else {
         return Ok(JObject::null());
@@ -266,4 +303,55 @@ fn inner_regroup_column_groups<'local>(
             JValue::Int(usize_to_jint("filesRemoved", metrics.files_removed)?),
         ],
     )?)
+}
+
+fn regroup_request_from_java(
+    env: &mut JNIEnv,
+    request_obj: &JObject,
+) -> Result<RegroupColumnGroupsRequest> {
+    let source_list_obj = env
+        .call_method(request_obj, "getSourceGroups", "()Ljava/util/List;", &[])?
+        .l()?;
+    let source_list = env.get_list(&source_list_obj)?;
+    let mut source_groups = Vec::with_capacity(source_list.size(env)? as usize);
+    let mut source_iter = source_list.iter(env)?;
+    while let Some(item) = source_iter.next(env)? {
+        let item = env.auto_local(item);
+        source_groups.push(env.get_u32_bits_from_method(&item, "intValue")?);
+    }
+
+    let groups_obj = env
+        .call_method(request_obj, "getGroups", "()Ljava/util/List;", &[])?
+        .l()?;
+    let groups_list = env.get_list(&groups_obj)?;
+    let mut groups = Vec::with_capacity(groups_list.size(env)? as usize);
+    let mut groups_iter = groups_list.iter(env)?;
+    while let Some(item) = groups_iter.next(env)? {
+        let item = env.auto_local(item);
+        let columns_obj = env
+            .call_method(&item, "getColumns", "()Ljava/util/List;", &[])?
+            .l()?;
+        let columns = env.get_strings(&columns_obj)?;
+        let retain = env.get_optional_from_method(&item, "getRetain", |env, value| {
+            env.get_u32_bits_from_method(&value, "intValue")
+        })?;
+        let name = env.get_optional_string_from_method(&item, "getName")?;
+        let version = env.get_optional_string_from_method(&item, "getVersion")?;
+        let base_id = env.get_optional_from_method(&item, "getBaseId", |env, value| {
+            env.get_u32_bits_from_method(&value, "intValue")
+        })?;
+        let clear_base = env.get_boolean_from_method(&item, "isClearBase")?;
+        groups.push(RegroupGroup {
+            columns,
+            retain,
+            name,
+            version,
+            base_id,
+            clear_base,
+        });
+    }
+    Ok(RegroupColumnGroupsRequest {
+        source_groups,
+        groups,
+    })
 }

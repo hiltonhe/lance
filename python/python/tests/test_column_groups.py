@@ -10,7 +10,13 @@ import lance
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from lance import ColumnGroupSpec, DatasetBasePath
+from lance import (
+    ColumnGroupSpec,
+    CreateColumnGroupSpec,
+    DatasetBasePath,
+    RegroupColumnGroupsRequest,
+    RegroupGroup,
+)
 
 
 def _require_unstable_column_groups() -> None:
@@ -132,42 +138,100 @@ def test_write_dataset_column_groups_with_reader_and_bases(tmp_path):
     assert reopened.to_table() == dataset.to_table()
 
 
-def test_write_dataset_overwrite_regroup_column_groups(tmp_path):
+def test_write_dataset_grouped_overwrite_requires_explicit_specs(tmp_path):
     _require_unstable_column_groups()
     initial = pa.table({f"c{i}": list(range(8)) for i in range(4)})
     replacement = pa.table({f"c{i}": list(range(8, 16)) for i in range(4)})
-    versions = {}
-    results = {}
-    for regroup in (False, True):
-        uri = str(tmp_path / f"regroup-{regroup}.lance")
-        created = lance.write_dataset(
-            initial, uri, column_groups=2, max_rows_per_file=4
-        )
-        versions[regroup] = created.version
-        results[regroup] = lance.write_dataset(
+    uri = str(tmp_path / "overwrite.lance")
+    created = lance.write_dataset(initial, uri, column_groups=2, max_rows_per_file=4)
+    groups = created.list_column_groups()
+    created.create_group_index(groups[0]["group_id"], "c0", "BTREE", name="c0_idx")
+    assert [desc.name for desc in created.describe_indices()] == ["c0_idx"]
+    before = created.version
+
+    # A grouped overwrite never clears or re-creates the layout implicitly.
+    with pytest.raises(ValueError, match="column_group_specs"):
+        lance.write_dataset(replacement, uri, mode="overwrite", max_rows_per_file=4)
+    # The legacy regroup flag is rejected with a pointer to the explicit API.
+    with pytest.raises(NotImplementedError, match="automatic regrouping"):
+        lance.write_dataset(
             replacement,
             uri,
             mode="overwrite",
             max_rows_per_file=4,
-            regroup_column_groups=regroup,
+            column_group_specs=[
+                CreateColumnGroupSpec(columns=["c0", "c1"], name="a", version="v1"),
+                CreateColumnGroupSpec(columns=["c2", "c3"]),
+            ],
+            regroup_column_groups=True,
         )
+    # The legacy flag is also rejected on a grouped append.
+    with pytest.raises(NotImplementedError, match="RegroupColumnGroupsRequest"):
+        lance.write_dataset(replacement, uri, mode="append", regroup_column_groups=True)
+    # Rejected writes publish nothing.
+    unchanged = lance.dataset(uri)
+    assert unchanged.version == before
+    assert [desc.name for desc in unchanged.describe_indices()] == ["c0_idx"]
 
-    without = results[False]
-    assert without.version == versions[False] + 1
-    assert without.list_column_groups() == []
-    assert all(len(fragment.data_files()) == 1 for fragment in without.get_fragments())
-    assert without.to_table().to_pydict() == replacement.to_pydict()
-
-    regrouped = results[True]
-    assert regrouped.version == versions[True] + 2
-    assert [group["field_names"] for group in regrouped.list_column_groups()] == [
+    overwritten = lance.write_dataset(
+        replacement,
+        uri,
+        mode="overwrite",
+        column_group_specs=[
+            CreateColumnGroupSpec(columns=["c0", "c1"], name="a", version="v1"),
+            CreateColumnGroupSpec(columns=["c2", "c3"]),
+        ],
+        max_rows_per_file=4,
+    )
+    assert overwritten.version == before + 1
+    final_groups = overwritten.list_column_groups()
+    assert sorted(group["field_names"] for group in final_groups) == [
         ["c0", "c1"],
         ["c2", "c3"],
     ]
+    named = {g["name"]: g for g in final_groups if g["name"] is not None}
+    assert set(named) == {"a"}
+    assert named["a"]["field_names"] == ["c0", "c1"]
     assert all(
-        len(fragment.data_files()) == 2 for fragment in regrouped.get_fragments()
+        len(fragment.data_files()) == 2 for fragment in overwritten.get_fragments()
     )
-    assert regrouped.to_table().to_pydict() == replacement.to_pydict()
+    assert overwritten.to_table().to_pydict() == replacement.to_pydict()
+    # The overwrite resets the table, so previous groups and indices are gone.
+    assert overwritten.describe_indices() == []
+
+
+def test_write_dataset_plain_overwrite_unchanged(tmp_path):
+    initial = pa.table({f"c{i}": list(range(8)) for i in range(4)})
+    replacement = pa.table({f"c{i}": list(range(8, 16)) for i in range(4)})
+    uri = str(tmp_path / "plain_overwrite.lance")
+    created = lance.write_dataset(initial, uri, max_rows_per_file=4)
+    overwritten = lance.write_dataset(
+        replacement, uri, mode="overwrite", max_rows_per_file=4
+    )
+    assert overwritten.version == created.version + 1
+    assert overwritten.list_column_groups() == []
+    assert all(
+        len(fragment.data_files()) == 1 for fragment in overwritten.get_fragments()
+    )
+    assert overwritten.to_table().to_pydict() == replacement.to_pydict()
+
+    # A plain table rejects explicit group specs on overwrite.
+    with pytest.raises(NotImplementedError, match="column_group_specs"):
+        lance.write_dataset(
+            replacement,
+            uri,
+            mode="overwrite",
+            column_group_specs=[
+                CreateColumnGroupSpec(columns=["c0", "c1", "c2", "c3"])
+            ],
+        )
+    # The legacy regroup flag is ignored on a plain table and never activates
+    # grouping implicitly.
+    appended = lance.write_dataset(
+        replacement, uri, mode="append", regroup_column_groups=True, max_rows_per_file=4
+    )
+    assert appended.list_column_groups() == []
+    assert appended.to_table().num_rows == 16
 
 
 @pytest.mark.parametrize(
@@ -378,9 +442,7 @@ def test_grouped_operations_raise_value_error_for_invalid_input(tmp_path):
         initial_bases=[DatasetBasePath(str(base1), name="base1", id=1)],
     )
     with pytest.raises(ValueError, match="does not exist"):
-        dataset.add_columns_with_groups(
-            {"x": "id + 1"}, "missing", "v1", mode="append"
-        )
+        dataset.add_columns_with_groups({"x": "id + 1"}, "missing", "v1", mode="append")
     with pytest.raises(ValueError, match="does not exist"):
         dataset.drop_column_group("missing", "v1")
     with pytest.raises(ValueError, match="does not exist"):
@@ -413,8 +475,9 @@ def test_create_scalar_index_with_base_id(tmp_path):
     _require_unstable_column_groups()
     base1 = tmp_path / "base1"
     base2 = tmp_path / "base2"
-    base1.mkdir()
-    base2.mkdir()
+    true_base = tmp_path / "true_base"
+    for base in (base1, base2, true_base):
+        base.mkdir()
     uri = str(tmp_path / "base_index.lance")
     dataset = lance.write_dataset(
         pa.table({"id": list(range(8)), "time": list(range(8))}),
@@ -423,18 +486,47 @@ def test_create_scalar_index_with_base_id(tmp_path):
         initial_bases=[
             DatasetBasePath(str(base1), name="base1", id=1),
             DatasetBasePath(str(base2), name="base2", id=2),
+            DatasetBasePath(
+                str(true_base), name="true_base", is_dataset_root=True, id=3
+            ),
         ],
     )
     dataset.add_columns_with_groups(
-        {"label": "id * 2"},
+        {
+            "label": "id * 2",
+            "label2": "id * 3",
+            "label3": "id * 4",
+            "label4": "id * 5",
+            "label5": "id * 6",
+            "label6": "id * 7",
+        },
         "labels",
         "v1",
         mode="new_generation",
         base_id=1,
     )
+    labels_id = next(
+        group["group_id"]
+        for group in dataset.list_column_groups()
+        if group["name"] == "labels"
+    )
+    other_id = next(
+        group["group_id"]
+        for group in dataset.list_column_groups()
+        if group["name"] != "labels"
+    )
+
+    # Co-located group-owned index: the auto rule assigns the single group that
+    # covers the column's dependencies.
     dataset.create_scalar_index("label", "BTREE", name="label_idx", base_id=1)
     descriptions = {desc.name: desc for desc in dataset.describe_indices()}
-    assert descriptions["label_idx"].segments[0].base_id == 1
+    segment = descriptions["label_idx"].segments[0]
+    assert segment.base_id == 1
+    assert segment.column_group_id == labels_id
+    assert descriptions["label_idx"].column_group_id == labels_id
+    assert segment.content_digest is not None
+    assert segment.files
+    assert all(index_file.digest is not None for index_file in segment.files)
 
     reopened = lance.dataset(uri)
     assert reopened.describe_indices()[0].segments[0].base_id == 1
@@ -442,9 +534,121 @@ def test_create_scalar_index_with_base_id(tmp_path):
     assert filtered.num_rows == 1
     assert filtered.to_pydict()["id"] == [2]
 
-    with pytest.raises(ValueError, match="does not match column group"):
-        reopened.create_scalar_index("label", "BTREE", name="wrong_base", base_id=2)
-    assert [desc.name for desc in reopened.describe_indices()] == ["label_idx"]
+    # An explicit fast base is legal: ownership stays with the group while the
+    # files live on another registered data-only base.
+    dataset.create_scalar_index("label2", "BTREE", name="label_fast", base_id=2)
+    fast = {desc.name: desc for desc in dataset.describe_indices()}["label_fast"]
+    assert fast.segments[0].base_id == 2
+    assert fast.segments[0].column_group_id == labels_id
+
+    # `create_group_index` requires the group and resolves its data base when
+    # no explicit base is given; an explicit false base makes it a fast index.
+    dataset.create_group_index(labels_id, "label3", "BTREE", name="label_owned")
+    owned = {desc.name: desc for desc in dataset.describe_indices()}["label_owned"]
+    assert owned.segments[0].base_id == 1
+    assert owned.segments[0].column_group_id == labels_id
+    dataset.create_group_index(
+        labels_id, "label4", "BTREE", name="label_group_fast", base_id=2
+    )
+    group_fast = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_group_fast"
+    ]
+    assert group_fast.segments[0].base_id == 2
+    assert group_fast.segments[0].column_group_id == labels_id
+
+    # Explicit `column_group_id=None` forces root/global ownership even on a
+    # base-pinned build of a single-group column.
+    dataset.create_scalar_index(
+        "label5", "BTREE", name="label_global", base_id=2, column_group_id=None
+    )
+    global_desc = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_global"
+    ]
+    assert global_desc.segments[0].base_id == 2
+    assert global_desc.segments[0].column_group_id is None
+    assert global_desc.column_group_id is None
+
+    # A default, unpinned build stays root/global even for grouped fields.
+    dataset.create_scalar_index("label6", "BTREE", name="label_root_global")
+    default_desc = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_root_global"
+    ]
+    assert default_desc.segments[0].base_id is None
+    assert default_desc.segments[0].column_group_id is None
+
+    # list_indices exposes owner/base/files/digest.
+    listed = {entry["name"]: entry for entry in dataset.list_indices()}
+    assert listed["label_idx"]["column_group_id"] == labels_id
+    assert listed["label_idx"]["base_id"] == 1
+    assert listed["label_idx"]["content_digest"] is not None
+    assert listed["label_idx"]["files"]
+    assert all(entry.digest is not None for entry in listed["label_idx"]["files"])
+
+    # A true (is_dataset_root=true) base is never an index target.
+    with pytest.raises(ValueError, match="is_dataset_root=true"):
+        dataset.create_scalar_index("label", "BTREE", name="bad_true", base_id=3)
+    # An explicit owner must cover the complete dependency set and exist.
+    with pytest.raises(ValueError, match="not a member of column group"):
+        dataset.create_group_index(other_id, "label3", "BTREE", name="bad_other")
+    with pytest.raises(ValueError, match="not a member of column group"):
+        dataset.create_scalar_index(
+            "label3",
+            "BTREE",
+            name="bad_other_direct",
+            base_id=1,
+            column_group_id=other_id,
+        )
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.create_group_index(999, "label3", "BTREE", name="bad_missing")
+
+    # Moving an index preserves its owner, UUID and content digest.
+    before = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_owned"
+    ].segments[0]
+    dataset.move_index_to_base("label_owned", 2)
+    moved = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_owned"
+    ].segments[0]
+    assert moved.base_id == 2
+    assert moved.column_group_id == labels_id
+    assert moved.uuid == before.uuid
+    assert moved.content_digest == before.content_digest
+    dataset.move_index_to_base("label_owned", 1)
+    back = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_owned"
+    ].segments[0]
+    assert back.base_id == 1
+    assert back.uuid == before.uuid
+    assert back.content_digest == before.content_digest
+
+    # A non-root group's index has no root placement.
+    with pytest.raises(ValueError, match="non-root column group"):
+        dataset.move_index_to_root("label_owned")
+
+    # A root/global index moves freely between the root and data-only bases.
+    global_before = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_root_global"
+    ].segments[0]
+    dataset.move_index_to_base("label_root_global", 2)
+    global_moved = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_root_global"
+    ].segments[0]
+    assert global_moved.base_id == 2
+    assert global_moved.column_group_id is None
+    assert global_moved.uuid == global_before.uuid
+    dataset.move_index_to_root("label_root_global")
+    global_back = {desc.name: desc for desc in dataset.describe_indices()}[
+        "label_root_global"
+    ].segments[0]
+    assert global_back.base_id is None
+    assert global_back.column_group_id is None
+    assert global_back.uuid == global_before.uuid
+
+    # A true base is never a relocation target, and unknown names fail closed.
+    with pytest.raises(ValueError, match="is_dataset_root=true"):
+        dataset.move_index_to_base("label_root_global", 3)
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.move_index_to_base("no_such_index", 1)
 
 
 def test_create_vector_index_with_base_id(tmp_path):
@@ -481,16 +685,432 @@ def test_regroup_column_groups_on_plain_table(tmp_path):
     table = pa.table({f"c{i}": list(range(8)) for i in range(4)})
     dataset = lance.write_dataset(table, uri, max_rows_per_file=4)
     assert dataset.list_column_groups() == []
-    dataset.update_config({"lance.column_groups.pack_size": "2"})
-    metrics = dataset.regroup_column_groups()
-    assert metrics is not None
-    assert metrics["fragments"] == 2
-    assert metrics["files_added"] == 4
-    assert metrics["files_removed"] == 2
-    assert len(dataset.list_column_groups()) == 2
-    assert all(len(fragment.data_files()) == 2 for fragment in dataset.get_fragments())
+
+    # Automatic regrouping is gone: a missing request is an explicit error.
+    with pytest.raises(ValueError, match="explicit RegroupColumnGroupsRequest"):
+        dataset.regroup_column_groups(None)
+    with pytest.raises(TypeError):
+        dataset.regroup_column_groups()
+    # A plain table has no column groups to regroup.
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[0], groups=[RegroupGroup(columns=["c0"])]
+            )
+        )
+    assert dataset.version == 1
     assert dataset.to_table() == table
-    assert dataset.regroup_column_groups() is None
+
+
+def test_regroup_column_groups_explicit_request(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "regroup.lance")
+    table = pa.table({f"c{i}": list(range(8)) for i in range(4)})
+    dataset = lance.write_dataset(table, uri, column_groups=2, max_rows_per_file=4)
+    groups = dataset.list_column_groups()
+    first = next(group for group in groups if group["field_names"] == ["c0", "c1"])
+    second = next(group for group in groups if group["field_names"] == ["c2", "c3"])
+    g0, g1 = first["group_id"], second["group_id"]
+
+    # Split one group: retain it for c0 and mint a new group for c1.
+    metrics = dataset.regroup_column_groups(
+        RegroupColumnGroupsRequest(
+            source_groups=[g0],
+            groups=[
+                RegroupGroup(columns=["c0"], retain=g0),
+                RegroupGroup(columns=["c1"]),
+            ],
+        )
+    )
+    assert metrics == {"fragments": 2, "files_added": 4, "files_removed": 2}
+    after_split = dataset.list_column_groups()
+    assert sorted(group["field_names"] for group in after_split) == [
+        ["c0"],
+        ["c1"],
+        ["c2", "c3"],
+    ]
+    retained = next(group for group in after_split if group["group_id"] == g0)
+    assert retained["field_names"] == ["c0"]
+    new_group = next(group for group in after_split if group["field_names"] == ["c1"])
+    assert new_group["group_id"] not in {g0, g1}
+    assert new_group["name"] is None
+    assert new_group["base_id"] is None
+    assert dataset.to_table() == table
+
+    # An identity plan commits nothing and returns None.
+    identity = dataset.regroup_column_groups(
+        {
+            "source_groups": [g0],
+            "groups": [{"columns": ["c0"], "retain": g0}],
+        }
+    )
+    assert identity is None
+
+    # A multi-source result group must state its base explicitly.
+    with pytest.raises(ValueError, match="does not state a base"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0, g1],
+                groups=[RegroupGroup(columns=["c0", "c2", "c3"], retain=g0)],
+            )
+        )
+
+    # Merge two groups into one retained group, stating the root base explicitly
+    # with clear_base. No data rewrite is needed: files are already per result
+    # group on the result base.
+    merge_metrics = dataset.regroup_column_groups(
+        {
+            "source_groups": [g0, g1],
+            "groups": [
+                {
+                    "columns": ["c0", "c2", "c3"],
+                    "retain": g0,
+                    "clear_base": True,
+                }
+            ],
+        }
+    )
+    assert merge_metrics == {"fragments": 0, "files_added": 0, "files_removed": 0}
+    merged = dataset.list_column_groups()
+    assert sorted(group["field_names"] for group in merged) == [
+        ["c0", "c2", "c3"],
+        ["c1"],
+    ]
+    merged_owner = next(
+        group for group in merged if group["field_names"] == ["c0", "c2", "c3"]
+    )
+    assert merged_owner["group_id"] == g0
+    assert dataset.to_table() == table
+
+    # Rename without touching data.
+    renamed = dataset.regroup_column_groups(
+        RegroupColumnGroupsRequest(
+            source_groups=[g0],
+            groups=[
+                RegroupGroup(
+                    columns=["c0", "c2", "c3"],
+                    retain=g0,
+                    name="wide",
+                    version="v1",
+                )
+            ],
+        )
+    )
+    assert renamed == {"fragments": 0, "files_added": 0, "files_removed": 0}
+    named = {
+        group["name"]: group
+        for group in dataset.list_column_groups()
+        if group["name"] is not None
+    }
+    assert named["wide"]["group_id"] == g0
+    assert named["wide"]["field_names"] == ["c0", "c2", "c3"]
+
+
+def test_regroup_column_groups_rejects_invalid_requests(tmp_path):
+    _require_unstable_column_groups()
+    uri = str(tmp_path / "regroup_invalid.lance")
+    table = pa.table({f"c{i}": list(range(8)) for i in range(4)})
+    dataset = lance.write_dataset(table, uri, column_groups=2, max_rows_per_file=4)
+    initial = dataset.list_column_groups()
+    g0 = next(g["group_id"] for g in initial if g["field_names"] == ["c0", "c1"])
+    g1 = next(g["group_id"] for g in initial if g["field_names"] == ["c2", "c3"])
+    before = dataset.version
+
+    with pytest.raises(ValueError, match="explicit RegroupColumnGroupsRequest"):
+        dataset.regroup_column_groups(None)
+    with pytest.raises(ValueError, match="more than once"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0, g0],
+                groups=[RegroupGroup(columns=["c0", "c1"], retain=g0)],
+            )
+        )
+    with pytest.raises(ValueError, match="does not exist"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[999], groups=[RegroupGroup(columns=["c0"])]
+            )
+        )
+    with pytest.raises(ValueError, match="at least one result group"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(source_groups=[g0], groups=[])
+        )
+    with pytest.raises(ValueError, match="do not cover every field"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[RegroupGroup(columns=["c0"], retain=g0)],
+            )
+        )
+    with pytest.raises(ValueError, match="not a top-level column"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[RegroupGroup(columns=["c0", "c1", "nope"])],
+            )
+        )
+    with pytest.raises(ValueError, match="not a member of any source group"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0], groups=[RegroupGroup(columns=["c2"])]
+            )
+        )
+    # A retained group must keep at least one of its own fields.
+    with pytest.raises(ValueError, match="keeps none of its current members"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0, g1],
+                groups=[
+                    RegroupGroup(columns=["c2", "c3"], retain=g0),
+                    RegroupGroup(columns=["c0", "c1"]),
+                ],
+            )
+        )
+    # A source group can be retained at most once.
+    with pytest.raises(ValueError, match="retained by both"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0, g1],
+                groups=[
+                    RegroupGroup(columns=["c0"], retain=g0),
+                    RegroupGroup(columns=["c1"], retain=g0),
+                    RegroupGroup(columns=["c2", "c3"]),
+                ],
+            )
+        )
+    with pytest.raises(ValueError, match="sets both base_id"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[
+                    RegroupGroup(
+                        columns=["c0", "c1"],
+                        retain=g0,
+                        base_id=1,
+                        clear_base=True,
+                    )
+                ],
+            )
+        )
+    with pytest.raises(ValueError, match="sets clear_base without retain"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[
+                    RegroupGroup(columns=["c0", "c1"], clear_base=True),
+                ],
+            )
+        )
+    # Bad request shapes are rejected at the API boundary.
+    with pytest.raises(TypeError, match="groups"):
+        dataset.regroup_column_groups({"source_groups": [g0], "groups": "bad"})
+    with pytest.raises(ValueError, match="unknown field"):
+        dataset.regroup_column_groups(
+            {
+                "source_groups": [g0],
+                "groups": [{"columns": ["c0", "c1"], "colour": "red"}],
+            }
+        )
+    with pytest.raises(ValueError, match="at least one source group"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[], groups=[RegroupGroup(columns=["c0"])]
+            )
+        )
+    # Rejected plans publish nothing.
+    assert dataset.version == before
+    assert dataset.to_table() == table
+
+
+def test_regroup_refuses_to_change_index_ownership(tmp_path):
+    _require_unstable_column_groups()
+    base1 = tmp_path / "base1"
+    base1.mkdir()
+    uri = str(tmp_path / "regroup_index.lance")
+    table = pa.table({f"c{i}": list(range(8)) for i in range(4)})
+    dataset = lance.write_dataset(
+        table,
+        uri,
+        column_groups=2,
+        max_rows_per_file=4,
+        initial_bases=[DatasetBasePath(str(base1), name="base1", id=1)],
+    )
+    initial = dataset.list_column_groups()
+    g0 = next(g["group_id"] for g in initial if g["field_names"] == ["c0", "c1"])
+    g1 = next(g["group_id"] for g in initial if g["field_names"] == ["c2", "c3"])
+    dataset.create_group_index(g0, "c0", "BTREE", name="c0_idx")
+
+    # Dropping the owning group is refused.
+    with pytest.raises(ValueError, match="drops the group"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0, g1],
+                groups=[
+                    RegroupGroup(
+                        columns=["c0", "c1", "c2", "c3"], retain=g1, clear_base=True
+                    )
+                ],
+            )
+        )
+    # Moving an index dependency column to another result group is refused.
+    with pytest.raises(ValueError, match="would change owner or coverage"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[
+                    RegroupGroup(columns=["c1"], retain=g0),
+                    RegroupGroup(columns=["c0"]),
+                ],
+            )
+        )
+    # Changing the owning group's base is not part of an explicit regroup.
+    with pytest.raises(ValueError, match="relocating group-owned indices"):
+        dataset.regroup_column_groups(
+            RegroupColumnGroupsRequest(
+                source_groups=[g0],
+                groups=[
+                    RegroupGroup(columns=["c0", "c1"], retain=g0, base_id=1),
+                ],
+            )
+        )
+    # Keeping the owner and its dependency columns while splitting off an
+    # unrelated column is allowed.
+    metrics = dataset.regroup_column_groups(
+        RegroupColumnGroupsRequest(
+            source_groups=[g0],
+            groups=[
+                RegroupGroup(columns=["c0"], retain=g0),
+                RegroupGroup(columns=["c1"]),
+            ],
+        )
+    )
+    assert metrics is not None
+    owner = next(
+        group for group in dataset.list_column_groups() if group["group_id"] == g0
+    )
+    assert owner["field_names"] == ["c0"]
+    descriptions = {desc.name: desc for desc in dataset.describe_indices()}
+    assert descriptions["c0_idx"].segments[0].column_group_id == g0
+    assert dataset.to_table() == table
+
+
+def test_index_artifacts_and_diff_json(tmp_path):
+    _require_unstable_column_groups()
+    base1 = tmp_path / "base1"
+    base2 = tmp_path / "base2"
+    base1.mkdir()
+    base2.mkdir()
+    uri = str(tmp_path / "artifacts.lance")
+    table = pa.table({"id": list(range(8)), "label": list(range(8))})
+    dataset = lance.write_dataset(
+        table,
+        uri,
+        column_group_specs=[
+            CreateColumnGroupSpec(columns=["id"], name="ids", version="v1"),
+            CreateColumnGroupSpec(
+                columns=["label"], name="labels", version="v1", base_id=1
+            ),
+        ],
+        initial_bases=[
+            DatasetBasePath(str(base1), name="base1", id=1),
+            DatasetBasePath(str(base2), name="base2", id=2),
+        ],
+        max_rows_per_file=4,
+    )
+    start = dataset.version
+    labels_id = next(
+        group["group_id"]
+        for group in dataset.list_column_groups()
+        if group["name"] == "labels"
+    )
+    dataset.create_group_index(labels_id, "label", "BTREE", name="label_idx")
+    created = dataset.version
+    assert created == start + 1
+
+    artifacts = dataset.index_artifacts()
+    assert artifacts["schema_version"] == 1
+    assert artifacts["dataset"]["version"] == created
+    assert artifacts["dataset"]["layout"] == "LB"
+    assert [group["name"] for group in artifacts["groups"]] == ["ids", "labels"]
+    assert artifacts["groups"][1]["index_names"] == ["label_idx"]
+    logical = {entry["name"]: entry for entry in artifacts["logical_indices"]}
+    assert logical["label_idx"]["column_group_id"] == labels_id
+    assert logical["label_idx"]["base_id"] == 1
+    assert logical["label_idx"]["content_digest"]
+    segment = logical["label_idx"]["segments"][0]
+    assert segment["files"] and segment["files"][0]["digest"]
+    assert artifacts["warnings"] == []
+
+    # Read-only: listing a version never commits or advances the dataset.
+    assert dataset.index_artifacts(version=created)["dataset"]["version"] == created
+    assert dataset.version == created
+    history = dataset.index_artifacts(version=start)
+    assert history["logical_indices"] == []
+
+    # Diff: a new index is "added"; equal and reversed versions are supported.
+    added_diff = dataset.index_artifact_diff(start, created)
+    assert added_diff["schema_version"] == 1
+    assert added_diff["from_available"] is True
+    assert [entry["name"] for entry in added_diff["added"]] == ["label_idx"]
+    assert added_diff["changed"] == []
+    assert added_diff["added"][0]["column_group_id"] == labels_id
+    assert dataset.index_artifact_diff(created, created)["added"] == []
+    assert [
+        entry["name"]
+        for entry in dataset.index_artifact_diff(created, start)["removed"]
+    ] == ["label_idx"]
+
+    # Relocation keeps UUID and digest and is classified as a relocation with a
+    # prewarm suggestion.
+    dataset.move_index_to_base("label_idx", 2)
+    moved = dataset.version
+    diff = dataset.index_artifact_diff(created, moved)
+    assert diff["added"] == []
+    assert diff["removed"] == []
+    [change] = diff["changed"]
+    assert change["uuid"] == segment["uuid"]
+    assert change["change_kind"] == "relocation"
+    assert change["suggested_action"] == "prewarm"
+    assert change["old"]["base_id"] == 1
+    assert change["new"]["base_id"] == 2
+    assert change["old_content_digest"] == change["new_content_digest"]
+
+    # Q4 intermediate: move the index back so it is co-located with the group,
+    # then move the group. The version between the data commit and the index
+    # relocation commit is flagged q4_intermediate in the diff.
+    dataset.move_index_to_base("label_idx", 1)
+    q4_before = dataset.version
+    dataset.move_column_group("labels", "v1", 2)
+    q4_after = dataset.version
+    assert q4_after == q4_before + 2
+    q4_diff = dataset.index_artifact_diff(q4_before, q4_before + 1)
+    assert "q4_intermediate" in {w["code"] for w in q4_diff["warnings"]}
+    settled = dataset.index_artifact_diff(q4_before, q4_after)
+    assert "q4_intermediate" not in {w["code"] for w in settled["warnings"]}
+    final = dataset.index_artifacts()
+    final_segment = {entry["name"]: entry for entry in final["logical_indices"]}[
+        "label_idx"
+    ]["segments"][0]
+    assert final_segment["base_id"] == 2
+    assert final_segment["uuid"] == segment["uuid"]
+    assert final_segment["content_digest"] == segment["content_digest"]
+
+
+def test_index_artifacts_legacy_layout(tmp_path):
+    uri = str(tmp_path / "artifacts_plain.lance")
+    table = pa.table({"a": list(range(8))})
+    dataset = lance.write_dataset(table, uri)
+    dataset.create_scalar_index("a", "BTREE", name="a_idx")
+    artifacts = dataset.index_artifacts()
+    assert artifacts["schema_version"] == 1
+    assert artifacts["dataset"]["layout"] == "L0"
+    assert artifacts["groups"] == []
+    assert artifacts["ungrouped_field_ids"] is None
+    assert "legacy_L0" in {warning["code"] for warning in artifacts["warnings"]}
+    assert {entry["name"] for entry in artifacts["logical_indices"]} == {"a_idx"}
+    diff = dataset.index_artifact_diff(1, 2)
+    assert [entry["name"] for entry in diff["added"]] == ["a_idx"]
+    assert "legacy_L0" in {warning["code"] for warning in diff["warnings"]}
 
 
 MB_E15_BUCKET_A = [

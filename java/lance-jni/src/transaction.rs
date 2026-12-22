@@ -17,7 +17,7 @@ use arrow_schema::ffi::FFI_ArrowSchema;
 use chrono::DateTime;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen};
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jbyte, jint, jlong};
 use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
@@ -141,13 +141,25 @@ impl IntoJava for &IndexFile {
             )?,
             None => JObject::null(),
         };
+        let digest = match &self.digest {
+            Some(digest) => {
+                let jbytes: &[jbyte] = unsafe {
+                    std::slice::from_raw_parts(digest.as_ptr() as *const jbyte, digest.len())
+                };
+                let byte_array = env.new_byte_array(digest.len() as i32)?;
+                env.set_byte_array_region(&byte_array, 0, jbytes)?;
+                byte_array.into()
+            }
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             "org/lance/index/IndexFile",
-            "(Ljava/lang/String;JLjava/lang/Long;)V",
+            "(Ljava/lang/String;JLjava/lang/Long;[B)V",
             &[
                 JValue::Object(&path),
                 JValue::Long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?),
                 JValue::Object(&metadata_size),
+                JValue::Object(&digest),
             ],
         )?)
     }
@@ -167,6 +179,10 @@ impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
                     )
                 })
             })?;
+        let digest = env.get_optional_from_method(self, "getDigest", |env, value| {
+            let byte_array: JByteArray = value.into();
+            Ok(env.convert_byte_array(&byte_array)?)
+        })?;
         Ok(IndexFile {
             path: env.get_string_from_method(self, "getPath")?,
             size_bytes: nonnegative_jlong_to_u64(
@@ -174,6 +190,7 @@ impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
                 env.call_method(self, "getSizeBytes", "()J", &[])?.j()?,
             )?,
             file_metadata_size_bytes,
+            digest,
         })
     }
 }
@@ -719,6 +736,15 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
                 })
             })?;
         let base_id = env.get_optional_u32_from_method(self, "baseId")?;
+        let column_group_id =
+            env.get_optional_from_method(self, "columnGroupId", |env, value| {
+                env.get_u32_bits_from_method(&value, "intValue")
+            })?;
+        let content_digest =
+            env.get_optional_from_method(self, "contentDigest", |env, value| {
+                let byte_array: JByteArray = value.into();
+                Ok(env.convert_byte_array(&byte_array)?)
+            })?;
         let files: Option<Vec<IndexFile>> =
             env.get_optional_from_method(self, "getFiles", |env, files| {
                 crate::traits::import_vec_to_rust(env, &files, |env, file| file.extract_object(env))
@@ -765,6 +791,8 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             created_at,
             base_id,
             files,
+            column_group_id,
+            content_digest,
             clustering_id: env
                 .get_optional_u64_from_method(self, "clusteringId")?
                 .map(|id| {

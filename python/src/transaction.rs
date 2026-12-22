@@ -49,10 +49,17 @@ impl FromPyObject<'_, '_> for PyLance<IndexFile> {
             },
             Err(_) => None,
         };
+        // Tolerate objects predating the content digest: absent means the file
+        // carries no digest (legacy or imported content).
+        let digest: Option<Vec<u8>> = match ob.getattr("digest") {
+            Ok(value) => value.extract::<Option<Vec<u8>>>()?,
+            Err(_) => None,
+        };
         Ok(Self(IndexFile {
             path,
             size_bytes,
             file_metadata_size_bytes,
+            digest,
         }))
     }
 }
@@ -78,6 +85,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexFile> {
             self.0.path.clone(),
             self.0.size_bytes,
             file_metadata_size_bytes,
+            self.0.digest.clone(),
         ))
     }
 }
@@ -149,6 +157,15 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             Ok(value) => value.extract()?,
             Err(_) => 0,
         };
+        // Tolerate objects predating explicit ownership and content digests.
+        let column_group_id: Option<u32> = match ob.getattr("column_group_id") {
+            Ok(value) => value.extract::<Option<u32>>()?,
+            Err(_) => None,
+        };
+        let content_digest: Option<Vec<u8>> = match ob.getattr("content_digest") {
+            Ok(value) => value.extract::<Option<Vec<u8>>>()?,
+            Err(_) => None,
+        };
 
         Ok(Self(IndexMetadata {
             uuid: Uuid::parse_str(&uuid).map_err(|e| PyValueError::new_err(e.to_string()))?,
@@ -162,6 +179,8 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             created_at,
             base_id,
             files,
+            column_group_id,
+            content_digest,
             clustering_id,
             metadata,
             local_fragment_aliases,
@@ -214,6 +233,8 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
             self.0.local_fragment_aliases.clone(),
         )?;
         kwargs.set_item(intern!(py, "minor_version"), self.0.minor_version)?;
+        kwargs.set_item(intern!(py, "column_group_id"), self.0.column_group_id)?;
+        kwargs.set_item(intern!(py, "content_digest"), self.0.content_digest.clone())?;
         cls.call(
             (
                 uuid,

@@ -129,6 +129,7 @@ pub fn extract_write_params(
     file_write_options: &JObject,                // FileWriteOptions
     column_groups: Option<&JObject>,             // Optional<String>
     regroup_column_groups: Option<&JObject>,     // Optional<Boolean>
+    column_group_specs: Option<&JObject>,        // Optional<List<CreateColumnGroupSpec>>
 ) -> Result<WriteParams> {
     let mut write_params = WriteParams::default();
 
@@ -191,6 +192,15 @@ pub fn extract_write_params(
         && let Some(value) = env.get_boolean_opt(regroup_column_groups)?
     {
         write_params.regroup_column_groups = value;
+    }
+    if let Some(column_group_specs) = column_group_specs {
+        write_params.column_group_specs = env
+            .get_optional(column_group_specs, |env, list_obj| {
+                crate::blocking_dataset::column_groups::create_column_group_specs_from_java(
+                    env, &list_obj,
+                )
+            })?
+            .unwrap_or_default();
     }
     write_params.file_writer_options = extract_file_writer_options(env, file_write_options)?;
 
