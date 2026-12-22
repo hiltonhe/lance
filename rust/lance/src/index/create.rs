@@ -45,6 +45,7 @@ use lance_table::format::{
     IndexFile, IndexMetadata, content_digest_of, digest_index_files, file_digest,
     list_index_files_with_sizes,
 };
+use lance_table_runtime::commit::BaseArtifactPath;
 use object_store::path::Path;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -369,12 +370,7 @@ impl<'a> IndexSegmentBuilder<'a> {
         }
         .await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
         }
         let (segment, observed) = result?;
         observed.finish();
@@ -446,6 +442,73 @@ pub(crate) async fn complete_index_metadata_digests(
     digest_index_files(store.as_ref(), &dir, files).await?;
     metadata.content_digest = Some(content_digest_of(files)?);
     Ok(())
+}
+
+/// Record the directory a server-generated index UUID will be written into so a
+/// returned build error can remove exactly that directory.
+///
+/// A base-local build (`index_write_target`) writes through a registered base's
+/// object store, so its minted directory is recorded with that base. Root
+/// builds keep the legacy root-only record. Caller-supplied UUIDs are never
+/// recorded: their directory may hold files written outside this call or be
+/// reused by a caller retry.
+fn record_minted_index_dir(dataset: &Dataset, artifacts: &mut CommitArtifacts, index_id: Uuid) {
+    let dir = dataset.new_index_dir(index_id);
+    match dataset.index_write_target.as_ref() {
+        Some((base_id, _, _)) => {
+            artifacts.push_minted_index_dir_on_base(BaseArtifactPath::on_base(*base_id, dir))
+        }
+        None => artifacts.push_minted_index_dir(dir),
+    }
+}
+
+/// Best-effort removal of index directories an aborted build created, resolving
+/// each directory through the store of the base that holds it.
+///
+/// A base-local build must not be reclaimed through the root store: the
+/// directory does not exist there, and a same-key object on another base must
+/// never be touched. A base whose store binding cannot be resolved is left for
+/// the per-base GC instead of being deleted through the wrong store. Callers
+/// must only invoke this after the build returned an error; a dropped build
+/// future deliberately leaves its partial directory for GC.
+async fn reclaim_index_build_artifacts(dataset: &Dataset, artifacts: CommitArtifacts) {
+    if artifacts.is_empty() {
+        return;
+    }
+    let mut targets: HashMap<u32, (Arc<ObjectStore>, Path)> = HashMap::new();
+    for artifact in &artifacts.base_minted_index_dirs {
+        let Some(base_id) = artifact.base_id else {
+            continue;
+        };
+        if targets.contains_key(&base_id) {
+            continue;
+        }
+        let resolved = async {
+            let store = dataset.object_store(Some(base_id)).await?;
+            let dir = dataset.index_dir_for_base(Some(base_id))?;
+            Ok::<_, Error>((store, dir))
+        }
+        .await;
+        match resolved {
+            Ok(target) => {
+                targets.insert(base_id, target);
+            }
+            Err(error) => {
+                warn!(
+                    base_id,
+                    %error,
+                    "cannot resolve base store to reclaim index build artifacts; leaving them for per-base GC"
+                );
+            }
+        }
+    }
+    artifacts
+        .reclaim_with_base_targets(
+            &dataset.table_state.object_store,
+            &dataset.table_state.base,
+            &targets,
+        )
+        .await;
 }
 
 fn execute_segment<'a>(
@@ -567,7 +630,7 @@ fn execute_segment<'a>(
                     )));
                 }
             }
-            artifacts.push_minted_index_dir(index_dir.clone());
+            record_minted_index_dir(dataset, artifacts, index_id);
         } else if dataset
             .table_state
             .object_store
@@ -1064,12 +1127,7 @@ impl<'a> CreateIndexBuilder<'a> {
         }
         .await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
         }
         if let Some(previous) = previous_target {
             self.dataset.index_write_target = previous;
@@ -1198,12 +1256,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
         }
         if let Some(previous) = previous_target {
             self.dataset.index_write_target = previous;
@@ -1408,7 +1461,7 @@ impl<'a> CreateIndexBuilder<'a> {
             } else {
                 Uuid::new_v4()
             };
-            artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
+            record_minted_index_dir(self.dataset, artifacts, segment_uuid);
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1501,7 +1554,7 @@ impl<'a> CreateIndexBuilder<'a> {
             } else {
                 Uuid::new_v4()
             };
-            artifacts.push_minted_index_dir(self.dataset.new_index_dir(segment_uuid));
+            record_minted_index_dir(self.dataset, artifacts, segment_uuid);
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -2219,7 +2272,10 @@ mod tests {
     mod standalone_segment;
 
     use super::*;
-    use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
+    use crate::dataset::{
+        ColumnAlteration, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
+        NewColumnTransform, WriteMode, WriteParams,
+    };
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
     use crate::utils::test::{
@@ -2249,6 +2305,7 @@ mod tests {
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
     use lance_io::object_store::WrappingObjectStore;
     use lance_linalg::distance::{DistanceType, MetricType};
+    use lance_table::format::BasePath;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::{
@@ -7406,6 +7463,382 @@ mod tests {
             .await
             .unwrap();
         assert!(index_dir_has_objects(store.as_ref(), &dir).await.unwrap());
+    }
+
+    /// Immediate UUID-named subdirectories of `dir`, i.e. one entry per
+    /// index directory stored directly under a data-only base or `_indices`.
+    fn uuid_dirs(dir: &std::path::Path) -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        (entry.path().is_dir() && Uuid::parse_str(&name).is_ok()).then_some(name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A grouped (B layout) table whose `text`/`id`/`value` columns live in root
+    /// groups and whose `base_text` column is a copy of `text` owned by group 1
+    /// on the registered data-only base 1.
+    async fn grouped_dataset_with_base_text(uri: &str, base_uri: &str) -> (Dataset, u32) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("value", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                column_groups: ColumnGroupMode::Fixed(1),
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let base = BasePath::new(0, format!("file://{base_uri}"), None, false);
+        let mut dataset = Arc::new(dataset).add_bases(vec![base], None).await.unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(vec![("base_text".into(), "text".into())]),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "base_group".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["base_text".to_string()],
+                    base_id: Some(base_id),
+                },
+            )
+            .await
+            .unwrap();
+        (dataset, base_id)
+    }
+
+    /// A failed base-local BTree build (`CreateIndexBuilder::base_id`, the same
+    /// route `create_index_on_base` pins) reclaims the directory it minted on
+    /// the base, leaves pre-existing base and root directories alone, and a
+    /// retry commits normally.
+    #[tokio::test]
+    async fn test_failed_base_local_builder_reclaims_only_its_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (mut dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let base_group = dataset
+            .manifest
+            .column_groups
+            .iter()
+            .find(|definition| definition.base_id == Some(base_id))
+            .expect("fixture must own a group on the base")
+            .group_id;
+
+        // Pre-existing objects that a failed build must never touch: a sibling
+        // file on the base, an existing UUID directory on the base (another
+        // attempt), and an existing root index directory.
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let existing_base_uuid = Uuid::new_v4();
+        let existing_base_dir = base_path.join(existing_base_uuid.to_string());
+        std::fs::create_dir_all(&existing_base_dir).unwrap();
+        std::fs::write(existing_base_dir.join("index.idx"), b"keep").unwrap();
+        let existing_root_uuid = Uuid::new_v4();
+        let root_dir = std::path::Path::new(uri).join("_indices");
+        std::fs::create_dir_all(root_dir.join(existing_root_uuid.to_string())).unwrap();
+        std::fs::write(
+            root_dir.join(existing_root_uuid.to_string()).join("index.idx"),
+            b"keep",
+        )
+        .unwrap();
+        let base_before = uuid_dirs(base_path);
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(&["base_text"], IndexType::BTree, &ScalarIndexParams::default())
+            .base_id(Some(base_id))
+            .name("base_text_idx".into())
+            .progress(progress)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            base_before,
+            "the failed base-local build must reclaim its minted base directory"
+        );
+        assert_eq!(
+            index_dir_names(&dataset).await,
+            root_before,
+            "root index directories must be untouched by a base-local failure"
+        );
+        assert!(base_sentinel.exists());
+        assert!(existing_base_dir.join("index.idx").exists());
+        assert!(root_dir.join(existing_root_uuid.to_string()).exists());
+
+        // A retry lands the index on the group's base, owned by the group.
+        let index = dataset
+            .create_index_builder(&["base_text"], IndexType::BTree, &ScalarIndexParams::default())
+            .base_id(Some(base_id))
+            .name("base_text_idx".into())
+            .await
+            .unwrap();
+        assert_eq!(index.base_id, Some(base_id));
+        assert_eq!(index.column_group_id, Some(base_group));
+        let owned_dir = base_path.join(index.uuid.to_string());
+        assert!(owned_dir.is_dir(), "the committed index files live on the base");
+        assert!(uuid_dirs(base_path).contains(&index.uuid.to_string()));
+    }
+
+    /// A failed `execute_uncommitted` build pinned to a base reclaims its
+    /// minted base directory and never touches the root store.
+    #[tokio::test]
+    async fn test_failed_base_local_execute_uncommitted_reclaims_base_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+        let base_registration = BasePath::new(0, format!("file://{}", base.as_str()), None, false);
+        let mut dataset = Arc::new(dataset)
+            .add_bases(vec![base_registration], None)
+            .await
+            .unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let params = ScalarIndexParams::default();
+        let mut builder = dataset
+            .create_index_builder(&["id"], IndexType::BTree, &params)
+            .base_id(Some(base_id))
+            .name("id_idx".into())
+            .progress(progress);
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected failure after index write"),
+            "{error}"
+        );
+        assert!(
+            uuid_dirs(base_path).is_empty(),
+            "the failed uncommitted base-local build must reclaim its minted base directory"
+        );
+        assert!(base_sentinel.exists());
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    /// `IndexSegmentBuilder` pinned to a base (as a remap/merge caller would
+    /// set it up) reclaims its minted directory on the base when the build
+    /// fails after writing files.
+    #[tokio::test]
+    async fn test_failed_base_local_index_segment_builder_reclaims_base_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+        let base_registration = BasePath::new(0, format!("file://{}", base.as_str()), None, false);
+        let mut dataset = Arc::new(dataset)
+            .add_bases(vec![base_registration], None)
+            .await
+            .unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        let store = dataset.object_store(Some(base_id)).await.unwrap();
+        let dir = dataset.index_dir_for_base(Some(base_id)).unwrap();
+        dataset.index_write_target = Some((base_id, store, dir));
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let error = IndexSegmentBuilder::new(
+            &dataset,
+            &["id"],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name_hint("id_idx".into())
+        .progress(progress)
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected failure after index write"),
+            "{error}"
+        );
+        assert!(
+            uuid_dirs(base_path).is_empty(),
+            "the failed base-local segment build must reclaim its minted base directory"
+        );
+        assert!(base_sentinel.exists());
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+    }
+
+    /// A multi-segment FM build on a base reclaims every segment directory it
+    /// minted before the failing segment, and leaves the base's existing
+    /// directories alone.
+    ///
+    /// Only the build-error reclaim is asserted here: committing a
+    /// multi-segment FM index on the column-group layout currently fails in
+    /// `build_index_metadata_from_segments` (it lists files from the dataset
+    /// root and leaves `content_digest` unset), which is a pre-existing gap
+    /// outside this build-error cleanup.
+    #[tokio::test]
+    async fn test_failed_base_local_multi_segment_fmindex_reclaims_segment_directories() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (mut dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let existing_base_uuid = Uuid::new_v4();
+        let existing_base_dir = base_path.join(existing_base_uuid.to_string());
+        std::fs::create_dir_all(&existing_base_dir).unwrap();
+        std::fs::write(existing_base_dir.join("index.idx"), b"keep").unwrap();
+        let base_before = uuid_dirs(base_path);
+        let root_before = index_dir_names(&dataset).await;
+
+        let params = ScalarIndexParams::new("fm".into())
+            .with_params(&serde_json::json!({"num_segments": 2}));
+        let progress = Arc::new(FailAfterStage {
+            stage: "build_fmindex_partitions",
+            skip: 1,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(&["base_text"], IndexType::Fm, &params)
+            .base_id(Some(base_id))
+            .name("base_text_fm".into())
+            .progress(progress.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(
+            progress.completed.load(Ordering::SeqCst),
+            2,
+            "the first segment dir must have been written before the second failed"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            base_before,
+            "the failed multi-segment build must reclaim every segment directory it minted"
+        );
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+        assert!(existing_base_dir.join("index.idx").exists());
+        assert!(
+            dataset.load_indices().await.unwrap().is_empty(),
+            "the failed build must not commit any index"
+        );
+    }
+
+    /// A base-local CreateIndex that loses a concurrent commit race reclaims
+    /// the base directory it minted, while the winner's directory on the same
+    /// base survives.
+    #[tokio::test]
+    async fn test_concurrent_base_local_create_index_reclaims_loser_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let read_version = dataset.manifest.version;
+        let mut winner = dataset.checkout_version(read_version).await.unwrap();
+        let mut loser = dataset.checkout_version(read_version).await.unwrap();
+
+        let params = ScalarIndexParams::default();
+        let first = winner
+            .create_index_on_base(
+                &["base_text"],
+                IndexType::BTree,
+                Some("base_text_idx".into()),
+                &params,
+                false,
+                base_id,
+            )
+            .await
+            .unwrap();
+        let dirs_before = uuid_dirs(base_path);
+        assert_eq!(dirs_before.len(), 1);
+        assert!(dirs_before.contains(&first.uuid.to_string()));
+
+        let second = loser
+            .create_index_on_base(
+                &["base_text"],
+                IndexType::BTree,
+                Some("base_text_idx".into()),
+                &params,
+                false,
+                base_id,
+            )
+            .await;
+        assert!(
+            matches!(second, Err(Error::RetryableCommitConflict { .. })),
+            "second concurrent base-local create_index should be retryable, got {second:?}"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            dirs_before,
+            "the rejected base-local CreateIndex must reclaim its minted directory and keep the winner's"
+        );
+        let committed = winner
+            .load_indices_by_name("base_text_idx")
+            .await
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].uuid, first.uuid);
+        assert_eq!(committed[0].base_id, Some(base_id));
     }
 
     #[tokio::test]

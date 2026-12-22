@@ -1245,7 +1245,8 @@ impl<'a> CommitBuilder<'a> {
                     &self.commit_config,
                     manifest_naming_scheme,
                 )
-                .with_retry_timeout(self.retry_timeout);
+                .with_retry_timeout(self.retry_timeout)
+                .with_reclaim_on_loss(self.reclaim_on_loss);
                 options.publication = Some(publication);
                 commit_detached_transaction(
                     dataset,

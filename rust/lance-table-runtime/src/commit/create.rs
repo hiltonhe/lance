@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -12,7 +12,7 @@ use lance_table::feature_flags::{
     CoveringContract, FLAG_STABLE_ROW_IDS, FLAG_TABLE_UUID, ensure_can_write_manifest,
 };
 use lance_table::format::{
-    IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
+    BasePath, IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
@@ -32,6 +32,7 @@ use crate::{Table, TableSession};
 
 use super::CommitHooks;
 use super::ManifestPublication;
+use super::artifacts::BaseArtifactPath;
 use super::migration::fix_schema;
 use super::publish::{
     CommitOutcome, cleanup_spilled_clone_files, cleanup_transaction_file, verify_commit_outcome,
@@ -516,6 +517,9 @@ pub(super) async fn commit_new_dataset_with_publication(
     }
     let mut submitted = false;
     let mut initial_publication = InitialManifestPublication::Unverified;
+    // Content-addressed group objects this attempt created; reclaimed only when
+    // publication is confirmed not to have landed.
+    let mut written_group_objects: Vec<BaseArtifactPath> = Vec::new();
     let result = write_manifest_file_for_transaction(
         || {
             let mut storage =
@@ -549,6 +553,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         may_change_schema,
         Some(metadata_cache),
         hooks,
+        Some(&mut written_group_objects),
     )
     .await;
 
@@ -599,6 +604,18 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             cleanup_transaction_file(object_store, base_path, &transaction_file).await;
             cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            reclaim_group_objects_after_failed_publish(
+                &verify_storage,
+                object_store,
+                base_path,
+                commit_handler.as_ref(),
+                session.as_ref(),
+                &manifest.base_paths,
+                Some(manifest.version),
+                manifest_naming_scheme,
+                &written_group_objects,
+            )
+            .await;
             Err(error.into())
         }
         Err(CommitError::CommitConflict) => {
@@ -666,6 +683,18 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             cleanup_transaction_file(object_store, base_path, &transaction_file).await;
             cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            reclaim_group_objects_after_failed_publish(
+                &verify_storage,
+                object_store,
+                base_path,
+                commit_handler.as_ref(),
+                session.as_ref(),
+                &manifest.base_paths,
+                Some(manifest.version),
+                manifest_naming_scheme,
+                &written_group_objects,
+            )
+            .await;
             Err(Error::dataset_already_exists(base_path.to_string()))
         }
         Err(CommitError::OtherError(err)) => {
@@ -719,6 +748,18 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             cleanup_transaction_file(object_store, base_path, &transaction_file).await;
             cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            reclaim_group_objects_after_failed_publish(
+                &verify_storage,
+                object_store,
+                base_path,
+                commit_handler.as_ref(),
+                session.as_ref(),
+                &manifest.base_paths,
+                Some(manifest.version),
+                manifest_naming_scheme,
+                &written_group_objects,
+            )
+            .await;
             Err(err)
         }
     }
@@ -749,4 +790,169 @@ async fn record_new_dataset_commit(
         .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
         .await;
     session.record_cached_manifest_version(uri, location.version);
+}
+
+/// Reclaim content-addressed column-group objects a failed publication created.
+///
+/// The destination's visible manifest is authoritative: a concurrent writer may
+/// have won the race with a manifest that names the same content-addressed
+/// object, so an object referenced there is kept. When the visible state cannot
+/// be established, every candidate is kept for the per-base GC. Candidates are
+/// deleted through the store of the base they were written to, never through the
+/// root store for a base-local object.
+///
+/// A new-dataset create has no manifest when it fails before publication, so a
+/// missing latest manifest is only conclusive after probing the attempted
+/// version (`attempted_version`); an existing dataset (a detached commit) must
+/// already have a visible manifest, so a missing one keeps every candidate.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reclaim_group_objects_after_failed_publish(
+    storage: &crate::TableStorage,
+    object_store: &ObjectStore,
+    base_path: &Path,
+    commit_handler: &dyn CommitHandler,
+    session: &TableSession,
+    attempted_base_paths: &HashMap<u32, BasePath>,
+    attempted_version: Option<u64>,
+    naming_scheme: ManifestNamingScheme,
+    candidates: &[BaseArtifactPath],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    // Resolve the reference set from the manifest that is actually visible.
+    let mut referenced: HashSet<(Option<u32>, String)> = HashSet::new();
+    let mut visible_base_paths: Option<HashMap<u32, BasePath>> = None;
+    let mut keep_all = false;
+    match commit_handler
+        .resolve_latest_location(base_path, object_store)
+        .await
+    {
+        Ok(location) => {
+            match Table::load_manifest_with_storage(storage, &location, session).await {
+                Ok(manifest) => {
+                    for reference in &manifest.column_manifests {
+                        let base_id = match manifest.group_base_id(reference.group_id) {
+                            Ok(base_id) => base_id,
+                            Err(error) => {
+                                log::warn!(
+                                    "Failed to resolve the base of retained column-group {} while \
+                                     reclaiming failed-publish artifacts; keeping every candidate \
+                                     for GC: {error}",
+                                    reference.group_id
+                                );
+                                keep_all = true;
+                                break;
+                            }
+                        };
+                        match storage.group_manifest_location(&manifest, reference).await {
+                            Ok((_, full_path)) => {
+                                referenced.insert((base_id, full_path.to_string()));
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "Failed to resolve retained column-group object for group {} \
+                                     while reclaiming failed-publish artifacts; keeping every \
+                                     candidate for GC: {error}",
+                                    reference.group_id
+                                );
+                                keep_all = true;
+                                break;
+                            }
+                        }
+                    }
+                    visible_base_paths = Some(manifest.base_paths.clone());
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to read the visible manifest while reclaiming failed-publish \
+                         artifacts; keeping every candidate for GC: {error}"
+                    );
+                    keep_all = true;
+                }
+            }
+        }
+        Err(error) if error.is_not_found() => {
+            // A new dataset has no manifest when creation fails before
+            // publication. Probe the attempted version too, because a handler
+            // may have written the version file without updating the latest
+            // pointer; a visible manifest must keep its references.
+            match attempted_version {
+                Some(version) => {
+                    match commit_handler
+                        .version_exists(base_path, version, &object_store.inner, naming_scheme)
+                        .await
+                    {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            log::warn!(
+                                "A manifest exists at version {version} while reclaiming \
+                                 failed-publish artifacts; keeping every candidate for GC"
+                            );
+                            keep_all = true;
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "Failed to probe version {version} while reclaiming failed-publish \
+                                 artifacts; keeping every candidate for GC: {error}"
+                            );
+                            keep_all = true;
+                        }
+                    }
+                }
+                None => {
+                    log::warn!(
+                        "The latest manifest is missing while reclaiming failed-publish \
+                         artifacts; keeping every candidate for GC"
+                    );
+                    keep_all = true;
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "Failed to resolve the latest manifest while reclaiming failed-publish \
+                 artifacts; keeping every candidate for GC: {error}"
+            );
+            keep_all = true;
+        }
+    }
+    if keep_all {
+        return;
+    }
+    for artifact in candidates {
+        if referenced.contains(&(artifact.base_id, artifact.path.to_string())) {
+            continue;
+        }
+        let store = match artifact.base_id {
+            None => Arc::new(object_store.clone()),
+            Some(base_id) => {
+                let base_paths = visible_base_paths
+                    .as_ref()
+                    .filter(|paths| paths.contains_key(&base_id))
+                    .unwrap_or(attempted_base_paths);
+                match storage.group_base_location(base_paths, base_id).await {
+                    Ok((store, _)) => store,
+                    Err(error) => {
+                        log::warn!(
+                            "Leaving column-group object '{}' on base {base_id} for per-base GC: \
+                             cannot resolve base store: {error}",
+                            artifact.path
+                        );
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Err(error) = store.delete(&artifact.path).await
+            && !error.is_not_found()
+        {
+            log::warn!(
+                "Failed to remove uncommitted column-group object '{}' on base {:?}; leaving \
+                 it for GC: {error}",
+                artifact.path,
+                artifact.base_id
+            );
+        }
+    }
 }

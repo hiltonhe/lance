@@ -439,6 +439,9 @@ pub async fn write_manifest_file(
 /// [`CommitHandler::commit_with_transaction_id`] whether or not `transaction`
 /// carries an inline copy.
 /// Sets `submitted` only after the manifest has passed local validation.
+/// Content-addressed column-group objects this attempt creates are recorded in
+/// `written_group_objects` so the caller can reclaim them when publication is
+/// confirmed not to have landed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction(
     storage: impl FnOnce() -> crate::TableStorage,
@@ -458,6 +461,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     may_change_schema: bool,
     group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
+    written_group_objects: Option<&mut Vec<BaseArtifactPath>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     Box::pin(publish_manifest(
         object_store,
@@ -476,7 +480,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         group_manifest_cache,
         hooks,
         None,
-        None,
+        written_group_objects,
     ))
     .await
 }

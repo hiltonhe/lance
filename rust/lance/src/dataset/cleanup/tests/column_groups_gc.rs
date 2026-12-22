@@ -719,3 +719,533 @@ async fn failed_publish_reclaims_only_the_group_objects_it_created() {
         "retry must write the new group objects: before={before_manifests:?} after={after_retry:?}"
     );
 }
+
+/// A grouped create that fails while writing its group objects reclaims the
+/// objects it created before publication, leaves no visible dataset behind, and
+/// a retry succeeds and writes them again.
+#[tokio::test]
+async fn failed_grouped_create_reclaims_group_objects_it_created() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let batch = grouped_batch();
+    let params = WriteParams {
+        column_groups: ColumnGroupMode::Fixed(1),
+        skip_auto_cleanup: true,
+        store_params: Some(fixture.os_params()),
+        commit_handler: Some(Arc::new(RenameCommitHandler)),
+        ..Default::default()
+    };
+    let dataset_root = StdPath::new(fixture.tmpdir.as_str()).join("my_db");
+    let manifests_dir = dataset_root.join("_column_manifests");
+
+    // Let the first group-object write succeed and fail the second, so the
+    // create has one object to reclaim before publication.
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = put_attempts.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_second_create_group_object_write",
+        Arc::new(move |operation, path| {
+            if operation.starts_with("put") && path.as_ref().contains("_column_manifests/") {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt >= 1 {
+                    return Err(Error::io("injected column-group object write failure"));
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(params.clone()),
+    )
+    .await
+    .expect_err("the injected group-object write failure must fail the create");
+    assert!(
+        error.to_string().contains("injected"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        put_attempts.load(Ordering::SeqCst) >= 2,
+        "the fixture must have attempted at least two group-object writes"
+    );
+    assert!(
+        files_under(&manifests_dir).is_empty(),
+        "the group object created by the failed create must be reclaimed: {:?}",
+        files_under(&manifests_dir)
+    );
+    assert!(
+        fixture.open().await.is_err(),
+        "a failed create must not leave a visible dataset behind"
+    );
+
+    // A retry after clearing the failure publishes normally and writes the
+    // group objects again.
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("fail_second_create_group_object_write");
+    let created = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.version_id(), 1);
+    assert_eq!(
+        created.scan().try_into_batch().await.unwrap().num_rows(),
+        3
+    );
+    assert!(
+        !files_under(&manifests_dir).is_empty(),
+        "the retry must write the group objects"
+    );
+}
+
+/// A detached commit that fails while writing group objects reclaims only the
+/// objects it created; the current version's objects survive, and a retry
+/// publishes a detached version that reads correctly.
+#[tokio::test]
+async fn failed_detached_commit_reclaims_only_group_objects_it_created() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let batch = grouped_batch();
+    let create_params = WriteParams {
+        column_groups: ColumnGroupMode::Fixed(1),
+        skip_auto_cleanup: true,
+        store_params: Some(fixture.os_params()),
+        commit_handler: Some(Arc::new(RenameCommitHandler)),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(create_params),
+    )
+    .await
+    .unwrap();
+    let dataset = Arc::new(*fixture.open().await.unwrap());
+    let dataset_root = StdPath::new(fixture.tmpdir.as_str()).join("my_db");
+    let manifests_dir = dataset_root.join("_column_manifests");
+    let before_manifests = files_under(&manifests_dir);
+    assert!(
+        before_manifests.len() >= 3,
+        "fixture must have group objects for the root groups: {before_manifests:?}"
+    );
+
+    let write_params = WriteParams {
+        mode: WriteMode::Append,
+        store_params: Some(fixture.os_params()),
+        commit_handler: Some(Arc::new(RenameCommitHandler)),
+        ..Default::default()
+    };
+    let transaction = InsertBuilder::new(dataset.clone())
+        .with_params(&write_params)
+        .execute_uncommitted(vec![batch.clone()])
+        .await
+        .unwrap();
+
+    // Fail the second group-object write of the detached publish so a partial
+    // publish has one newly created object to reclaim.
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = put_attempts.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_second_detached_group_object_write",
+        Arc::new(move |operation, path| {
+            if operation.starts_with("put") && path.as_ref().contains("_column_manifests/") {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt >= 1 {
+                    return Err(Error::io("injected detached column-group object write failure"));
+                }
+            }
+            Ok(())
+        }),
+    );
+    let error = CommitBuilder::new(dataset.clone())
+        .with_detached(true)
+        .with_experimental_composite_operations(true)
+        .execute(transaction)
+        .await
+        .expect_err("the injected detached group-object write failure must fail the commit");
+    assert!(
+        error.to_string().contains("injected"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        put_attempts.load(Ordering::SeqCst) >= 2,
+        "the fixture must have attempted at least two group-object writes"
+    );
+    assert_eq!(
+        files_under(&manifests_dir),
+        before_manifests,
+        "a failed detached publish must reclaim only the group object it created and keep \
+         every object the current version references"
+    );
+    assert!(
+        dataset.list_detached_manifests().await.unwrap().is_empty(),
+        "a failed detached commit must not leave a detached manifest"
+    );
+    assert_eq!(
+        dataset.scan().try_into_batch().await.unwrap().num_rows(),
+        3,
+        "the current version must stay readable"
+    );
+
+    // A retry after clearing the failure publishes a readable detached version.
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("fail_second_detached_group_object_write");
+    let transaction = InsertBuilder::new(dataset.clone())
+        .with_params(&write_params)
+        .execute_uncommitted(vec![batch.clone()])
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(dataset.clone())
+        .with_detached(true)
+        .with_experimental_composite_operations(true)
+        .execute(transaction)
+        .await
+        .unwrap();
+    assert!(
+        lance_table::format::is_detached_version(detached.version_id()),
+        "retry must publish a detached version"
+    );
+    assert_eq!(
+        detached.scan().try_into_batch().await.unwrap().num_rows(),
+        6
+    );
+    assert_eq!(dataset.version_id(), 1);
+    assert_eq!(dataset.list_detached_manifests().await.unwrap().len(), 1);
+}
+
+/// A grouped create whose group object lives on a data-only base reclaims the
+/// object it created through that base's store when publication fails, leaving
+/// pre-existing base objects and the root untouched; a retry succeeds.
+#[tokio::test]
+async fn failed_grouped_create_reclaims_base_group_object_on_its_own_base() {
+    use crate::dataset::CreateColumnGroupSpec;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let base = TempStrDir::default();
+    let base_uri = format!("file-object-store://{}", base.as_str());
+    let base_path = StdPath::new(base.as_str());
+    let base_manifests_dir = base_path.join("_column_manifests");
+    let base_sentinel = base_manifests_dir.join("zz/other-worker.keep");
+    std::fs::create_dir_all(base_sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&base_sentinel, b"keep").unwrap();
+
+    let batch = arrow_array::record_batch!(
+        ("col_0", Int32, [1, 2, 3]),
+        ("col_1", Int32, [10, 20, 30])
+    )
+    .unwrap();
+    let base_store_params = HashMap::from([(base_uri.clone(), fixture.os_params())]);
+    let params = WriteParams {
+        column_groups: ColumnGroupMode::Fixed(1),
+        column_group_specs: vec![
+            CreateColumnGroupSpec {
+                name: Some("on_base".into()),
+                version: Some("v1".into()),
+                columns: vec!["col_0".into()],
+                base_id: Some(1),
+            },
+            CreateColumnGroupSpec {
+                name: Some("at_root".into()),
+                version: Some("v1".into()),
+                columns: vec!["col_1".into()],
+                base_id: None,
+            },
+        ],
+        initial_bases: Some(vec![BasePath::new(1, base_uri, None, false)]),
+        base_store_params: Some(base_store_params.clone()),
+        skip_auto_cleanup: true,
+        store_params: Some(fixture.os_params()),
+        commit_handler: Some(Arc::new(RenameCommitHandler)),
+        ..Default::default()
+    };
+    let dataset_root = StdPath::new(fixture.tmpdir.as_str()).join("my_db");
+    let root_manifests_dir = dataset_root.join("_column_manifests");
+
+    // Fail the second group-object write: the first (base group) object has
+    // been written and must be reclaimed through the base store.
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = put_attempts.clone();
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_second_base_create_group_object_write",
+        Arc::new(move |operation, path| {
+            if operation.starts_with("put") && path.as_ref().contains("_column_manifests/") {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt >= 1 {
+                    return Err(Error::io("injected base column-group object write failure"));
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(params.clone()),
+    )
+    .await
+    .expect_err("the injected base group-object write failure must fail the create");
+    assert!(
+        error.to_string().contains("injected"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        put_attempts.load(Ordering::SeqCst) >= 2,
+        "the fixture must have attempted at least two group-object writes"
+    );
+    assert_eq!(
+        files_under(&base_manifests_dir),
+        BTreeSet::from(["zz/other-worker.keep".to_string()]),
+        "the base group object created by the failed create must be reclaimed through the base store"
+    );
+    assert!(
+        files_under(&root_manifests_dir).is_empty(),
+        "no root group object should be left by the failed create"
+    );
+    assert!(base_sentinel.exists());
+    assert!(
+        fixture.open().await.is_err(),
+        "a failed create must not leave a visible dataset behind"
+    );
+
+    // A retry succeeds and writes the base group object again.
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("fail_second_base_create_group_object_write");
+    let created = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fixture.dataset_path,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.version_id(), 1);
+    assert_eq!(
+        created.scan().try_into_batch().await.unwrap().num_rows(),
+        3
+    );
+    assert!(
+        created
+            .manifest()
+            .column_groups
+            .iter()
+            .any(|definition| definition.base_id == Some(1)),
+        "the retry must place a group on the data-only base"
+    );
+    assert!(
+        files_under(&base_manifests_dir)
+            .iter()
+            .any(|relative| relative != "zz/other-worker.keep"),
+        "the retry must write the base group object: {:?}",
+        files_under(&base_manifests_dir)
+    );
+}
+
+/// A detached CreateIndex commit that fails before publication reclaims the
+/// per-base index directory it minted when the caller opted in
+/// (`ReclaimOnLoss::MintedIndexDirs`), keeps unrelated directories, and leaves
+/// the directory when the caller did not opt in. A successful detached commit
+/// keeps it and the detached version reads the index.
+#[tokio::test]
+async fn detached_commit_reclaims_opted_in_base_index_directory() {
+    use crate::dataset::write::CommitArtifacts;
+
+    let root = TempStrDir::default();
+    let base = TempStrDir::default();
+    let uri = root.as_str();
+    let base_path = StdPath::new(base.as_str());
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri,
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    let dataset = Arc::new(
+        Arc::new(dataset)
+            .add_bases(
+                vec![BasePath::new(0, format!("file://{}", base.as_str()), None, false)],
+                None,
+            )
+            .await
+            .unwrap(),
+    );
+    let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+    let base_v2 = (*dataset).clone();
+
+    // An unrelated base directory and the (empty) root index namespace must
+    // survive both reclaim and a successful commit.
+    let unrelated = base_path.join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::write(unrelated.join("keep"), b"keep").unwrap();
+    let root_indices = StdPath::new(uri).join("_indices");
+
+    // Build a base-local index from the current version, then advance the
+    // dataset with an overwrite that removes the indexed fragment. The detached
+    // CreateIndex can no longer verify its coverage and fails before publish.
+    let mut builder_ds = base_v2.clone();
+    let index = builder_ds
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .base_id(Some(base_id))
+        .name("id_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let index_dir = base_path.join(index.uuid.to_string());
+    assert!(index_dir.is_dir(), "the build must mint a base-local directory");
+    let replacement = arrow_array::record_batch!(("id", Int32, [5, 6])).unwrap();
+    let latest = Dataset::write(
+        RecordBatchIterator::new([Ok(replacement.clone())], replacement.schema()),
+        uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(latest.version_id() > base_v2.version_id());
+
+    let transaction = Transaction::new(
+        base_v2.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![index.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let expected_error = CommitBuilder::new(Arc::new(base_v2.clone()))
+        .with_detached(true)
+        .with_artifacts(CommitArtifacts::new().with_reclaim_minted_index_dirs(true))
+        .execute(transaction)
+        .await
+        .expect_err("stale coverage must fail the detached CreateIndex");
+    assert!(
+        expected_error
+            .to_string()
+            .contains("cannot publish unverified coverage"),
+        "unexpected error: {expected_error:?}"
+    );
+    assert!(
+        !index_dir.exists(),
+        "an opted-in detached commit loss must reclaim its minted base index directory"
+    );
+    assert!(unrelated.join("keep").exists());
+    assert!(!root_indices.exists() || files_under(&root_indices).is_empty());
+
+    // Without the opt-in, a failed detached commit leaves the minted directory
+    // for dataset GC (it may be a caller-named directory or retried).
+    let mut builder_ds = base_v2.clone();
+    let kept = builder_ds
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .base_id(Some(base_id))
+        .name("id_idx_opt_out".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let kept_dir = base_path.join(kept.uuid.to_string());
+    assert!(kept_dir.is_dir());
+    let transaction = Transaction::new(
+        base_v2.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![kept.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let error = CommitBuilder::new(Arc::new(base_v2.clone()))
+        .with_detached(true)
+        .execute(transaction)
+        .await
+        .expect_err("stale coverage must also fail the non-opted-in commit");
+    assert!(
+        error.to_string().contains("cannot publish unverified coverage"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        kept_dir.is_dir(),
+        "without the opt-in, a failed detached commit must not reclaim the minted directory"
+    );
+    assert!(unrelated.join("keep").exists());
+
+    // A successful detached CreateIndex keeps the directory and its version
+    // reads the index.
+    let success_root = TempStrDir::default();
+    let success_base = TempStrDir::default();
+    let success_uri = success_root.as_str();
+    let success_base_path = StdPath::new(success_base.as_str());
+    let success = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        success_uri,
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    let success = Arc::new(
+        Arc::new(success)
+            .add_bases(
+                vec![BasePath::new(
+                    0,
+                    format!("file://{}", success_base.as_str()),
+                    None,
+                    false,
+                )],
+                None,
+            )
+            .await
+            .unwrap(),
+    );
+    let success_base_id = success.manifest.base_paths.keys().next().copied().unwrap();
+    let mut success_ds = (*success).clone();
+    let committed_index = success_ds
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .base_id(Some(success_base_id))
+        .name("id_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let committed_dir = success_base_path.join(committed_index.uuid.to_string());
+    assert!(committed_dir.is_dir());
+    let transaction = Transaction::new(
+        success.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![committed_index.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let detached = CommitBuilder::new(success.clone())
+        .with_detached(true)
+        .with_artifacts(CommitArtifacts::new().with_reclaim_minted_index_dirs(true))
+        .execute(transaction)
+        .await
+        .unwrap();
+    assert!(lance_table::format::is_detached_version(detached.version_id()));
+    assert!(
+        committed_dir.is_dir(),
+        "a successful detached commit must keep its minted base index directory"
+    );
+    assert_eq!(
+        detached
+            .load_indices_by_name("id_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(success.version_id(), 2);
+}

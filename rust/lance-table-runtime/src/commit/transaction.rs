@@ -413,7 +413,7 @@ async fn record_successful_commit(
 /// a live group-owned index also protects its directory; if that read fails,
 /// nothing is removed: leaving an orphaned directory for GC is always safer
 /// than deleting a referenced one.
-async fn cleanup_minted_index_dirs(dataset: &Table, candidates: &[MintedIndexDir]) {
+pub(super) async fn cleanup_minted_index_dirs(dataset: &Table, candidates: &[MintedIndexDir]) {
     if candidates.is_empty() {
         return;
     }
@@ -514,8 +514,20 @@ async fn load_latest_manifest_and_indices(
             return None;
         }
     };
-    let latest = dataset.with_manifest_view(Arc::new(manifest));
-    let indices = match load_all_indices(&latest, None).await {
+    // The index list must be read from the manifest object that was just loaded,
+    // not from the handle's own location: `with_manifest_view` keeps the old
+    // location, and reading the new manifest's index offset out of the old
+    // object mis-decodes the section (or fails) whenever the latest version
+    // advanced after this handle was opened. Read the root section at
+    // `location`, then append group-owned entries from the group objects, which
+    // is exactly what `Table::load_index_metadata` does for an owned snapshot.
+    let mut indices = match lance_table::io::manifest::read_manifest_indexes(
+        &dataset.state.object_store,
+        &location,
+        &manifest,
+    )
+    .await
+    {
         Ok(indices) => indices,
         Err(error) => {
             log::warn!(
@@ -525,7 +537,17 @@ async fn load_latest_manifest_and_indices(
             return None;
         }
     };
-    Some((latest, indices))
+    if let Err(error) =
+        super::index::append_group_indices(&dataset.state, &manifest, &mut indices).await
+    {
+        log::warn!(
+            "Failed to read the group-owned index list of the latest manifest while reclaiming \
+             artifacts from a failed commit; leaving them for GC: {error}"
+        );
+        return None;
+    }
+    let latest = dataset.with_manifest_view(Arc::new(manifest));
+    Some((latest, Arc::new(indices)))
 }
 
 /// Best-effort removal of content-addressed column-group objects this call
@@ -653,7 +675,7 @@ struct CommitAttemptState {
 
 /// An index directory minted by this commit call and the base that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MintedIndexDir {
+pub(super) struct MintedIndexDir {
     base_id: Option<u32>,
     uuid: Uuid,
 }
@@ -665,7 +687,7 @@ struct MintedIndexDir {
 /// CreateIndex segments keep the base recorded in their metadata so a
 /// base-local build is reclaimed through that base's store and directory
 /// instead of the dataset root `_indices` namespace.
-fn minted_index_dirs(operation: &Operation) -> Vec<MintedIndexDir> {
+pub(super) fn minted_index_dirs(operation: &Operation) -> Vec<MintedIndexDir> {
     match operation {
         Operation::Rewrite {
             rewritten_indices,
@@ -707,7 +729,7 @@ pub struct CommitTransactionOptions<'a> {
     /// Whether this commit is a tagged fragment-reuse-index trim derived by the
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
-    reclaim_on_loss: ReclaimOnLoss,
+    pub(super) reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
