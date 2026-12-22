@@ -1568,6 +1568,12 @@ async fn publish_manifest(
         manifest.max_column_group_id = root.max_column_group_id;
         manifest.column_manifests = root.column_manifests;
         manifest.schema_directory = root.schema_directory;
+        // The storage root carries the offset of the index section that was
+        // written with it. Without copying it here, the freshly committed
+        // in-memory manifest would keep the previous (often `None`) offset and
+        // raw readers using this handle could miss root/global indices until
+        // the dataset is reopened.
+        manifest.index_section = root.index_section;
         manifest.reader_feature_flags = (manifest.reader_feature_flags & !FLAG_COLUMN_GROUP_LAYOUT)
             | (root.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT);
         manifest.writer_feature_flags = (manifest.writer_feature_flags & !FLAG_COLUMN_GROUP_LAYOUT)
