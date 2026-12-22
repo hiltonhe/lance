@@ -14,12 +14,14 @@ use lance_file::{
 use object_store::path::Path;
 use prost::Message;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZero;
 use std::pin::Pin;
 use std::{ops::Range, sync::Arc};
 use tokio::io::AsyncWriteExt;
 use tracing::instrument;
+use uuid::Uuid;
 
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::{
@@ -30,8 +32,8 @@ use lance_io::{
 
 use crate::feature_flags::CoveringContract;
 use crate::format::{
-    BasePath, ColumnManifest, ColumnManifestRef, DataStorageFormat, Fragment, IndexMetadata, MAGIC,
-    Manifest, Transaction, ensure_unique_index_uuids, pb, pb_manifest_without_fragments,
+    BasePath, CONTENT_DIGEST_LEN, ColumnManifest, ColumnManifestRef, DataStorageFormat, Fragment,
+    IndexMetadata, MAGIC, Manifest, Transaction, pb, pb_manifest_without_fragments,
 };
 
 use super::column_manifest::{
@@ -339,17 +341,250 @@ pub async fn read_manifest_with_size(
     Ok((encoded.decode()?, file_size))
 }
 
+/// The content identity of one index file as carried by [`IndexSummary`].
+///
+/// Mirrors the content-pinning fields of [`IndexFile`] so a summary can be
+/// compared without keeping the full index metadata. A `None` digest marks a
+/// legacy or imported file whose content is not pinned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexFileSummary {
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_metadata_size_bytes: Option<NonZero<u64>>,
+    pub digest: Option<Vec<u8>>,
+}
+
+impl IndexFileSummary {
+    /// Whether the file records a valid BLAKE3-256 content digest.
+    pub fn has_valid_digest(&self) -> bool {
+        self.digest
+            .as_ref()
+            .is_some_and(|digest| digest.len() == CONTENT_DIGEST_LEN)
+    }
+}
+
 /// The identity of one index entry in a manifest, without its metadata.
 ///
 /// Cleanup needs every index UUID (and, for branch lineage, whether the entry
-/// lives in a parent base) but only needs the full [`IndexMetadata`] for the
-/// fragment-reuse entries it later decodes.
+/// lives in a parent base), and on the column-group layout it also needs the
+/// owner, base and content identity so a missing field is never mistaken for a
+/// digest-less legacy segment. Entries the caller selects for a full decode
+/// carry the complete [`IndexMetadata`] in [`ManifestIndex::metadata`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexSummary {
     pub uuid: uuid::Uuid,
     pub name: String,
     pub index_version: i32,
     pub base_id: Option<u32>,
+    /// The owning column group; `None` for a root/global index.
+    pub column_group_id: Option<u32>,
+    /// Canonical digest over the segment's file set (BLAKE3-256), when it was
+    /// recorded. Absent for legacy and imported digest-less segments.
+    pub content_digest: Option<Vec<u8>>,
+    /// The segment's files with their digests, when the entry records them.
+    /// `None` means the manifest carries no `files` list for the entry, which
+    /// is also how a legacy or imported digest-less segment looks.
+    pub files: Option<Vec<IndexFileSummary>>,
+}
+
+impl IndexSummary {
+    /// The identity that decides whether a second listing carries the same
+    /// committed segment: UUID, logical name, owner and base.
+    pub fn segment_identity(&self) -> IndexSegmentIdentity {
+        IndexSegmentIdentity {
+            uuid: self.uuid,
+            name: self.name.clone(),
+            column_group_id: self.column_group_id,
+            base_id: self.base_id,
+        }
+    }
+
+    /// Whether the summary records the complete B-layout content identity: a
+    /// canonical `content_digest` and a `files` list whose every entry carries
+    /// a valid digest.
+    ///
+    /// `false` means the summary cannot prove the segment's content, which is
+    /// what a legacy/imported digest-less entry looks like too. Callers on the
+    /// column-group layout must therefore fall back to the full metadata
+    /// instead of reading the missing fields as "this segment has no digest".
+    pub fn has_content_identity(&self) -> bool {
+        let content_digest = self
+            .content_digest
+            .as_ref()
+            .is_some_and(|digest| digest.len() == CONTENT_DIGEST_LEN);
+        let files = self
+            .files
+            .as_ref()
+            .is_some_and(|files| files.iter().all(IndexFileSummary::has_valid_digest));
+        content_digest && files
+    }
+}
+
+/// The identity of one committed index segment across listings: the UUID plus
+/// the logical name, owner and base that separate a permitted root+group mirror
+/// of one segment from a UUID collision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSegmentIdentity {
+    pub uuid: Uuid,
+    pub name: String,
+    pub column_group_id: Option<u32>,
+    pub base_id: Option<u32>,
+}
+
+impl IndexSegmentIdentity {
+    /// The identity of an [`IndexMetadata`] entry.
+    pub fn of(index: &IndexMetadata) -> Self {
+        Self {
+            uuid: index.uuid,
+            name: index.name.clone(),
+            column_group_id: index.column_group_id,
+            base_id: index.base_id,
+        }
+    }
+}
+
+fn duplicate_index_segment_uuid_error(uuid: Uuid, name: &str, scope: &str) -> Error {
+    Error::invalid_input(format!(
+        "column-group layout index metadata is corrupt: duplicate index segment UUID {uuid} \
+         in {scope} (index '{name}'); a committed segment UUID must be unique across the \
+         root index section and every column-group manifest"
+    ))
+}
+
+fn conflicting_index_segment_uuid_error(
+    group: &IndexSegmentIdentity,
+    existing: &IndexSegmentIdentity,
+    existing_scope: &str,
+) -> Error {
+    Error::invalid_input(format!(
+        "column-group layout index metadata is corrupt: index segment UUID {} is carried as \
+         group entry '{}' (owner {:?}, base {:?}) and as entry '{}' (owner {:?}, base {:?}) \
+         in {existing_scope}; a committed segment UUID must name one logical index, owner and \
+         base across the root index section and every column-group manifest",
+        group.uuid,
+        group.name,
+        group.column_group_id,
+        group.base_id,
+        existing.name,
+        existing.column_group_id,
+        existing.base_id,
+    ))
+}
+
+/// Validate that one column-group-layout index listing carries each segment
+/// UUID at most once.
+///
+/// The caller gates this on the column-group layout; legacy listings keep their
+/// upstream behavior.
+pub fn ensure_unique_index_segment_identities(
+    identities: impl IntoIterator<Item = IndexSegmentIdentity>,
+    scope: &str,
+) -> Result<()> {
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for identity in identities {
+        if !seen.insert(identity.uuid) {
+            return Err(duplicate_index_segment_uuid_error(
+                identity.uuid,
+                &identity.name,
+                scope,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the group-object entries of a column-group manifest: a committed
+/// segment UUID is unique across every group object.
+pub fn validate_group_index_listing(groups: &[IndexMetadata]) -> Result<()> {
+    ensure_unique_index_segment_identities(
+        groups.iter().map(IndexSegmentIdentity::of),
+        "column-group manifests",
+    )
+}
+
+/// Merge the index entries of one column-group object into a listing that
+/// starts with the root index section.
+///
+/// `listing` begins with `root_len` entries from the root index section (the
+/// caller has validated them for uniqueness) followed by any group objects
+/// already merged. `group` is the next group object's entries, validated here
+/// for uniqueness. Entries not already present are appended. A repeated UUID
+/// is allowed only for the root+group mirror of one committed segment (the same
+/// logical name, owner and base); anything else fails closed naming the UUID
+/// and both listings.
+pub fn merge_group_index_listing(
+    listing: &mut Vec<IndexMetadata>,
+    root_len: usize,
+    group: &[IndexMetadata],
+) -> Result<()> {
+    ensure_unique_index_segment_identities(
+        group.iter().map(IndexSegmentIdentity::of),
+        "a column-group manifest",
+    )?;
+    for index in group {
+        let identity = IndexSegmentIdentity::of(index);
+        if let Some(position) = listing
+            .iter()
+            .position(|existing| existing.uuid == index.uuid)
+        {
+            let existing = IndexSegmentIdentity::of(&listing[position]);
+            if existing == identity {
+                // The root index section and a group object may carry the same
+                // committed segment as a mirror (the write paths that leave the
+                // root section itself unchanged materialize the group-owned
+                // entries there, and a later maintenance commit may restamp
+                // one copy). One UUID for the same logical index, owner and
+                // base names one segment and collapses to one entry.
+                continue;
+            }
+            let existing_scope = if position < root_len {
+                "the root index section"
+            } else {
+                "another column-group manifest"
+            };
+            return Err(conflicting_index_segment_uuid_error(
+                &identity,
+                &existing,
+                existing_scope,
+            ));
+        }
+        listing.push(index.clone());
+    }
+    Ok(())
+}
+
+/// Validate a root index listing against the group-object entries of the same
+/// column-group manifest.
+///
+/// `root` may be built from [`IndexSummary`] values, as cleanup's selective
+/// read produces, while `groups` holds the full metadata read from the group
+/// objects; both carry the identity needed for the rule. The permitted
+/// repetition is the same root+group mirror of one segment; every other
+/// duplicate fails closed with the UUID.
+pub fn validate_root_and_group_index_listing(
+    root: impl IntoIterator<Item = IndexSegmentIdentity>,
+    groups: &[IndexMetadata],
+) -> Result<()> {
+    let root: Vec<IndexSegmentIdentity> = root.into_iter().collect();
+    ensure_unique_index_segment_identities(root.iter().cloned(), "the root index section")?;
+    ensure_unique_index_segment_identities(
+        groups.iter().map(IndexSegmentIdentity::of),
+        "column-group manifests",
+    )?;
+    for index in groups {
+        let identity = IndexSegmentIdentity::of(index);
+        if let Some(existing) = root.iter().find(|existing| existing.uuid == identity.uuid) {
+            if *existing == identity {
+                continue;
+            }
+            return Err(conflicting_index_segment_uuid_error(
+                &identity,
+                existing,
+                "the root index section",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One entry from a manifest's index section. `metadata` is present only for
@@ -466,7 +701,7 @@ pub async fn read_manifest_with_groups_on_bases(
         // closed here rather than let a reader pick one. Duplicates against the
         // root index section are rejected where the two listings are combined
         // (index metadata reads and restore/commit merges).
-        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
+        validate_group_index_listing(&group_indices)?;
     }
     let manifest = manifest.reassemble_column_groups(&groups)?;
     Ok(ManifestWithGroups {
@@ -523,7 +758,7 @@ pub async fn read_manifest_with_groups(
             .iter()
             .flat_map(|group| group.indices.iter().cloned())
             .collect();
-        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
+        validate_group_index_listing(&group_indices)?;
     }
     manifest.reassemble_column_groups(&groups)
 }
@@ -555,19 +790,31 @@ pub async fn read_manifest_indexes(
         return Ok(vec![]);
     };
     let contract = CoveringContract::of(manifest);
-    section
+    let indices: Vec<IndexMetadata> = section
         .indices
         .into_iter()
         .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if manifest.has_column_groups() {
+        // The root index section alone must not repeat a segment UUID on the
+        // column-group layout. Merging callers additionally check against the
+        // group objects; validating here covers every root-section reader.
+        ensure_unique_index_segment_identities(
+            indices.iter().map(IndexSegmentIdentity::of),
+            "the root index section",
+        )?;
+    }
+    Ok(indices)
 }
 
 /// Reads the index section, fully decoding only the entries selected by `full`.
 ///
-/// Every entry gets an [`IndexSummary`]. Entries that `full` rejects skip
-/// [`IndexMetadata::from_manifest_proto`], including its covering-contract
-/// validation; callers that need validation must select them or use
-/// [`read_manifest_indexes`].
+/// Every entry gets an [`IndexSummary`] carrying its owner, base and recorded
+/// content identity (files and their digests), so `full` can require the full
+/// metadata whenever a summary is not complete enough for the caller's rule.
+/// Entries that `full` rejects skip [`IndexMetadata::from_manifest_proto`],
+/// including its covering-contract validation; callers that need validation
+/// must select them or use [`read_manifest_indexes`].
 #[instrument(level = "debug", skip(object_store, manifest, full))]
 pub async fn read_manifest_indexes_selective(
     object_store: &ObjectStore,
@@ -593,6 +840,20 @@ pub async fn read_manifest_indexes_selective(
             name: proto.name.clone(),
             index_version: proto.index_version.unwrap_or_default(),
             base_id: proto.base_id,
+            column_group_id: proto.column_group_id,
+            content_digest: proto.content_digest.clone(),
+            files: (!proto.files.is_empty()).then(|| {
+                proto
+                    .files
+                    .iter()
+                    .map(|file| IndexFileSummary {
+                        path: file.path.clone(),
+                        size_bytes: file.size_bytes,
+                        file_metadata_size_bytes: NonZero::new(file.file_metadata_size_bytes),
+                        digest: file.digest.clone(),
+                    })
+                    .collect()
+            }),
         };
         let metadata = if full(&summary) {
             Some(IndexMetadata::from_manifest_proto(proto, contract)?)
@@ -600,6 +861,15 @@ pub async fn read_manifest_indexes_selective(
             None
         };
         entries.push(ManifestIndex { summary, metadata });
+    }
+    if manifest.has_column_groups() {
+        // Cleanup and any other selective reader must fail closed on a repeated
+        // root-section UUID; the group objects are checked where the two
+        // listings are combined.
+        ensure_unique_index_segment_identities(
+            entries.iter().map(|entry| entry.summary.segment_identity()),
+            "the root index section",
+        )?;
     }
     Ok(entries)
 }
@@ -1331,6 +1601,394 @@ mod test {
         assert_eq!(metadata.name, entries[1].name);
     }
 
+    /// A selective read summary carries the owner, base and content identity of
+    /// a column-group entry, so a caller can tell a complete entry from a
+    /// digest-less legacy one without decoding the full metadata.
+    #[tokio::test]
+    async fn test_selective_index_read_summary_carries_owner_digest_and_files() {
+        use crate::format::{IndexFile, content_digest_of};
+
+        let store = ObjectStore::memory();
+        let files = vec![
+            IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 128,
+                file_metadata_size_bytes: NonZero::new(16),
+                digest: Some(vec![0x11; CONTENT_DIGEST_LEN]),
+            },
+            IndexFile {
+                path: "auxiliary.idx".into(),
+                size_bytes: 64,
+                file_metadata_size_bytes: None,
+                digest: Some(vec![0x22; CONTENT_DIGEST_LEN]),
+            },
+        ];
+        let content_digest = content_digest_of(&files).unwrap();
+        let entries = vec![
+            IndexMetadata {
+                column_group_id: Some(3),
+                base_id: Some(7),
+                files: Some(files.clone()),
+                content_digest: Some(content_digest.clone()),
+                ..crate::transaction::test_support::sample_index_metadata("owned")
+            },
+            IndexMetadata {
+                base_id: Some(7),
+                files: None,
+                content_digest: None,
+                ..crate::transaction::test_support::sample_index_metadata("legacy")
+            },
+        ];
+        let (location, manifest) = write_index_section(&store, 0, entries.clone())
+            .await
+            .unwrap();
+        let read = read_manifest_indexes_selective(&store, &location, &manifest, |_| false)
+            .await
+            .unwrap();
+
+        assert_eq!(read.len(), 2);
+        let summary = &read[0].summary;
+        assert_eq!(summary.uuid, entries[0].uuid);
+        assert_eq!(summary.name, "owned");
+        assert_eq!(summary.base_id, Some(7));
+        assert_eq!(summary.column_group_id, Some(3));
+        assert_eq!(summary.content_digest, Some(content_digest.clone()));
+        let summary_files = summary.files.as_ref().expect("files carried by the summary");
+        assert_eq!(summary_files.len(), 2);
+        assert_eq!(summary_files[0].path, "index.idx");
+        assert_eq!(summary_files[0].size_bytes, 128);
+        assert_eq!(summary_files[0].file_metadata_size_bytes, NonZero::new(16));
+        assert_eq!(summary_files[0].digest, Some(vec![0x11; CONTENT_DIGEST_LEN]));
+        assert_eq!(summary_files[1].path, "auxiliary.idx");
+        assert_eq!(summary_files[1].size_bytes, 64);
+        assert_eq!(summary_files[1].file_metadata_size_bytes, None);
+        assert_eq!(summary_files[1].digest, Some(vec![0x22; CONTENT_DIGEST_LEN]));
+        assert!(summary.has_content_identity());
+        assert!(
+            read[0].metadata.is_none(),
+            "a complete summary stays encoded"
+        );
+
+        let legacy = &read[1].summary;
+        assert_eq!(legacy.base_id, Some(7));
+        assert_eq!(legacy.column_group_id, None);
+        assert_eq!(legacy.content_digest, None);
+        assert_eq!(legacy.files, None);
+        assert!(!legacy.has_content_identity());
+        // The legacy summary still names its location, which cleanup protects.
+        assert_eq!(legacy.segment_identity().base_id, Some(7));
+    }
+
+    /// On the column-group layout a summary without the complete content
+    /// identity selects its entry for a full decode; a complete summary stays
+    /// encoded. Missing digest fields are never read as "digest-less".
+    #[tokio::test]
+    async fn test_selective_read_falls_back_for_incomplete_column_group_identity() {
+        use crate::format::{IndexFile, content_digest_of};
+
+        let store = ObjectStore::memory();
+        let digest = vec![0x33; CONTENT_DIGEST_LEN];
+        let complete_files = vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 128,
+            file_metadata_size_bytes: None,
+            digest: Some(digest.clone()),
+        }];
+        let entries = vec![
+            IndexMetadata {
+                column_group_id: Some(1),
+                base_id: Some(2),
+                files: Some(complete_files.clone()),
+                content_digest: Some(content_digest_of(&complete_files).unwrap()),
+                ..crate::transaction::test_support::sample_index_metadata("complete")
+            },
+            // A files list with a digest-less file is incomplete even when a
+            // content digest is present.
+            IndexMetadata {
+                files: Some(vec![IndexFile {
+                    path: "index.idx".into(),
+                    size_bytes: 96,
+                    file_metadata_size_bytes: None,
+                    digest: None,
+                }]),
+                content_digest: Some(digest.clone()),
+                ..crate::transaction::test_support::sample_index_metadata("no_file_digest")
+            },
+            // Missing content_digest: the full metadata still carries the file
+            // digest, so only the fallback can see it.
+            IndexMetadata {
+                files: Some(complete_files.clone()),
+                content_digest: None,
+                ..crate::transaction::test_support::sample_index_metadata("no_content_digest")
+            },
+            // No files list at all: the legacy/imported shape.
+            IndexMetadata {
+                files: None,
+                content_digest: None,
+                ..crate::transaction::test_support::sample_index_metadata("legacy")
+            },
+        ];
+        let (location, manifest) = write_index_section(&store, 0, entries.clone())
+            .await
+            .unwrap();
+        // The predicate cleanup applies on the column-group layout.
+        let read = read_manifest_indexes_selective(&store, &location, &manifest, |summary| {
+            !summary.has_content_identity()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(read.len(), 4);
+        assert!(read[0].summary.has_content_identity());
+        assert!(
+            read[0].metadata.is_none(),
+            "the complete entry stays encoded"
+        );
+        for entry in &read[1..] {
+            assert!(
+                !entry.summary.has_content_identity(),
+                "{} must be incomplete",
+                entry.summary.name
+            );
+            let metadata = entry
+                .metadata
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} must fall back to full metadata", entry.summary.name));
+            assert_eq!(metadata.uuid, entry.summary.uuid);
+            assert_eq!(metadata.column_group_id, entry.summary.column_group_id);
+            assert_eq!(metadata.base_id, entry.summary.base_id);
+        }
+        let fallback = read[2].metadata.as_ref().unwrap();
+        assert_eq!(fallback.content_digest, None);
+        assert_eq!(
+            fallback.files.as_ref().unwrap()[0].digest,
+            Some(digest)
+        );
+    }
+
+    fn segment_index(
+        name: &str,
+        uuid: Uuid,
+        owner: Option<u32>,
+        base: Option<u32>,
+    ) -> IndexMetadata {
+        IndexMetadata {
+            uuid,
+            name: name.to_string(),
+            column_group_id: owner,
+            base_id: base,
+            ..crate::transaction::test_support::sample_index_metadata(name)
+        }
+    }
+
+    /// The column-group UUID rule: a repeated segment UUID collapses only for
+    /// the root+group mirror of one segment (same name, owner and base); every
+    /// other duplicate fails closed naming the UUID.
+    #[test]
+    fn test_merge_group_index_listing_allows_only_the_same_segment_mirror() {
+        let uuid = Uuid::new_v4();
+        let root = segment_index("idx", uuid, Some(4), Some(7));
+        let mut listing = vec![root.clone()];
+        merge_group_index_listing(&mut listing, 1, &[root.clone()]).unwrap();
+        assert_eq!(listing.len(), 1, "the mirror collapses to the root entry");
+        assert_eq!(listing[0], root);
+
+        for candidate in [
+            segment_index("other", uuid, Some(4), Some(7)),
+            segment_index("idx", uuid, None, Some(7)),
+            segment_index("idx", uuid, Some(5), Some(7)),
+            segment_index("idx", uuid, Some(4), Some(8)),
+            segment_index("idx", uuid, Some(4), None),
+        ] {
+            let mut listing = vec![root.clone()];
+            let error = merge_group_index_listing(&mut listing, 1, &[candidate]).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+            assert!(
+                error.to_string().contains("must name one logical index"),
+                "{error}"
+            );
+            assert_eq!(listing.len(), 1, "a conflict never appends");
+        }
+    }
+
+    /// A duplicate within one group listing and a UUID reused by two different
+    /// group objects are both corruption.
+    #[test]
+    fn test_merge_group_index_listing_rejects_group_duplicates() {
+        let uuid = Uuid::new_v4();
+        let first = segment_index("idx", uuid, Some(4), Some(7));
+        let mut listing = Vec::new();
+        let error =
+            merge_group_index_listing(&mut listing, 0, &[first.clone(), first.clone()]).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate index segment UUID"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+        assert!(listing.is_empty());
+
+        let mut listing = Vec::new();
+        merge_group_index_listing(&mut listing, 0, &[first.clone()]).unwrap();
+        let second_group = segment_index("idx", uuid, Some(5), Some(7));
+        let error = merge_group_index_listing(&mut listing, 0, &[second_group]).unwrap_err();
+        assert!(
+            error.to_string().contains("must name one logical index"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("another column-group manifest"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+        assert_eq!(listing.len(), 1);
+    }
+
+    /// Cleanup reads the root section selectively (summaries) and the group
+    /// objects in full; the same rule applies across the two identities.
+    #[test]
+    fn test_validate_root_and_group_listing_uses_summary_identity() {
+        let uuid = Uuid::new_v4();
+        let root = segment_index("idx", uuid, Some(4), Some(7));
+        let summary = IndexSummary {
+            uuid,
+            name: "idx".into(),
+            index_version: 0,
+            base_id: Some(7),
+            column_group_id: Some(4),
+            content_digest: None,
+            files: None,
+        };
+        validate_root_and_group_index_listing([summary.segment_identity()], &[root.clone()])
+            .unwrap();
+
+        let error = validate_root_and_group_index_listing(
+            [summary.segment_identity()],
+            &[segment_index("idx", uuid, Some(5), Some(7))],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+        assert!(
+            error.to_string().contains("must name one logical index"),
+            "{error}"
+        );
+
+        let error = validate_root_and_group_index_listing(
+            [summary.segment_identity(), summary.segment_identity()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate index segment UUID"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("the root index section"), "{error}");
+
+        let error =
+            validate_root_and_group_index_listing([], &[root.clone(), root]).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate index segment UUID"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("column-group manifests"), "{error}");
+    }
+
+    /// Two group objects carrying the same segment UUID are rejected by the
+    /// group-aware readers instead of silently keeping one entry.
+    #[tokio::test]
+    async fn test_read_manifest_with_groups_rejects_duplicate_group_uuids() {
+        let store = ObjectStore::memory();
+        let dataset_base = Path::from("dataset");
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let a_file = crate::format::DataFile::new_legacy_from_fields("a.lance", vec![0], None);
+        let b_file = crate::format::DataFile::new_legacy_from_fields("b.lance", vec![1], None);
+        let mut fragment = Fragment::new(0);
+        fragment.files = vec![a_file, b_file];
+        let mut logical = Manifest::new(
+            schema,
+            Arc::new(vec![fragment]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        logical.column_groups = vec![
+            crate::format::ColumnGroupDefinition::anonymous(0, vec![0]),
+            crate::format::ColumnGroupDefinition::anonymous(1, vec![1]),
+        ];
+        logical.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+        ];
+        logical.max_column_group_id = Some(1);
+        let mut split = logical.split_for_storage(1).unwrap().unwrap();
+        let duplicate = Uuid::new_v4();
+        for (reference, group) in split
+            .root
+            .column_manifests
+            .iter_mut()
+            .zip(split.groups.iter_mut())
+        {
+            group.indices.push(IndexMetadata {
+                uuid: duplicate,
+                name: "dup_idx".into(),
+                fields: group.field_ids.clone(),
+                column_group_id: Some(reference.group_id),
+                ..crate::transaction::test_support::sample_index_metadata("dup_idx")
+            });
+            let (relative, size) =
+                crate::io::column_manifest::write_column_manifest(&store, &dataset_base, group)
+                    .await
+                    .unwrap();
+            reference.manifest_path = relative.as_ref().to_string();
+            reference.manifest_size = Some(size);
+            reference.has_indices = Some(true);
+        }
+        crate::feature_flags::apply_feature_flags(&mut split.root, false, false).unwrap();
+        let root_path = Path::from("dataset/_versions/1.manifest");
+        write_manifest_file(&store, &root_path, &mut split.root).await;
+
+        for error in [
+            read_manifest_with_groups(&store, &root_path, &dataset_base, None)
+                .await
+                .err()
+                .expect("a duplicate group UUID must fail closed"),
+            read_manifest_with_groups_on_bases(
+                &store,
+                &root_path,
+                &dataset_base,
+                None,
+                &FixedBaseResolver {
+                    store: store.clone(),
+                    base_dir: dataset_base.clone(),
+                    expected_base_id: 0,
+                },
+            )
+            .await
+            .err()
+            .expect("a duplicate group UUID must fail closed"),
+        ] {
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("duplicate index segment UUID"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(&duplicate.to_string()), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn test_write_manifest_requires_flag_for_deletion_file_path() {
         let mut fragment = Fragment::new(0).with_physical_rows(10);
@@ -1741,12 +2399,41 @@ mod test {
         b_file.base_id = Some(7);
         let mut fragment = Fragment::new(0);
         fragment.files = vec![a_file, b_file];
-        let logical = Manifest::new(
+        let mut logical = Manifest::new(
             schema,
             Arc::new(vec![fragment]),
             DataStorageFormat::default(),
             HashMap::new(),
         );
+        // The strict split persists only explicit definitions: field 0 groups
+        // at the root, field 1 groups on registered base 7. Placeholder refs
+        // pair one-to-one with the definitions and are filled in after the
+        // split writes the group objects.
+        logical.column_groups = vec![
+            crate::format::ColumnGroupDefinition::anonymous(0, vec![0]),
+            crate::format::ColumnGroupDefinition {
+                group_id: 1,
+                name: String::new(),
+                version: String::new(),
+                field_ids: vec![1],
+                base_id: Some(7),
+            },
+        ];
+        logical.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                manifest_path: String::new(),
+                manifest_size: None,
+                has_indices: None,
+            },
+        ];
+        logical.max_column_group_id = Some(1);
         let mut split = logical.split_for_storage(1).unwrap().unwrap();
 
         let index_uuid = uuid::Uuid::new_v4();

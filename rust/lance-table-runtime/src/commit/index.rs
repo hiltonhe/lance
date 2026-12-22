@@ -15,7 +15,7 @@ use lance_table::format::{
     is_detached_version,
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
-use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::io::manifest::{merge_group_index_listing, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
 };
@@ -115,51 +115,15 @@ pub(super) async fn append_group_indices(
             group
         };
         if column_group_layout {
-            ensure_unique_index_uuids(&group.indices, "a column-group manifest")?;
-        }
-        for index in group.indices.clone() {
-            if column_group_layout
-                && let Some(position) = indices.iter().position(|existing| existing.uuid == index.uuid)
-            {
-                // The root index section and a group object may carry the same
-                // committed segment as a mirror (the write paths that leave the
-                // root section itself unchanged materialize the group-owned
-                // entries there, and a later maintenance commit may restamp
-                // one copy). A UUID repeated for the same logical index, owner
-                // and base names one segment and is deduplicated as before.
-                // Anything else -- a different logical index, owner or base
-                // under one UUID, or a duplicate within one listing (checked
-                // above) -- is corruption and fails closed.
-                if position < root_listing_len
-                    && indices[position].name == index.name
-                    && indices[position].column_group_id == index.column_group_id
-                    && indices[position].base_id == index.base_id
-                {
-                    continue;
+            // The single namespace rule, mirror collapse and conflict errors
+            // live in one helper shared with restore/manifest merges and the
+            // cleanup reader.
+            merge_group_index_listing(indices, root_listing_len, &group.indices)?;
+        } else {
+            for index in group.indices.clone() {
+                if seen.insert(index.uuid) {
+                    indices.push(index);
                 }
-                let existing = &indices[position];
-                let existing_scope = if position < root_listing_len {
-                    "the root index section"
-                } else {
-                    "another column-group manifest"
-                };
-                return Err(Error::invalid_input(format!(
-                    "column-group layout index metadata is corrupt: index segment UUID {} is \
-                     carried as group entry '{}' (owner {:?}, base {:?}) and as entry '{}' \
-                     (owner {:?}, base {:?}) in {existing_scope}; a committed segment UUID \
-                     must name one logical index, owner and base across the root index \
-                     section and every column-group manifest",
-                    index.uuid,
-                    index.name,
-                    index.column_group_id,
-                    index.base_id,
-                    existing.name,
-                    existing.column_group_id,
-                    existing.base_id,
-                )));
-            }
-            if seen.insert(index.uuid) {
-                indices.push(index);
             }
         }
     }
@@ -337,6 +301,15 @@ impl Table {
             } else {
                 indices
             };
+            if self.manifest.has_column_groups() {
+                // A prefetched listing can cover only the root index section
+                // (it is prefetched when every group declares no indices), and
+                // a retained snapshot has already been merged. Either way the
+                // column-group layout's UUID namespace applies: validate the
+                // retained listing before serving it so a duplicate root entry
+                // cannot bypass the read-side fail-closed rule.
+                ensure_unique_index_uuids(indices.as_slice(), "the root index section")?;
+            }
             if self.manifest.branch.is_some() {
                 self.view().ensure_branch_exists().await?;
             }

@@ -42,7 +42,8 @@ use crate::format::{
 use crate::io::{
     commit::CommitHandler,
     manifest::{
-        GroupManifestResolver, read_manifest_indexes, read_manifest_with_groups_on_bases,
+        GroupManifestResolver, merge_group_index_listing, read_manifest_indexes,
+        read_manifest_with_groups_on_bases,
     },
 };
 use crate::rowids::version::build_version_meta;
@@ -249,38 +250,16 @@ fn merge_group_indices(
 ) -> Result<()> {
     if column_group_layout {
         ensure_unique_index_uuids(indices, "the root index section")?;
-        ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
-        for index in &group_indices {
-            if let Some(existing) = indices.iter().find(|existing| existing.uuid == index.uuid) {
-                // A root-section copy of the same logical index, owner and
-                // base is a mirror of one segment and merges to one entry;
-                // anything else sharing the UUID is corruption.
-                if existing.name == index.name
-                    && existing.column_group_id == index.column_group_id
-                    && existing.base_id == index.base_id
-                {
-                    continue;
-                }
-                return Err(Error::invalid_input(format!(
-                    "column-group layout index metadata is corrupt: index segment UUID {} is \
-                     carried as group entry '{}' (owner {:?}, base {:?}) and as root entry '{}' \
-                     (owner {:?}, base {:?}); a committed segment UUID must name one logical \
-                     index, owner and base across the root index section and every column-group \
-                     manifest",
-                    index.uuid,
-                    index.name,
-                    index.column_group_id,
-                    index.base_id,
-                    existing.name,
-                    existing.column_group_id,
-                    existing.base_id,
-                )));
+        // The full merge is one segment namespace: a same-identity root+group
+        // mirror collapses to one entry and any other UUID reuse fails closed
+        // with the UUID and both listings.
+        let root_len = indices.len();
+        merge_group_index_listing(indices, root_len, &group_indices)?;
+    } else {
+        for index in group_indices {
+            if !indices.iter().any(|existing| existing.uuid == index.uuid) {
+                indices.push(index);
             }
-        }
-    }
-    for index in group_indices {
-        if !indices.iter().any(|existing| existing.uuid == index.uuid) {
-            indices.push(index);
         }
     }
     Ok(())
@@ -9213,5 +9192,96 @@ mod tests {
             !bm.contains(3),
             "pure-insert fragment 3 MUST NOT be registered as indexed"
         );
+    }
+
+    fn group_segment(
+        name: &str,
+        uuid: Uuid,
+        owner: Option<u32>,
+        base: Option<u32>,
+    ) -> IndexMetadata {
+        IndexMetadata {
+            uuid,
+            name: name.to_string(),
+            column_group_id: owner,
+            base_id: base,
+            ..sample_index_metadata(name)
+        }
+    }
+
+    /// The restore/commit merge keeps the column-group UUID namespace: a root
+    /// copy and a group copy of the same segment (name, owner and base) are one
+    /// mirror and merge to one entry.
+    #[test]
+    fn merge_group_indices_collapses_a_root_group_mirror_on_the_column_group_layout() {
+        let uuid = Uuid::new_v4();
+        let root = group_segment("idx", uuid, Some(4), Some(7));
+        let mut indices = vec![root.clone()];
+        merge_group_indices(&mut indices, vec![root.clone()], true).unwrap();
+        assert_eq!(indices.len(), 1, "the mirror collapses to the root entry");
+        assert_eq!(indices[0], root);
+    }
+
+    /// Anything other than the same segment under one UUID fails closed, and a
+    /// duplicate inside either listing does too.
+    #[test]
+    fn merge_group_indices_rejects_a_uuid_conflict_without_appending() {
+        let uuid = Uuid::new_v4();
+        let root = group_segment("idx", uuid, Some(4), Some(7));
+        for group in [
+            group_segment("other", uuid, Some(4), Some(7)),
+            group_segment("idx", uuid, Some(5), Some(7)),
+            group_segment("idx", uuid, Some(4), Some(8)),
+            group_segment("idx", uuid, None, Some(7)),
+        ] {
+            let mut indices = vec![root.clone()];
+            let error = merge_group_indices(&mut indices, vec![group], true).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+            assert!(
+                error.to_string().contains("must name one logical index"),
+                "{error}"
+            );
+            assert_eq!(indices.len(), 1, "a conflict never appends");
+        }
+
+        let mut duplicated_root = vec![root.clone(), root.clone()];
+        let error = merge_group_indices(&mut duplicated_root, vec![], true).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate index segment UUID"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("the root index section"), "{error}");
+
+        let mut indices = vec![root.clone()];
+        let error =
+            merge_group_indices(&mut indices, vec![root.clone(), root], true).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate index segment UUID"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("column-group manifest"),
+            "{error}"
+        );
+    }
+
+    /// The legacy layout keeps the upstream skip behavior unchanged.
+    #[test]
+    fn merge_group_indices_keeps_the_legacy_skip_behavior() {
+        let uuid = Uuid::new_v4();
+        let first = group_segment("idx", uuid, None, None);
+        let mut reused = first.clone();
+        reused.name = "other".to_string();
+        let fresh = group_segment("new", Uuid::new_v4(), None, None);
+        let mut indices = vec![first.clone()];
+        merge_group_indices(&mut indices, vec![reused, fresh.clone()], false).unwrap();
+        assert_eq!(
+            indices.len(),
+            2,
+            "L0 keeps the upstream UUID skip without error"
+        );
+        assert_eq!(indices[0].name, "idx");
+        assert_eq!(indices[1], fresh);
     }
 }

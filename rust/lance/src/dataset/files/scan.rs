@@ -31,9 +31,11 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::ensure_unique_index_uuids;
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::{
-    ManifestWithGroups, read_manifest_indexes, read_manifest_with_groups_on_bases,
+    ManifestWithGroups, merge_group_index_listing, read_manifest_indexes,
+    read_manifest_with_groups_on_bases,
 };
 use lance_table_runtime::TableStorage;
 use object_store::path::Path;
@@ -277,8 +279,23 @@ fn spawn_reader(
                                 )
                                 .await?;
                                 // Group-owned indices live in the group objects,
-                                // not the root index section.
-                                indexes.extend(group_indices);
+                                // not the root index section. The column-group
+                                // layout keeps one segment namespace across
+                                // both listings: validate the root UUIDs, fold
+                                // a same-identity mirror into one entry and
+                                // fail closed on any other repeated UUID. The
+                                // legacy layout keeps the upstream append.
+                                if manifest.has_column_groups() {
+                                    let root_len = indexes.len();
+                                    ensure_unique_index_uuids(&indexes, "the root index section")?;
+                                    merge_group_index_listing(
+                                        &mut indexes,
+                                        root_len,
+                                        &group_indices,
+                                    )?;
+                                } else {
+                                    indexes.extend(group_indices);
+                                }
                                 Ok(ScannedManifest {
                                     manifest: Arc::new(manifest),
                                     manifest_path: remove_prefix(&location.path, &base)

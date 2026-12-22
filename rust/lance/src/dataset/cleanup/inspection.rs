@@ -18,13 +18,13 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
-use lance_table::format::{Manifest, is_detached_version};
+use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest_indexes_selective,
-    read_manifest_root,
+    read_manifest_root, validate_group_index_listing, validate_root_and_group_index_listing,
 };
 use lance_table_runtime::TableStorage;
 use object_store::path::Path;
@@ -395,9 +395,19 @@ pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
 }
 
 /// Entries whose complete metadata cleanup needs later.
-pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
+///
+/// On the legacy layout only the system indexes cleanup decodes later need the
+/// full metadata. On the column-group layout an entry whose summary does not
+/// carry the complete content identity (owner, base, files and their digests)
+/// is decoded in full: a missing summary field must never be read as "this
+/// segment has no digest", which would let a digest-less entry pass as legacy.
+pub(super) fn needs_full_index_metadata(
+    summary: &IndexSummary,
+    column_group_layout: bool,
+) -> bool {
     is_tagged_frag_reuse_index(summary)
         || summary.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME
+        || (column_group_layout && !summary.has_content_identity())
 }
 
 /// A manifest read for cleanup, with its share of the manifest budget if one
@@ -415,7 +425,9 @@ pub(super) async fn read_manifest_with_groups_on_bases(
     storage: Option<&TableStorage>,
 ) -> Result<Manifest> {
     let manifest = read_manifest_root(object_store, path, known_size).await?;
-    reassemble_cleanup_groups(object_store, base, manifest, storage).await
+    let (manifest, _group_indices) =
+        reassemble_cleanup_groups(object_store, base, manifest, storage).await?;
+    Ok(manifest)
 }
 
 /// Reassemble `manifest`'s column-group references on their registered bases.
@@ -424,14 +436,19 @@ pub(super) async fn read_manifest_with_groups_on_bases(
 /// may be a branch root); groups on a registered base use `storage` so their
 /// store binding (credentials, wrappers, registered base stores) matches data
 /// file access. Callers without storage fall back to the bare resolver.
+///
+/// Returns the reassembled manifest and the full metadata of every index the
+/// group objects carry. Group objects are always read in full, so cleanup keeps
+/// their owner, base and digest identity instead of a lossy summary. On the
+/// column-group layout the group objects must already form one UUID namespace.
 async fn reassemble_cleanup_groups(
     object_store: &ObjectStore,
     base: &Path,
     manifest: Manifest,
     storage: Option<&TableStorage>,
-) -> Result<Manifest> {
+) -> Result<(Manifest, Vec<IndexMetadata>)> {
     if manifest.column_manifests.is_empty() {
-        return Ok(manifest);
+        return Ok((manifest, Vec::new()));
     }
     let definitions = manifest.effective_column_groups()?;
     let base_by_group: HashMap<u32, Option<u32>> = definitions
@@ -470,7 +487,15 @@ async fn reassemble_cleanup_groups(
             .await?,
         );
     }
-    manifest.reassemble_column_groups(&groups)
+    let group_indices: Vec<IndexMetadata> = groups
+        .iter()
+        .flat_map(|group| group.indices.iter().cloned())
+        .collect();
+    if manifest.has_column_groups() {
+        validate_group_index_listing(&group_indices)?;
+    }
+    let manifest = manifest.reassemble_column_groups(&groups)?;
+    Ok((manifest, group_indices))
 }
 
 async fn read_cleanup_manifest<'p>(
@@ -495,17 +520,31 @@ async fn read_cleanup_manifest<'p>(
         }
         None => (encoded.decode()?, None),
     };
-    let manifest = reassemble_cleanup_groups(object_store, base, manifest, storage).await?;
+    let (manifest, group_indices) =
+        reassemble_cleanup_groups(object_store, base, manifest, storage).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes_selective(
+        let column_group_layout = manifest.has_column_groups();
+        let indexes = read_manifest_indexes_selective(
             object_store,
             location,
             &manifest,
-            needs_full_index_metadata,
+            |summary| needs_full_index_metadata(summary, column_group_layout),
         )
-        .await?
+        .await?;
+        if column_group_layout {
+            // The root index section and the group objects share one segment
+            // namespace; cleanup reads the root section selectively, so the
+            // rule is checked from the summaries' identity fields here. A
+            // duplicate entry can never be silently dropped from the protected
+            // set or picked over the other.
+            validate_root_and_group_index_listing(
+                indexes.iter().map(|entry| entry.summary.segment_identity()),
+                &group_indices,
+            )?;
+        }
+        indexes
     } else {
         Vec::new()
     };
@@ -1024,6 +1063,15 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    /// Collect the index directories a manifest's group objects protect.
+    ///
+    /// Group objects are always read in full (`read_column_manifest_checked`),
+    /// so each entry's owner, base and content digest are available and its
+    /// directory is routed by the recorded base: root `_indices/<uuid>` for
+    /// `base_id = None`, `<base>/<uuid>` for a base. A digest-less legacy entry
+    /// is still protected by its UUID; the digest is not needed to find its
+    /// directory. Reference collection never trusts a lossy summary for group
+    /// objects.
     async fn load_group_index_uuids(
         &self,
         manifest: &Manifest,
@@ -1137,9 +1185,19 @@ impl<'a> CleanupTask<'a> {
         }
 
         for index in indexes {
+            // When the selective read fell back to full metadata (a tagged
+            // fragment-reuse or MemWAL entry, or a column-group entry whose
+            // summary lacked the content identity), route protection from that
+            // authoritative entry so the fallback is not cosmetic. The summary
+            // is the same proto entry, so this also covers any summary that
+            // could not report owner/base itself.
+            let base_id = index
+                .metadata
+                .as_ref()
+                .map_or(index.summary.base_id, |metadata| metadata.base_id);
             let uuid_str = index.summary.uuid.to_string();
             referenced_files.index_uuids.insert(uuid_str.clone());
-            if let Some(base_id) = index.summary.base_id {
+            if let Some(base_id) = base_id {
                 referenced_files
                     .group_index_uuids
                     .entry(base_id)
