@@ -22,12 +22,12 @@ use prost::Message;
 use lance_core::Error;
 
 use crate::Dataset;
+use crate::dataset::CommitBuilder;
 use crate::dataset::ProjectedDataset;
 use crate::dataset::WriteDestination;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::CommitBuilder;
 use crate::dataset::transaction::{DataOverlayGroup, Operation, Transaction};
 use crate::dataset::{
     BatchUDF, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
@@ -48,8 +48,8 @@ use lance_linalg::distance::MetricType;
 use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{
-    BasePath, ColumnGroupDefinition, ColumnManifestRef, DataFile, file_top_level_fields,
-    top_level_owner_map,
+    BasePath, ColumnGroupDefinition, ColumnManifest, ColumnManifestRef, DataFile,
+    file_top_level_fields, top_level_owner_map,
 };
 use lance_table::io::column_manifest::{
     read_column_manifest_checked, resolve_column_manifest_path,
@@ -619,12 +619,11 @@ async fn regroup_rejects_more_groups_than_the_writer_limit() {
     assert!(error.to_string().contains("above the limit"), "{error}");
 }
 
-/// A layout above the writer limit can still exist: schema evolution adds
-/// groups through the commit split, not the writer. Later writes honor the
-/// persisted layout, and an explicit regroup cannot shrink it because regroup
-/// only splits groups.
+/// A plain add that would take the layout over the writer limit is refused with
+/// an actionable error and leaves the table untouched. At the limit, later
+/// writes honor the persisted layout (one file per group per fragment).
 #[tokio::test]
-async fn persisted_layout_above_the_writer_limit_is_honored() {
+async fn persisted_layout_at_the_writer_limit_is_honored() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -652,15 +651,49 @@ async fn persisted_layout_above_the_writer_limit_is_honored() {
         .update_config([("lance.column_groups.pack_size", "1")])
         .await
         .unwrap();
+    let version_before = dataset.version_id();
+
+    // One base group plus 260 fixed-width groups exceeds the 256-group limit.
     let expressions: Vec<(String, String)> = (0..260)
         .map(|index| (format!("c{index}"), "id".to_string()))
         .collect();
+    let error = dataset
+        .add_columns_with_group_mode(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            ColumnGroupMode::Fixed(1),
+        )
+        .await
+        .err()
+        .expect("a batch that exceeds the group limit must be rejected");
+    assert!(error.to_string().contains("limit"), "{error}");
+    assert!(error.to_string().contains("regroup"), "{error}");
+    assert_eq!(
+        dataset.version_id(),
+        version_before,
+        "no version may publish"
+    );
+    assert_eq!(dataset.manifest().column_manifests.len(), 1);
+    assert!(dataset.schema().field("c0").is_none());
+
+    // One base group plus 255 fixed-width groups fits exactly at the limit.
+    let expressions: Vec<(String, String)> = (0..255)
+        .map(|index| (format!("c{index}"), "id".to_string()))
+        .collect();
     dataset
-        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .add_columns_with_group_mode(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            ColumnGroupMode::Fixed(1),
+        )
         .await
         .unwrap();
     let groups = dataset.manifest().column_manifests.len();
-    assert!(groups > 256, "expected more than 256 groups, got {groups}");
+    assert_eq!(groups, 256, "base group plus 255 new groups");
+    assert_eq!(dataset.manifest().column_groups.len(), 256);
+    assert_eq!(dataset.manifest().max_column_group_id, Some(255));
 
     // Writes follow the persisted layout even above the limit.
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
@@ -684,20 +717,6 @@ async fn persisted_layout_above_the_writer_limit_is_honored() {
         single_column_values(&reopened, "c100").await.len(),
         2 * ROWS
     );
-
-    // Regroup only splits, so a wider width cannot bring the layout down.
-    dataset
-        .update_config([("lance.column_groups.pack_size", "16")])
-        .await
-        .unwrap();
-    let error = dataset
-        .regroup_column_groups()
-        .await
-        .err()
-        .expect("a layout above the limit cannot be regrouped smaller");
-    assert!(error.to_string().contains("already has"), "{error}");
-    assert!(error.to_string().contains("only splits"), "{error}");
-    assert_eq!(dataset.manifest().column_manifests.len(), groups);
 }
 
 fn group_refs(dataset: &Dataset) -> Vec<(u32, Vec<i32>, String)> {
@@ -755,10 +774,39 @@ fn group_versions(dataset: &Dataset) -> HashMap<u32, (Vec<i32>, String)> {
                 .expect("every definition has a reference");
             (
                 definition.group_id,
-                (definition.field_ids.clone(), reference.manifest_path.clone()),
+                (
+                    definition.field_ids.clone(),
+                    reference.manifest_path.clone(),
+                ),
             )
         })
         .collect()
+}
+
+/// Read a group object from the storage layout at the group's definition base.
+async fn read_group_object(dataset: &Dataset, group_id: u32) -> ColumnManifest {
+    let reference = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .find(|reference| reference.group_id == group_id)
+        .expect("every definition has a reference");
+    let (store, path) = crate::dataset::group_manifest_location(
+        dataset.table_state.object_store.as_ref(),
+        &dataset.table_state.base,
+        &dataset.manifest,
+        reference,
+    )
+    .await
+    .unwrap();
+    read_column_manifest_checked(
+        store.as_ref(),
+        &path,
+        &reference.manifest_path,
+        reference.manifest_size,
+    )
+    .await
+    .unwrap()
 }
 
 fn new_group_spec(columns: &[&str], mode: ColumnGroupWriteMode) -> ColumnGroupSpec {
@@ -794,6 +842,8 @@ async fn add_columns_places_a_batch_in_a_named_group() {
     .await
     .unwrap();
     let before = group_refs(&dataset);
+    let definitions_before = dataset.manifest().column_groups.clone();
+    let high_water_before = dataset.manifest().max_column_group_id;
     let files_before = dataset.manifest().fragments.first().unwrap().files.len();
 
     let labels = ["tl_red", "tl_yellow", "tl_green"];
@@ -823,31 +873,61 @@ async fn add_columns_places_a_batch_in_a_named_group() {
         assert_eq!(path, new_path, "existing group {id} changed object");
     }
 
+    // The definitions are the authority: the existing groups keep their ids,
+    // keys, bases and members, and the new group is allocated from the
+    // high-water mark with an explicit key and root base. Field metadata is
+    // compatibility only and is not what defines the group.
+    let definitions = dataset.manifest().column_groups.clone();
+    assert_eq!(definitions.len(), definitions_before.len() + 1);
+    for old in &definitions_before {
+        let new = definitions
+            .iter()
+            .find(|definition| definition.group_id == old.group_id)
+            .unwrap_or_else(|| panic!("existing definition {old:?} disappeared"));
+        assert_eq!(old, new, "existing definition {old:?} changed");
+    }
+    let new_field_ids: Vec<i32> = labels
+        .iter()
+        .map(|label| dataset.schema().field(label).unwrap().id)
+        .collect();
+    let new_definition = definitions
+        .iter()
+        .find(|definition| !definitions_before.contains(definition))
+        .expect("new definition");
+    assert_eq!(new_definition.name, "traffic_light");
+    assert_eq!(new_definition.version, "2026-12");
+    assert_eq!(new_definition.base_id, None);
+    assert_eq!(new_definition.field_ids, new_field_ids);
+    assert_eq!(
+        new_definition.group_id,
+        high_water_before.unwrap_or(0) + 1,
+        "the new group id comes from the high-water mark"
+    );
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        Some(new_definition.group_id)
+    );
+    let object = read_group_object(&dataset, new_definition.group_id).await;
+    assert_eq!(
+        object.field_ids, new_definition.field_ids,
+        "the group object membership must match its definition"
+    );
     let new_group = after
         .iter()
-        .find(|(_, fields, _)| fields.len() == labels.len())
-        .expect("a three-column group");
-    for field_id in &new_group.1 {
-        let field = dataset.schema().field_by_id(*field_id).unwrap();
-        assert_eq!(
-            field.metadata.get("lance.column_group").map(String::as_str),
-            Some("traffic_light")
-        );
-        assert_eq!(
-            field
-                .metadata
-                .get("lance.column_group_version")
-                .map(String::as_str),
-            Some("2026-12")
-        );
-    }
+        .find(|(id, _, _)| *id == new_definition.group_id)
+        .expect("the new group has a reference");
+    assert_eq!(new_group.1, new_field_ids);
+    assert!(
+        !new_group.2.is_empty(),
+        "the new group has a persisted object path"
+    );
     let fragment = dataset.manifest().fragments.first().unwrap();
     assert_eq!(fragment.files.len(), files_before + 1);
     assert!(
         fragment
             .files
             .iter()
-            .any(|file| file.fields.len() == labels.len()),
+            .any(|file| file.fields.len() == labels.len() && file.base_id.is_none()),
         "one file should hold the three new labels"
     );
 
@@ -892,9 +972,12 @@ async fn append_to_a_named_group_touches_only_that_group() {
         .await
         .unwrap();
     let after_first = group_refs(&dataset);
+    let definitions_after_first = dataset.manifest().column_groups.clone();
+    let high_water_after_first = dataset.manifest().max_column_group_id;
     let files_after_first = dataset.manifest().fragments.first().unwrap().files.len();
 
-    // The group key lives in field metadata, so append works after a reopen.
+    // The persisted definitions address the group, so append works after a
+    // reopen without reading field metadata.
     let mut dataset = Dataset::open(uri).await.unwrap();
     let second = ["tl_red_p", "tl_yellow_p"];
     dataset
@@ -929,6 +1012,50 @@ async fn append_to_a_named_group_touches_only_that_group() {
         }
     }
     assert_eq!(changed, 1, "only the target group should change");
+    // The appended-to group keeps its id, key, base and object identity; only
+    // its members grow. The other definitions and the high-water mark stay.
+    let target_before = definitions_after_first
+        .iter()
+        .find(|definition| definition.name == "traffic_light")
+        .expect("named group");
+    let target_after = dataset
+        .manifest()
+        .column_groups
+        .iter()
+        .find(|definition| definition.group_id == target_before.group_id)
+        .expect("target group still exists");
+    assert_eq!(target_after.name, "traffic_light");
+    assert_eq!(target_after.version, "2026-12");
+    assert_eq!(target_after.base_id, None);
+    let appended_ids: Vec<i32> = second
+        .iter()
+        .map(|column| dataset.schema().field(column).unwrap().id)
+        .collect();
+    let mut expected_members = target_before.field_ids.clone();
+    expected_members.extend(appended_ids.clone());
+    assert_eq!(target_after.field_ids, expected_members);
+    for old in &definitions_after_first {
+        if old.group_id == target_before.group_id {
+            continue;
+        }
+        let new = dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .find(|definition| definition.group_id == old.group_id)
+            .expect("unchanged group still exists");
+        assert_eq!(old, new, "unrelated group {old:?} changed");
+    }
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        high_water_after_first,
+        "append must not advance the high-water mark"
+    );
+    let object = read_group_object(&dataset, target_before.group_id).await;
+    assert_eq!(
+        object.field_ids, expected_members,
+        "the group object must reflect the appended members"
+    );
     assert_eq!(
         dataset.manifest().fragments.first().unwrap().files.len(),
         files_after_first + 1
@@ -956,6 +1083,7 @@ async fn ensure_and_empty_columns_place_the_batch() {
     .await
     .unwrap();
     let groups_before = dataset.manifest().column_manifests.len();
+    let high_water_before = dataset.manifest().max_column_group_id;
 
     let mut spec = new_group_spec(&["tl_red"], ColumnGroupWriteMode::Ensure);
     spec.columns.clear();
@@ -969,6 +1097,21 @@ async fn ensure_and_empty_columns_place_the_batch() {
         .await
         .unwrap();
     assert_eq!(dataset.manifest().column_manifests.len(), groups_before + 1);
+    let created = dataset
+        .manifest()
+        .column_groups
+        .iter()
+        .find(|definition| definition.name == "traffic_light")
+        .expect("Ensure must create a missing group")
+        .clone();
+    assert_eq!(created.group_id, high_water_before.unwrap_or(0) + 1);
+    assert_eq!(created.version, "2026-12");
+    assert_eq!(created.base_id, None, "Ensure defaults a new group to root");
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        Some(created.group_id)
+    );
+    let high_water_after_create = dataset.manifest().max_column_group_id;
 
     let mut spec = new_group_spec(&["tl_yellow"], ColumnGroupWriteMode::Ensure);
     spec.columns.clear();
@@ -986,9 +1129,24 @@ async fn ensure_and_empty_columns_place_the_batch() {
         .manifest()
         .column_groups
         .iter()
-        .find(|definition| definition.field_ids.len() == 2)
+        .find(|definition| definition.name == "traffic_light")
         .expect("both columns should share one group");
-    assert_eq!(group.field_ids.len(), 2);
+    assert_eq!(
+        group.group_id, created.group_id,
+        "Ensure must not re-mint the id"
+    );
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        high_water_after_create,
+        "appending through Ensure must not advance the high-water mark"
+    );
+    let expected_members: Vec<i32> = ["tl_red", "tl_yellow"]
+        .iter()
+        .map(|column| dataset.schema().field(column).unwrap().id)
+        .collect();
+    assert_eq!(group.field_ids, expected_members);
+    let object = read_group_object(&dataset, group.group_id).await;
+    assert_eq!(object.field_ids, expected_members);
 }
 
 /// A legacy `add_columns` call (no spec) must not land in a business group
@@ -1021,6 +1179,7 @@ async fn plain_add_columns_does_not_fill_a_named_group() {
         .await
         .unwrap();
     let before = group_refs(&dataset);
+    let high_water_before = dataset.manifest().max_column_group_id;
     let named = before
         .iter()
         .find(|(_, fields, _)| {
@@ -1048,6 +1207,29 @@ async fn plain_add_columns_does_not_fill_a_named_group() {
         .expect("named group must still exist");
     assert_eq!(after_named.1, named.1, "named group fields changed");
     assert_eq!(after_named.2, named.2, "named group object changed");
+    // Plain add never fills an existing group, even a named one with room: it
+    // mints one anonymous dataset-root group covering exactly the new column.
+    let unrelated_id = dataset.schema().field("unrelated").unwrap().id;
+    let new_definition = dataset
+        .manifest()
+        .column_groups
+        .iter()
+        .filter(|definition| definition.group_id != named.0)
+        .find(|definition| definition.field_ids.contains(&unrelated_id))
+        .expect("plain add must create a new group for the column");
+    assert_eq!(new_definition.name, "");
+    assert_eq!(new_definition.version, "");
+    assert_eq!(new_definition.base_id, None);
+    assert_eq!(new_definition.field_ids, vec![unrelated_id]);
+    assert_eq!(
+        new_definition.group_id,
+        high_water_before.unwrap_or(0) + 1,
+        "the anonymous group id comes from the high-water mark"
+    );
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        Some(new_definition.group_id)
+    );
 }
 
 /// Two business groups can live on two different registered bases (two
@@ -4400,14 +4582,10 @@ async fn append_and_compaction_write_grouped_fragments() {
         for file in &fragment.files {
             let tops = file_top_level_fields(file, &owners).expect("known fields");
             assert!(
-                dataset
-                    .manifest()
-                    .column_groups
-                    .iter()
-                    .any(|definition| {
-                        tops.iter()
-                            .all(|field| definition.field_ids.contains(field))
-                    }),
+                dataset.manifest().column_groups.iter().any(|definition| {
+                    tops.iter()
+                        .all(|field| definition.field_ids.contains(field))
+                }),
                 "file {:?} spans column groups",
                 file.path
             );
@@ -4567,8 +4745,31 @@ async fn compaction_regroups_rewritten_fragments() {
 async fn compact_files_consolidates_files_within_a_column_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let mut dataset = build(uri, true).await;
-    let expected = single_column_values(&dataset, "label_17").await;
+    // One base group of eight columns plus a named label group that receives
+    // one appended column per call, leaving eight files per fragment in that
+    // group until compaction consolidates them.
+    let mut dataset = write_grouped(uri, 8, FRAGMENTS).await;
+    for index in 0..8 {
+        let column = format!("label_{index:02}");
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(vec![(column.clone(), "col_0".to_string())]),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "labels".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::Ensure,
+                    columns: vec![column],
+                    base_id: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let expected = single_column_values(&dataset, "label_07").await;
     let groups_before: Vec<Vec<i32>> = dataset
         .manifest()
         .column_groups
@@ -4594,7 +4795,7 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         .iter()
         .filter_map(|reference| reference.manifest_size)
         .sum();
-    let projected_before = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_before = ProjectedDataset::open(uri, &["label_07"]).await.unwrap();
     let projected_before_bytes = projected_before
         .dataset()
         .table_state
@@ -4630,7 +4831,7 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         .iter()
         .filter_map(|reference| reference.manifest_size)
         .sum();
-    let projected_after = ProjectedDataset::open(uri, &["label_17"]).await.unwrap();
+    let projected_after = ProjectedDataset::open(uri, &["label_07"]).await.unwrap();
     let projected_after_bytes = projected_after
         .dataset()
         .table_state
@@ -4662,7 +4863,7 @@ async fn compact_files_consolidates_files_within_a_column_group() {
         groups_before, groups_after,
         "group definitions must not change"
     );
-    assert_eq!(single_column_values(&dataset, "label_17").await, expected);
+    assert_eq!(single_column_values(&dataset, "label_07").await, expected);
 
     // A second pass has nothing left to consolidate.
     let again = compact_files(&mut dataset, options, None).await.unwrap();
@@ -4720,7 +4921,12 @@ async fn regroup_splits_oversized_base_group() {
     // 16 base columns in one physical file, but the target group size is 8:
     // the initial split cannot break the base file, so it becomes one 16-column
     // group. Regroup must split it into two without moving rows.
-    let mut dataset = build_sized(uri, true, 16, 16, FRAGMENTS).await;
+    //
+    // The four extra columns get group ids 1..=4 from the V2 high-water
+    // allocator; legacy regroup still derives a split group's id from its
+    // smallest field id (8 here, TODO WP3/3A), so keep the labels below 8
+    // until regroup allocates ids from the high-water mark too.
+    let mut dataset = build_sized(uri, true, 16, 4, FRAGMENTS).await;
     let before = dataset
         .manifest()
         .column_groups
@@ -4883,13 +5089,20 @@ async fn batch_add_columns_writes_one_file_per_group() {
     // Eight base columns fill one group; the next sixteen columns form two
     // more groups of eight.
     let mut dataset = build_sized(uri, true, 8, 0, FRAGMENTS).await;
+    let before = dataset.manifest().column_groups.clone();
+    let high_water_before = dataset.manifest().max_column_group_id;
     let expected = single_column_values(&dataset, "col_0").await;
 
     let expressions = (0..16)
         .map(|index| (format!("batch_{index:02}"), "col_0".to_string()))
         .collect::<Vec<_>>();
     dataset
-        .add_columns(NewColumnTransform::SqlExpressions(expressions), None, None)
+        .add_columns_with_group_mode(
+            NewColumnTransform::SqlExpressions(expressions),
+            None,
+            None,
+            ColumnGroupMode::Fixed(8),
+        )
         .await
         .unwrap();
 
@@ -4898,6 +5111,25 @@ async fn batch_add_columns_writes_one_file_per_group() {
     for definition in &definitions {
         assert_eq!(definition.field_ids.len(), 8);
     }
+    // The base group is untouched; the two new groups are anonymous root
+    // groups allocated from the high-water mark.
+    assert_eq!(
+        definitions[0], before[0],
+        "the existing group must not change"
+    );
+    let high_water = high_water_before.unwrap_or(0);
+    for (offset, definition) in definitions[1..].iter().enumerate() {
+        assert!(
+            definition.name.is_empty() && definition.version.is_empty(),
+            "plain add mints anonymous groups"
+        );
+        assert_eq!(
+            definition.base_id, None,
+            "plain add groups live at the root"
+        );
+        assert_eq!(definition.group_id, high_water + 1 + offset as u32);
+    }
+    assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 2));
 
     // The sixteen new columns span two groups. A single file would span both
     // and stay in the root; the writer must emit one file per group instead.
@@ -5370,17 +5602,29 @@ async fn compact_files_consolidates_nested_column_groups() {
     let mut dataset = write_nested(uri, ColumnGroupMode::Fixed(4)).await;
     let expected = dataset.scan().try_into_batch().await.unwrap();
 
-    // Two struct backfills land in the same new group, so that group ends with
-    // two files per fragment until compaction merges them.
+    // Two struct backfills are placed in the same explicit group (`Ensure`
+    // creates it for the first call and appends the second), so that group
+    // ends with two files per fragment until compaction merges them. A plain
+    // `add_columns` would never fill the group created by the first call.
+    let nested_spec = || ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "nested_extra".to_string(),
+            version: "v1".to_string(),
+        },
+        mode: ColumnGroupWriteMode::Ensure,
+        columns: Vec::new(),
+        base_id: None,
+    };
     for column in ["s2", "s3"] {
         dataset
-            .add_columns(
+            .add_columns_with_groups(
                 NewColumnTransform::SqlExpressions(vec![(
                     column.to_string(),
                     "named_struct('a', c0, 'b', c1)".to_string(),
                 )]),
                 None,
                 None,
+                nested_spec(),
             )
             .await
             .unwrap();
@@ -5392,7 +5636,10 @@ async fn compact_files_consolidates_nested_column_groups() {
         .map(|fragment| fragment.files.len())
         .max()
         .unwrap_or(0);
-    assert_eq!(files_before, 3, "two add_columns append one file each");
+    assert_eq!(
+        files_before, 3,
+        "two appends put one file each in the group"
+    );
 
     let metrics = compact_files(
         &mut dataset,
@@ -5444,13 +5691,25 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
         .await
         .unwrap();
     // The first split anchors the all-column file, so the base group is wider
-    // than the requested width; only an explicit regroup may split it.
+    // than the requested width; only an explicit regroup may split it. The two
+    // added columns share one explicit group, so that group holds two files per
+    // fragment (a plain add would mint one anonymous group per call).
+    let extra_spec = |column: &str| ColumnGroupSpec {
+        key: ColumnGroupKey {
+            name: "extra".to_string(),
+            version: "v1".to_string(),
+        },
+        mode: ColumnGroupWriteMode::Ensure,
+        columns: vec![column.to_string()],
+        base_id: None,
+    };
     for column in ["e1", "e2"] {
         dataset
-            .add_columns(
+            .add_columns_with_groups(
                 NewColumnTransform::SqlExpressions(vec![(column.to_string(), "col_0".into())]),
                 None,
                 None,
+                extra_spec(column),
             )
             .await
             .unwrap();
@@ -5685,6 +5944,7 @@ async fn concurrent_add_columns_retry_keeps_both() {
 
     let mut left = Dataset::open(uri).await.unwrap();
     let mut right = Dataset::open(uri).await.unwrap();
+    let groups_before = left.manifest().column_groups.len();
     let left_add = left.add_columns(
         NewColumnTransform::SqlExpressions(vec![(
             "concurrent_left".to_string(),
@@ -5746,6 +6006,43 @@ async fn concurrent_add_columns_retry_keeps_both() {
     assert!(reopened.schema().field("concurrent_left").is_some());
     assert!(reopened.schema().field("concurrent_right").is_some());
     assert!(!reopened.manifest().column_manifests.is_empty());
+    // Both commits allocated group ids from the same high-water lineage without
+    // colliding: each new column owns its own anonymous root group, ids are
+    // unique and the high-water mark is the largest allocated id.
+    let definitions = &reopened.manifest().column_groups;
+    assert_eq!(
+        definitions.len(),
+        groups_before + 2,
+        "each retried add must mint one group"
+    );
+    let mut ids: Vec<u32> = definitions
+        .iter()
+        .map(|definition| definition.group_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), definitions.len(), "group ids must be unique");
+    assert_eq!(reopened.manifest().max_column_group_id, ids.last().copied());
+    for (column, expected_id) in [
+        (
+            "concurrent_left",
+            reopened.schema().field("concurrent_left").unwrap().id,
+        ),
+        (
+            "concurrent_right",
+            reopened.schema().field("concurrent_right").unwrap().id,
+        ),
+    ] {
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.field_ids.contains(&expected_id))
+            .unwrap_or_else(|| panic!("{column} must be owned by a group"));
+        assert_eq!(definition.field_ids, vec![expected_id], "{column} group");
+        assert!(definition.name.is_empty() && definition.version.is_empty());
+        assert_eq!(definition.base_id, None);
+        let object = read_group_object(&reopened, definition.group_id).await;
+        assert_eq!(object.field_ids, definition.field_ids);
+    }
     assert_eq!(
         single_column_values(&reopened, "concurrent_left").await,
         single_column_values(&reopened, "concurrent_right").await
@@ -6736,6 +7033,8 @@ async fn add_columns_creates_multiple_groups_atomically() {
 
     let version_before = dataset.version_id();
     let before = group_refs(&dataset);
+    let definitions_before = dataset.manifest().column_groups.clone();
+    let high_water_before = dataset.manifest().max_column_group_id;
     let refs_before = dataset.manifest().column_manifests.clone();
     let transforms = NewColumnTransform::SqlExpressions(vec![
         ("tl_red".to_string(), "col_0".to_string()),
@@ -6786,6 +7085,25 @@ async fn add_columns_creates_multiple_groups_atomically() {
         assert_eq!(fields, new_fields, "existing group {id} changed fields");
         assert_eq!(path, new_path, "existing group {id} changed object");
     }
+    // Both new groups are allocated from the high-water mark in one commit,
+    // and existing definitions stay byte-for-byte unchanged.
+    let definitions_after = dataset.manifest().column_groups.clone();
+    for old in &definitions_before {
+        let new = definitions_after
+            .iter()
+            .find(|definition| definition.group_id == old.group_id)
+            .unwrap_or_else(|| panic!("existing definition {old:?} disappeared"));
+        assert_eq!(old, new, "existing definition {old:?} changed");
+    }
+    let high_water = high_water_before.unwrap_or(0);
+    let mut new_ids: Vec<u32> = definitions_after
+        .iter()
+        .filter(|definition| !definitions_before.contains(definition))
+        .map(|definition| definition.group_id)
+        .collect();
+    new_ids.sort_unstable();
+    assert_eq!(new_ids, vec![high_water + 1, high_water + 2]);
+    assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 2));
     assert!(
         dataset
             .manifest()
@@ -8467,17 +8785,18 @@ async fn compaction_remap_preserves_base_group_owned_index() {
 
     let reopened = Dataset::open(uri).await.unwrap();
     let loaded = reopened.load_indices_by_name("tl_red_idx").await.unwrap();
-    assert_eq!(loaded.len(), 1, "compaction must keep the group-owned index");
+    assert_eq!(
+        loaded.len(),
+        1,
+        "compaction must keep the group-owned index"
+    );
     assert_eq!(
         loaded[0].base_id,
         Some(1),
         "a remapped base-owned index must stay on its base"
     );
     assert!(
-        base1
-            .path()
-            .join(loaded[0].uuid.to_string())
-            .is_dir(),
+        base1.path().join(loaded[0].uuid.to_string()).is_dir(),
         "the remapped segment files must be written on the group's base"
     );
     assert!(
@@ -8617,9 +8936,7 @@ async fn composite_drop_index_does_not_revive_group_owned_index() {
         dataset.manifest.version,
         Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
             "drop_index",
-            vec![Action::DropIndex(
-                DropIndex::try_new("tl_red_idx").unwrap(),
-            )],
+            vec![Action::DropIndex(DropIndex::try_new("tl_red_idx").unwrap())],
         )])),
         None,
     );

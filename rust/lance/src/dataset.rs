@@ -84,6 +84,7 @@ pub(crate) mod overlay;
 pub mod progress;
 pub mod projected;
 pub use lance_table_runtime::refs;
+mod group_actions;
 pub mod retrieval;
 pub mod rowids;
 pub mod scanner;
@@ -4242,11 +4243,14 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 impl Dataset {
     /// Append new columns to the dataset.
     ///
-    /// New columns keep the legacy placement: on a table with persisted
-    /// column groups they are packed into groups with room, otherwise they
-    /// share the fragment's single file. Use
-    /// [`Self::add_columns_with_groups`] to place a batch into a
-    /// business-named group.
+    /// On an L0 table (no column-group state) new columns keep the legacy
+    /// placement: they share the fragment's single file, or follow a persisted
+    /// layout when one is configured. On a table carrying column-group state
+    /// the call commits one V2 composite: by default every new top-level
+    /// column joins a new anonymous dataset-root group, and existing groups are
+    /// never filled. Use [`Self::add_columns_with_group_mode`] to choose the
+    /// grouping mode, or [`Self::add_columns_with_groups`] to place a batch
+    /// into a business-named group.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
@@ -4272,17 +4276,47 @@ impl Dataset {
             batch_size,
             transaction_properties,
             &[],
+            ColumnGroupMode::Auto,
         )
         .await
     }
 
+    /// Append new columns to a grouped table with an explicit group mode.
+    ///
+    /// `mode` applies only when the table already carries column-group state
+    /// (including an empty layout whose groups were all dropped); on an L0
+    /// table the call keeps the legacy behavior and creates no groups.
+    ///
+    /// * `Auto` (the default of [`Self::add_columns`]): the call creates one
+    ///   new anonymous dataset-root group holding all of its new top-level
+    ///   columns.
+    /// * `Fixed(n)`: the call's new top-level columns are split, in order, into
+    ///   anonymous dataset-root groups of at most `n` columns.
+    /// * `Disabled`: not supported on a grouped table yet, because new columns
+    ///   would have to stay ungrouped at the root; returns
+    ///   [`Error::NotSupported`](lance_core::Error::NotSupported).
+    ///
+    /// No mode ever adds columns to an existing group; use
+    /// [`Self::add_columns_with_groups`] with an `Append` or `Ensure` spec for
+    /// that.
+    pub async fn add_columns_with_group_mode(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        mode: ColumnGroupMode,
+    ) -> Result<()> {
+        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None, &[], mode)
+            .await
+    }
+
     /// Append new columns and place them in a business-named column group.
     ///
-    /// The group key is persisted in the new fields' metadata; a
-    /// `NewGeneration` creates a new group, `Append` grows an existing one, and
-    /// `Ensure` does either. This convenience method accepts one group per
-    /// call; use [`Self::add_columns_with_group_specs`] to place one batch in
-    /// multiple groups atomically.
+    /// On a grouped table the batch commits as one V2 composite: a
+    /// `NewGeneration` mints a new named group, `Append` grows an existing one
+    /// (the key must exist), and `Ensure` does either. This convenience method
+    /// accepts one group per call; use [`Self::add_columns_with_group_specs`]
+    /// to place one batch in multiple groups atomically.
     ///
     /// The group's fields are not auto-filled with later columns; callers
     /// choose the group for every batch explicitly.
@@ -4304,7 +4338,9 @@ impl Dataset {
     /// the specs must cover each new top-level column exactly once. The writer
     /// emits one file per group per fragment and can place each group's file on
     /// its own registered base. Existing groups and data files are never
-    /// rewritten unless named by an `Append` or `Ensure` spec.
+    /// rewritten unless named by an `Append` or `Ensure` spec. All specs,
+    /// fields and files land in one atomic commit; on an L0 table (no
+    /// column-group state) the call is refused.
     pub async fn add_columns_with_group_specs(
         &mut self,
         transforms: NewColumnTransform,
@@ -4312,8 +4348,16 @@ impl Dataset {
         batch_size: Option<u32>,
         column_groups: Vec<ColumnGroupSpec>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size, None, &column_groups)
-            .await
+        schema_evolution::add_columns(
+            self,
+            transforms,
+            read_columns,
+            batch_size,
+            None,
+            &column_groups,
+            ColumnGroupMode::Auto,
+        )
+        .await
     }
 
     /// List the persisted column groups, including their business names when

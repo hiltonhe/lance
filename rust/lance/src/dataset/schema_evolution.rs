@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::fragment::FileFragment;
+use super::group_actions::{self, AddColumnsGrouping};
 use super::hash_joiner::HashJoiner;
 use super::updater::ColumnGroupWriteTarget;
 use super::{
@@ -52,11 +53,12 @@ use lance_file::version::ConcreteFileVersion;
 use lance_table::format::column_manifest::{COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY};
 use lance_table::format::{
     ColumnGroupDefinition, ColumnManifestRef, DataFile, Fragment,
-    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
-    apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
+    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, apply_column_metadata_alteration,
+    overlay::TOMBSTONE_FIELD_ID, plan_metadata_alter_columns,
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
+use lance_table_runtime::write::ColumnGroupMode;
 
 pub use lance_table::format::ColumnAlteration;
 
@@ -444,7 +446,9 @@ fn column_group_key(definition: &ColumnGroupDefinition) -> Option<(String, Strin
 ///
 /// Definitions and references are validated one-to-one, so the reference for a
 /// definition only contributes its pointer fields (`manifest_path`/size).
-fn manifest_column_groups(dataset: &Dataset) -> Result<Vec<(ColumnGroupDefinition, ColumnManifestRef)>> {
+fn manifest_column_groups(
+    dataset: &Dataset,
+) -> Result<Vec<(ColumnGroupDefinition, ColumnManifestRef)>> {
     let definitions = dataset.manifest.effective_column_groups()?;
     let mut groups = Vec::with_capacity(definitions.len());
     for definition in definitions {
@@ -661,8 +665,7 @@ pub(super) async fn name_column_group(
         if other.group_id == group_id {
             continue;
         }
-        if column_group_key(other).is_some_and(|key| key.0 == name && key.1 == version)
-        {
+        if column_group_key(other).is_some_and(|key| key.0 == name && key.1 == version) {
             return Err(Error::invalid_input(format!(
                 "column group `{name}` version `{version}` already names group {}",
                 other.group_id
@@ -804,9 +807,7 @@ fn column_group_by_key(
         .manifest
         .effective_column_groups()?
         .into_iter()
-        .find(|definition| {
-            column_group_key(definition).is_some_and(|existing| &existing == key)
-        }))
+        .find(|definition| column_group_key(definition).is_some_and(|existing| &existing == key)))
 }
 
 /// Keep appends on the base that already owns the group. A caller may omit
@@ -847,7 +848,7 @@ fn validate_column_group_targets(dataset: &Dataset, specs: &[ColumnGroupSpec]) -
     if specs.is_empty() {
         return Ok(());
     }
-    if dataset.manifest.column_manifests.is_empty() {
+    if !dataset.manifest.has_column_groups() {
         return Err(Error::invalid_input(
             "add_columns_with_groups requires a table that already has column groups; \
              create it with ColumnGroupMode or run Dataset::regroup_column_groups first"
@@ -942,69 +943,6 @@ fn validate_column_group_targets(dataset: &Dataset, specs: &[ColumnGroupSpec]) -
     Ok(())
 }
 
-/// Validate that the output schema and group specs describe exactly the same
-/// set of new top-level columns, then build explicit writer targets for a
-/// multi-group call.
-fn prepare_column_group_targets(
-    specs: &[ColumnGroupSpec],
-    output_schema: &ArrowSchema,
-) -> Result<Option<Vec<ColumnGroupWriteTarget>>> {
-    if specs.is_empty() {
-        return Ok(None);
-    }
-    let output_fields: HashSet<&str> = output_schema
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str())
-        .collect();
-    if specs.len() == 1 && specs[0].columns.is_empty() {
-        return Ok(None);
-    }
-
-    let mut covered: HashSet<&str> = HashSet::with_capacity(output_fields.len());
-    for spec in specs {
-        if spec.columns.is_empty() {
-            return Err(Error::invalid_input(
-                "when adding multiple column groups in one call, every group must list its columns"
-                    .to_string(),
-            ));
-        }
-        for column in &spec.columns {
-            if !output_fields.contains(column.as_str()) {
-                return Err(Error::invalid_input(format!(
-                    "column `{column}` was not added by this call"
-                )));
-            }
-            if !covered.insert(column.as_str()) {
-                return Err(Error::invalid_input(format!(
-                    "column `{column}` is listed in more than one column group"
-                )));
-            }
-        }
-    }
-    if let Some(missing) = output_fields
-        .iter()
-        .find(|field| !covered.contains(**field))
-    {
-        return Err(Error::invalid_input(format!(
-            "new column `{missing}` is not assigned to a column group"
-        )));
-    }
-
-    if specs.len() == 1 {
-        return Ok(None);
-    }
-    Ok(Some(
-        specs
-            .iter()
-            .map(|spec| ColumnGroupWriteTarget {
-                columns: spec.columns.iter().cloned().collect(),
-                base_id: spec.base_id,
-            })
-            .collect(),
-    ))
-}
-
 fn apply_column_group_metadata(
     dataset: &Dataset,
     schema: &mut Schema,
@@ -1080,14 +1018,38 @@ pub(super) async fn add_columns_to_fragments(
     fragments: &[FileFragment],
     batch_size: Option<u32>,
     column_groups: &[ColumnGroupSpec],
+    grouping: AddColumnsGrouping,
 ) -> Result<(Vec<Fragment>, Schema, Vec<Fragment>, bool)> {
     validate_column_group_targets(dataset, column_groups)?;
     let normalized_column_groups = normalize_column_group_targets(dataset, column_groups)?;
     let column_groups = normalized_column_groups.as_slice();
-    let target_base = if column_groups.len() == 1 {
-        column_groups[0].base_id
-    } else {
-        None
+    // A grouped table plans its writer placement per group before any data is
+    // written: one file per target group, on that group's base. On the legacy
+    // L0 path the writer keeps its single-file/auto-split behavior.
+    let plan_writer = |output_schema: &ArrowSchema| -> Result<(
+        bool,
+        Option<u32>,
+        Option<Vec<ColumnGroupWriteTarget>>,
+    )> {
+        if grouping.is_v2() {
+            let output_top_names: Vec<String> = output_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            let targets = group_actions::plan_writer_targets(
+                dataset.manifest.as_ref(),
+                &output_top_names,
+                column_groups,
+                grouping,
+            )?;
+            Ok((true, None, Some(targets)))
+        } else {
+            // Legacy: specs cannot reach here (validation rejects them without
+            // column groups), so every new column is split from the persisted
+            // layout and written to the root.
+            Ok((true, None, None))
+        }
     };
     let only_nulls = adds_only_nulls(dataset, &transforms)?;
     reject_partial_add_on_mem_wal(dataset, only_nulls).await?;
@@ -1116,9 +1078,8 @@ pub(super) async fn add_columns_to_fragments(
     let (output_schema, new_fragments, fragments_to_cleanup) = match transforms {
         NewColumnTransform::BatchUDF(udf) => {
             check_names(udf.output_schema.as_ref())?;
-            let explicit_targets =
-                prepare_column_group_targets(column_groups, udf.output_schema.as_ref())?;
-            let split_by_column_group = column_groups.is_empty() || explicit_targets.is_some();
+            let (split_by_column_group, target_base, explicit_targets) =
+                plan_writer(udf.output_schema.as_ref())?;
             let result = add_columns_impl(
                 fragments,
                 read_columns,
@@ -1184,9 +1145,8 @@ pub(super) async fn add_columns_to_fragments(
                     .collect::<Result<Vec<_>>>()?,
             ));
             check_names(output_schema.as_ref())?;
-            let explicit_targets =
-                prepare_column_group_targets(column_groups, output_schema.as_ref())?;
-            let split_by_column_group = column_groups.is_empty() || explicit_targets.is_some();
+            let (split_by_column_group, target_base, explicit_targets) =
+                plan_writer(output_schema.as_ref())?;
 
             let schema_ref = output_schema.clone();
             let mapper = move |batch: &RecordBatch| {
@@ -1226,9 +1186,8 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::Stream(stream) => {
             let output_schema = stream.schema();
             check_names(output_schema.as_ref())?;
-            let explicit_targets =
-                prepare_column_group_targets(column_groups, output_schema.as_ref())?;
-            let split_by_column_group = column_groups.is_empty() || explicit_targets.is_some();
+            let (split_by_column_group, target_base, explicit_targets) =
+                plan_writer(output_schema.as_ref())?;
             let fragments = add_columns_from_stream(
                 fragments,
                 stream,
@@ -1244,9 +1203,8 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::Reader(reader) => {
             let output_schema = reader.schema();
             check_names(output_schema.as_ref())?;
-            let explicit_targets =
-                prepare_column_group_targets(column_groups, output_schema.as_ref())?;
-            let split_by_column_group = column_groups.is_empty() || explicit_targets.is_some();
+            let (split_by_column_group, target_base, explicit_targets) =
+                plan_writer(output_schema.as_ref())?;
             let stream = reader.into_stream();
             let fragments = add_columns_from_stream(
                 fragments,
@@ -1262,7 +1220,10 @@ pub(super) async fn add_columns_to_fragments(
         }
         NewColumnTransform::AllNulls(output_schema) => {
             check_names(output_schema.as_ref())?;
-            prepare_column_group_targets(column_groups, output_schema.as_ref())?;
+            // All-null columns are metadata-only (no files are written), but the
+            // group placement must still be validated and the new groups
+            // persisted as empty (S2) definitions.
+            let _ = plan_writer(output_schema.as_ref())?;
 
             // AllNulls is metadata-only; missing columns are synthesized as nulls at
             // read time. The first new node on each path must be nullable: a new
@@ -1430,8 +1391,23 @@ pub(super) async fn add_columns(
     batch_size: Option<u32>,
     transaction_properties: Option<HashMap<String, String>>,
     column_groups: &[ColumnGroupSpec],
+    group_mode: ColumnGroupMode,
 ) -> Result<()> {
-    let (fragments, schema, _fragments_to_cleanup, preserves_nullability) =
+    // A table carrying column-group state (including an empty B layout with
+    // only the high-water mark and layout flag left) commits through one V2
+    // composite: the group state is explicit in the transaction, never derived
+    // from field metadata or files at publish. L0 tables keep the legacy
+    // `Merge`/`MergeDelta` path.
+    let grouping = if dataset.manifest.has_column_groups() {
+        if column_groups.is_empty() {
+            AddColumnsGrouping::Plain(group_mode)
+        } else {
+            AddColumnsGrouping::Specs
+        }
+    } else {
+        AddColumnsGrouping::Legacy
+    };
+    let (fragments, schema, fragments_to_cleanup, preserves_nullability) =
         add_columns_to_fragments(
             dataset,
             transforms,
@@ -1439,8 +1415,40 @@ pub(super) async fn add_columns(
             &dataset.get_fragments(),
             batch_size,
             column_groups,
+            grouping,
         )
         .await?;
+
+    if grouping.is_v2() {
+        let actions = match group_actions::build_add_columns_actions(
+            dataset.manifest.as_ref(),
+            &schema,
+            &fragments,
+            column_groups,
+            grouping,
+        ) {
+            Ok(actions) => actions,
+            Err(error) => {
+                // The commit was never attempted, so the files this call wrote
+                // are certainly unreferenced and can be removed now.
+                cleanup_new_column_data_files(&dataset.get_fragments(), &fragments_to_cleanup)
+                    .await;
+                return Err(error);
+            }
+        };
+        if actions.is_empty() {
+            // The call added no fields and wrote no files (for example an empty
+            // all-null schema): the schema and fragments are unchanged.
+            return Ok(());
+        }
+        let operation = group_actions::add_columns_operation(actions);
+        let transaction = TransactionBuilder::new(dataset.manifest.version, operation)
+            .transaction_properties(transaction_properties.map(Arc::new))
+            .build();
+        return dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await;
+    }
 
     // On a column-group table the transaction only needs the files this
     // operation adds. The builder expands it against the manifest it builds
