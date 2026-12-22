@@ -282,19 +282,20 @@ async fn overwrite_of_an_empty_b_layout_requires_specs_and_keeps_the_high_water(
     let l0_version = dataset.version_id();
     assert!(!dataset.manifest().has_column_groups());
 
-    // Group it, then restore the pre-group snapshot. The restore keeps the B
-    // layout sticky: empty definitions, no refs, high-water mark and flags.
+    // Enable grouping with a persisted pack size so the next commit splits the
+    // legacy files into groups, then restore the pre-group snapshot. The
+    // restore keeps the B layout sticky: empty definitions, no refs,
+    // high-water mark and flags. (The implicit zero-argument regroup is gone;
+    // M7 replaces the remaining `initial_groups` path.)
     dataset
         .update_config([("lance.column_groups.pack_size", "1")])
         .await
         .unwrap();
-    dataset.regroup_column_groups().await.unwrap();
     let grouped = Dataset::open(uri).await.unwrap();
     let high_water = grouped
         .manifest()
         .max_column_group_id
         .expect("a grouped layout has a high-water mark");
-    assert!(high_water >= 1);
     let mut old = grouped.checkout_version(l0_version).await.unwrap();
     old.restore().await.unwrap();
 
@@ -1347,11 +1348,9 @@ async fn l0_overwrite_keeps_the_upstream_path() {
     );
 }
 
-/// A plain (L0) overwrite keeps the upstream path: `regroup_column_groups` is
-/// accepted there (a B-layout table rejects it and requires explicit specs).
-/// Without a persisted group width the post-write regroup is a no-op, so the
-/// table stays plain; once a width is configured on a plain table, the first
-/// commit already groupifies it (`initial_groups`), which is the B path.
+/// A plain (L0) overwrite keeps the upstream path and ignores the legacy
+/// `regroup_column_groups` flag: automatic regrouping is gone, so the table
+/// stays plain (a B-layout table rejects the flag or requires explicit specs).
 #[tokio::test]
 async fn l0_overwrite_with_regroup_flag_stays_plain_without_a_width() {
     let dir = tempfile::tempdir().unwrap();

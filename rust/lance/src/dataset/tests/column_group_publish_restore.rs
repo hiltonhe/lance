@@ -553,13 +553,14 @@ async fn restore_to_a_pre_group_version_publishes_an_empty_b_layout() {
     let l0_version = dataset.version_id();
     assert!(!dataset.manifest().has_column_groups());
 
-    // Enable grouping and regroup the all-column files into per-group files:
-    // this produces the first B version.
+    // Enable grouping: the first commit with a persisted pack size splits the
+    // legacy files into groups (`initial_groups`), producing the first B
+    // version. (The implicit zero-argument regroup is gone; M7 replaces the
+    // remaining `initial_groups` path.)
     dataset
         .update_config([("lance.column_groups.pack_size", "1")])
         .await
         .unwrap();
-    dataset.regroup_column_groups().await.unwrap();
     let grouped = Dataset::open(uri).await.unwrap();
     assert!(grouped.manifest().has_column_groups());
     let high_water = grouped.manifest().max_column_group_id;
@@ -638,7 +639,8 @@ async fn restore_to_a_pre_group_version_rejects_true_extra_base_data() {
         "precondition: the L0 target stores data on the true extra base"
     );
 
-    // Rewrite the data at the root (an L0 overwrite), then regroup it into a B
+    // Rewrite the data at the root (an L0 overwrite), then enable grouping
+    // with a persisted pack size so the next commit splits it into a B
     // version. The older L0 version still holds the true-base data.
     let schema = ab_schema();
     let batches = ab_batches(&schema, 2);
@@ -659,7 +661,6 @@ async fn restore_to_a_pre_group_version_rejects_true_extra_base_data() {
         .update_config([("lance.column_groups.pack_size", "1")])
         .await
         .unwrap();
-    dataset.regroup_column_groups().await.unwrap();
     let grouped = Dataset::open(uri).await.unwrap();
     assert!(grouped.manifest().has_column_groups());
     let latest_before = grouped.version_id();

@@ -85,6 +85,7 @@ pub mod progress;
 pub mod projected;
 pub use lance_table_runtime::refs;
 mod group_actions;
+mod regroup_plan;
 pub mod retrieval;
 pub mod rowids;
 pub mod scanner;
@@ -169,6 +170,7 @@ pub use lance_table_runtime::MissingRowPolicy;
 pub use lazy::LazyDataset;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use projected::ProjectedDataset;
+pub use regroup_plan::{RegroupColumnGroupsRequest, RegroupGroup};
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, ColumnGroupInfo, ColumnGroupKey, ColumnGroupSpec,
     ColumnGroupWriteMode, NewColumnTransform, UDFCheckpointStore,
@@ -919,45 +921,52 @@ impl Dataset {
         dest: impl Into<WriteDestination<'_>>,
         params: Option<WriteParams>,
     ) -> Result<Self> {
-        let mut builder = InsertBuilder::new(dest);
-        if let Some(params) = &params {
-            builder = builder.with_params(params);
-        }
-        let mut dataset = Box::pin(
-            builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
-        )
-        .await?;
-        // A grouped write is committed as one V2 composite whose files are
-        // already split by group, so it needs no tail regroup. That covers a
-        // grouped create (a column-group mode or explicit specs) and a grouped
-        // overwrite (explicit specs on a B-layout table, including an
-        // overwrite that created a new grouped table). On a plain (L0)
-        // overwrite `regroup_column_groups` still runs the legacy tail regroup.
-        let v2_grouped_write = params.as_ref().is_some_and(|params| {
-            let v2_create = matches!(params.mode, WriteMode::Create)
+        let dest = dest.into();
+        if let Some(params) = &params
+            && params.regroup_column_groups
+        {
+            // Automatic regrouping is gone: a column-group table only changes
+            // its group layout through an explicit regroup request. A plain
+            // (L0) write ignores the legacy flag and never activates grouping
+            // implicitly.
+            let creates_grouped = matches!(params.mode, WriteMode::Create)
                 && (!matches!(
                     params.column_groups,
                     crate::dataset::ColumnGroupMode::Disabled
                 ) || !params.column_group_specs.is_empty());
-            let v2_overwrite = matches!(params.mode, WriteMode::Overwrite)
-                && !params.column_group_specs.is_empty();
-            v2_create || v2_overwrite
-        });
-        let apply_column_groups = params.as_ref().is_some_and(|params| {
-            !v2_grouped_write
-                && (params.regroup_column_groups
-                    || (matches!(params.mode, WriteMode::Create)
-                        && !matches!(
-                            params.column_groups,
-                            crate::dataset::ColumnGroupMode::Disabled
-                        )))
-        });
-        if apply_column_groups {
-            // Keep the compaction/repack state machine out of this future's
-            // layout: it is large enough to hit the compiler's query depth
-            // limit in downstream callers.
-            Box::pin(crate::dataset::optimize::regroup_columns(&mut dataset)).await?;
+            let appends_to_grouped = matches!(params.mode, WriteMode::Append)
+                && match &dest {
+                    WriteDestination::Dataset(dataset) => {
+                        dataset.manifest.has_column_groups()
+                    }
+                    WriteDestination::Uri(uri) => Dataset::open(uri)
+                        .await
+                        .map(|dataset| dataset.manifest.has_column_groups())
+                        .unwrap_or(false),
+                };
+            // Overwriting a grouped table is judged by the writer, which
+            // rejects a missing spec list or the legacy flag with its own
+            // actionable errors.
+            if creates_grouped || appends_to_grouped {
+                return Err(Error::not_supported(
+                    "regroup_column_groups (automatic regrouping) is not supported for a \
+                     column-group dataset; pass an explicit RegroupColumnGroupsRequest to \
+                     Dataset::regroup_column_groups instead"
+                        .to_string(),
+                ));
+            }
         }
+        let mut builder = InsertBuilder::new(dest);
+        if let Some(params) = &params {
+            builder = builder.with_params(params);
+        }
+        let dataset = Box::pin(
+            builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
+        )
+        .await?;
+        // A grouped write commits as one V2 composite whose files are already
+        // split by group, so no tail regroup runs here. Plain writes stay
+        // plain: grouping is never activated implicitly by a data write.
         Ok(dataset)
     }
 
@@ -1180,6 +1189,18 @@ impl Dataset {
             mode: WriteMode::Append,
             ..params.unwrap_or_default()
         };
+        if write_params.regroup_column_groups && self.manifest.has_column_groups() {
+            // Automatic regrouping is gone: an explicit
+            // `RegroupColumnGroupsRequest` is the only way to change a grouped
+            // table's layout. A plain (L0) table ignores the legacy flag and
+            // stays plain.
+            return Err(Error::not_supported(
+                "regroup_column_groups (automatic regrouping) is not supported for a \
+                 column-group dataset; pass an explicit RegroupColumnGroupsRequest to \
+                 Dataset::regroup_column_groups instead"
+                    .to_string(),
+            ));
+        }
 
         let new_dataset = InsertBuilder::new(WriteDestination::Dataset(Arc::new(self.clone())))
             .with_params(&write_params)
@@ -1188,25 +1209,56 @@ impl Dataset {
 
         *self = new_dataset;
 
-        if write_params.regroup_column_groups {
-            Box::pin(crate::dataset::optimize::regroup_columns(self)).await?;
-        }
-
         Ok(())
     }
 
-    /// Rewrite this dataset's cross-group data files into per-column-group
-    /// files.
+    /// Explicitly regroup, split, merge, rename or rebase column groups.
     ///
-    /// This is a no-op for a dataset without column groups, or when every
-    /// fragment already has per-group files. It uses the repack task, so rows
-    /// do not move and fragment ids, row addresses, deletions, overlays and
-    /// index coverage are preserved. See
-    /// [`crate::dataset::optimize::regroup_columns`] for the standalone form.
+    /// `request` states which existing groups take part (`source_groups`) and
+    /// how their fields are partitioned into result groups. A result group
+    /// either retains a source group (`retain`, keeping its id) or mints a new
+    /// group with a fresh id from the high-water mark. The result groups'
+    /// columns must form an exact partition of the source groups' fields;
+    /// nothing is inferred (no default retention, no width-based packing, no
+    /// derived names).
+    ///
+    /// The whole change commits as one atomic V2 composite: fragments whose
+    /// files are not already one file per result group on the result group's
+    /// base are rewritten without moving rows (fragment ids, row addresses,
+    /// deletions, overlays and index coverage are preserved), then the group
+    /// definitions are updated, added and dropped in the same version.
+    ///
+    /// Rules enforced before anything is written:
+    /// * `source_groups` is non-empty, unique and every group exists;
+    /// * every result group names top-level columns of the source groups, and
+    ///   the result groups partition the source fields exactly once;
+    /// * each source group is retained at most once and a retained group keeps
+    ///   at least one of its current fields; unretained sources are dropped;
+    /// * new groups are anonymous (`name`/`version` both absent or empty) or
+    ///   named (both non-empty); retained groups keep their key unless renamed,
+    ///   and `Some("")`/`Some("")` anonymizes them; final named keys are unique;
+    /// * a new group defaults to the dataset root; an explicit base must be a
+    ///   registered `is_dataset_root=false` base; a retained group keeps its
+    ///   base unless `base_id` or `clear_base` changes it; a result group
+    ///   merging fields from more than one source must state its base
+    ///   explicitly; blob fields stay at the root;
+    /// * the result layout fits the writer's per-fragment file limit;
+    /// * a group-owned index keeps its owner group, all of its dependency
+    ///   columns and its base: dropping the owner, moving a dependency column
+    ///   to another result group, or changing the owner's base is rejected
+    ///   (drop or rebuild the index first). Root/global indices are untouched.
+    ///
+    /// An identity plan (no definition change, no data rewrite) returns
+    /// `Ok(None)` without committing. A rejected or failed plan publishes no
+    /// version. Returns the rewritten-fragment and file counts otherwise.
     pub async fn regroup_column_groups(
         &mut self,
+        request: crate::dataset::RegroupColumnGroupsRequest,
     ) -> Result<Option<crate::dataset::optimize::RegroupMetrics>> {
-        Box::pin(crate::dataset::optimize::regroup_columns(self)).await
+        Box::pin(crate::dataset::optimize::regroup_column_groups(
+            self, request,
+        ))
+        .await
     }
 
     /// Open a lazy, read-only view of a dataset.

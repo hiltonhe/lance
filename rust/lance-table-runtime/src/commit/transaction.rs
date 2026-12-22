@@ -67,7 +67,13 @@ pub(super) async fn build_config_for_attempt(
 ) -> Result<ManifestBuildConfig> {
     let mut config = build_config
         .clone()
-        .with_timestamp_nanos(hooks.timestamp_nanos());
+        .with_timestamp_nanos(hooks.timestamp_nanos())
+        // The manifest this attempt builds on carries its complete logical
+        // state: a commit only ever starts from an opened table, never from a
+        // root-only lazy/projected snapshot. Applying a group action may then
+        // trust that an empty group has no hidden data files (for example when
+        // dropping a committed group placed on a false base).
+        .with_column_groups_loaded(dataset.manifest.has_column_groups());
     if let Operation::DataReplacement { replacements, .. } = &transaction.operation {
         let context = dataset.read_context().without_metadata_cache();
         use futures::{StreamExt, TryStreamExt, stream};

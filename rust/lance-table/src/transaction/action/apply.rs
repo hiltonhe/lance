@@ -680,6 +680,21 @@ impl WorkingManifest {
         Ok(())
     }
 
+    /// Whether the landing manifest's column-group objects were loaded into its
+    /// fragments.
+    ///
+    /// The commit entry sets the build config's flag when the manifest it
+    /// builds on carries column-group state. It is `false` for a direct
+    /// `build_manifest` call, a staged/uncommitted working manifest, and a
+    /// root-only snapshot, so actions that must see group data stay
+    /// conservative unless the caller certified the manifest is complete.
+    /// [`DropColumnGroup`](super::DropColumnGroup) uses it to allow dropping an
+    /// empty committed group on a false base only when no group data file was
+    /// hidden from the view.
+    pub(in crate::transaction::action) fn group_manifests_loaded(&self) -> bool {
+        self.build_config.column_groups_loaded()
+    }
+
     /// Merge spilled row lineage loaded for fragments a later step touches.
     ///
     /// Missing sequence slots on an existing fragment entry are filled in, and

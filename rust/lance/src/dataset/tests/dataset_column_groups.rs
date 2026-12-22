@@ -31,7 +31,8 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, Transaction};
 use crate::dataset::{
     BatchUDF, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
-    CreateColumnGroupSpec, NewColumnTransform, WriteMode, WriteParams,
+    CreateColumnGroupSpec, NewColumnTransform, RegroupColumnGroupsRequest, RegroupGroup, WriteMode,
+    WriteParams,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -678,7 +679,7 @@ async fn fixed_width_beyond_the_writer_limit_is_rejected() {
 }
 
 /// An explicit regroup must not create a layout the writer would refuse to
-/// maintain later.
+/// maintain later, and a rejected plan publishes nothing.
 #[tokio::test]
 async fn regroup_rejects_more_groups_than_the_writer_limit() {
     let dir = tempfile::tempdir().unwrap();
@@ -697,17 +698,38 @@ async fn regroup_rejects_more_groups_than_the_writer_limit() {
     )
     .await
     .unwrap();
-    dataset
-        .update_config([("lance.column_groups.pack_size", "1")])
-        .await
-        .unwrap();
-
+    // Split every source group into one-column result groups: 544 groups,
+    // above the 256-file-per-fragment writer limit.
+    let mut request = RegroupColumnGroupsRequest::new();
+    for group in dataset.list_column_groups().unwrap() {
+        request.source_groups.push(group.group_id);
+        for (position, field_id) in group.field_ids.iter().enumerate() {
+            let name = dataset.schema().field_by_id(*field_id).unwrap().name.clone();
+            if position == 0 {
+                request
+                    .groups
+                    .push(RegroupGroup::retain(group.group_id, [name]));
+            } else {
+                request.groups.push(RegroupGroup::new([name]));
+            }
+        }
+    }
+    assert_eq!(request.groups.len(), 544);
+    let version_before = dataset.version_id();
+    let definitions_before = dataset.manifest().column_groups.clone();
     let error = dataset
-        .regroup_column_groups()
+        .regroup_column_groups(request)
         .await
         .err()
         .expect("544 groups per fragment must be rejected");
     assert!(error.to_string().contains("above the limit"), "{error}");
+    assert!(error.to_string().contains("regroup"), "{error}");
+    assert_eq!(
+        dataset.version_id(),
+        version_before,
+        "a rejected regroup must not publish a version"
+    );
+    assert_eq!(dataset.manifest().column_groups, definitions_before);
 }
 
 /// A plain add that would take the layout over the writer limit is refused with
@@ -2922,7 +2944,7 @@ async fn column_group_benchmark() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let (schema, batches) = bench_batches(columns, fragments);
-        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+        let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema.clone());
         let start = std::time::Instant::now();
         let dataset = Dataset::write(
             reader,
@@ -2958,12 +2980,14 @@ async fn column_group_benchmark() {
         bench_reads(uri, &format!("{columns}x{fragments}-w{pack_size}")).await;
         drop(dir);
 
-        // Old path: one all-column file, then a regrouping rewrite.
+        // Old path: one all-column file, then an explicit-spec overwrite that
+        // rebuilds the layout with the target width (the implicit L0-to-B
+        // regroup is gone; this measures the rebuild equivalent).
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let (schema, batches) = bench_batches(columns, fragments);
-        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-        let mut dataset = Dataset::write(
+        let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema.clone());
+        let plain = Dataset::write(
             reader,
             uri,
             Some(WriteParams {
@@ -2974,13 +2998,32 @@ async fn column_group_benchmark() {
         )
         .await
         .unwrap();
+        drop(plain);
         let start = std::time::Instant::now();
-        let pack_size_value = pack_size.to_string();
-        dataset
-            .update_config([("lance.column_groups.pack_size", pack_size_value.as_str())])
-            .await
-            .unwrap();
-        dataset.regroup_column_groups().await.unwrap();
+        let specs = (0..columns)
+            .collect::<Vec<_>>()
+            .chunks(pack_size)
+            .map(|chunk| CreateColumnGroupSpec {
+                name: None,
+                version: None,
+                columns: chunk.iter().map(|column| format!("col_{column}")).collect(),
+                base_id: None,
+            })
+            .collect::<Vec<_>>();
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                max_rows_per_file: ROWS,
+                column_group_specs: specs,
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let stats = dataset
             .table_state
@@ -4490,12 +4533,13 @@ async fn w5_history_update_benchmark() {
         base2_after.0
     );
 
-    // Legacy plain table: enabling groups requires a rewrite.
+    // Plain table turned into a grouped layout through an explicit-spec
+    // overwrite (the legacy implicit L0-to-B regroup is gone).
     let plain_dir = tempfile::tempdir().unwrap();
     let plain_uri = plain_dir.path().to_str().unwrap();
     let (schema, batches) = bench_batches(64, 16);
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    let mut plain = Dataset::write(
+    let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema.clone());
+    let plain = Dataset::write(
         reader,
         plain_uri,
         Some(WriteParams {
@@ -4506,25 +4550,35 @@ async fn w5_history_update_benchmark() {
     )
     .await
     .unwrap();
-    plain
-        .update_config([("lance.column_groups.pack_size", "16")])
-        .await
-        .unwrap();
+    drop(plain);
     let start = std::time::Instant::now();
-    let metrics = plain.regroup_column_groups().await.unwrap();
-    let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
-    let (fragments, added, removed) = metrics
-        .map(|metrics| {
-            (
-                metrics.fragments,
-                metrics.files_added,
-                metrics.files_removed,
-            )
+    let specs = (0..64usize)
+        .collect::<Vec<_>>()
+        .chunks(16)
+        .map(|chunk| CreateColumnGroupSpec {
+            name: None,
+            version: None,
+            columns: chunk.iter().map(|column| format!("col_{column}")).collect(),
+            base_id: None,
         })
-        .unwrap_or((0, 0, 0));
+        .collect::<Vec<_>>();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let plain = Dataset::write(
+        reader,
+        plain_uri,
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            max_rows_per_file: ROWS,
+            column_group_specs: specs,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let regroup_ms = start.elapsed().as_secs_f64() * 1_000.0;
     println!(
-        "HIST plain_regroup groups={} regroup_ms={regroup_ms:.1} fragments={fragments} \
-         added={added} removed={removed}",
+        "HIST plain_to_grouped groups={} overwrite_ms={regroup_ms:.1}",
         plain.manifest().column_manifests.len()
     );
 
@@ -5009,44 +5063,96 @@ async fn compact_files_respects_column_group_consolidation_threshold() {
 async fn regroup_splits_oversized_base_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    // 16 base columns in one explicit group while the target group size is 8:
-    // the create-time layout keeps them together, so regroup must split the
-    // group into two without moving rows.
-    //
-    // The four extra columns get group ids 1..=4 from the V2 high-water
-    // allocator; legacy regroup still derives a split group's id from its
-    // smallest field id (8 here, TODO WP3/3A), so keep the labels below 8
-    // until regroup allocates ids from the high-water mark too.
+    // 16 base columns in one explicit group, plus four anonymous label
+    // groups (high-water mark 4). An explicit plan splits the base group into
+    // two without moving rows:
+    // * the retained half keeps the source id and its anonymous key;
+    // * the new half gets a fresh id above the high-water mark, not the
+    //   smallest field id (8) the legacy regroup derived.
     let mut dataset = build_explicit_base_group(uri, 16, 4, FRAGMENTS).await;
-    let before = dataset
+    let base_id = dataset
+        .list_column_groups()
+        .unwrap()
+        .into_iter()
+        .find(|group| group.field_ids.len() == 16)
+        .expect("the explicit 16-column group stays whole")
+        .group_id;
+    let high_water = dataset
         .manifest()
-        .column_groups
-        .iter()
-        .map(|definition| definition.field_ids.len())
-        .collect::<Vec<_>>();
+        .max_column_group_id
+        .expect("four label groups have allocated ids");
+    assert!(high_water >= 4);
+    let version_before = dataset.version_id();
+    let left_ids: Vec<i32> = (0..8)
+        .map(|index| dataset.schema().field(&format!("col_{index}")).unwrap().id)
+        .collect();
+    let min_new_field_id = dataset.schema().field("col_8").unwrap().id;
+    let left: Vec<String> = (0..8).map(|index| format!("col_{index}")).collect();
+    let right: Vec<String> = (8..16).map(|index| format!("col_{index}")).collect();
     let values = single_column_values(&dataset, "col_15").await;
 
-    let metrics = dataset.regroup_column_groups().await.unwrap().unwrap();
+    let request = RegroupColumnGroupsRequest {
+        source_groups: vec![base_id],
+        groups: vec![
+            RegroupGroup::retain(base_id, left),
+            RegroupGroup::new(right).with_key("split_base", "v1"),
+        ],
+    };
+    let metrics = dataset.regroup_column_groups(request).await.unwrap().unwrap();
     println!(
-        "COLUMN_GROUP_REGROUP fragments={} added={} removed={} before={before:?} after={:?}",
+        "COLUMN_GROUP_REGROUP fragments={} added={} removed={}",
         metrics.fragments,
         metrics.files_added,
         metrics.files_removed,
-        dataset
-            .manifest()
-            .column_groups
-            .iter()
-            .map(|definition| definition.field_ids.len())
-            .collect::<Vec<_>>()
     );
-    assert!(before.iter().any(|size| *size > 8));
+    assert_eq!(metrics.fragments, FRAGMENTS);
+    assert!(metrics.files_added > 0);
+    assert_eq!(dataset.version_id(), version_before + 1);
+    assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 1));
+    let groups = dataset.list_column_groups().unwrap();
+    let retained = groups
+        .iter()
+        .find(|group| group.group_id == base_id)
+        .expect("the retained half keeps the source group id");
+    assert_eq!(
+        retained.field_ids,
+        left_ids,
+        "the retained half keeps the first eight base columns"
+    );
+    let split = groups
+        .iter()
+        .find(|group| group.name.as_deref() == Some("split_base"))
+        .expect("the new half is minted with its explicit key");
+    assert_eq!(
+        split.group_id,
+        high_water + 1,
+        "a new group gets the next high-water id"
+    );
+    assert_ne!(
+        split.group_id,
+        min_new_field_id as u32,
+        "the new group must not reuse the smallest member field id"
+    );
     assert!(
         dataset
             .manifest()
             .column_groups
             .iter()
-            .all(|definition| definition.field_ids.len() <= 8)
+            .all(|definition| definition.field_ids.len() <= 8),
+        "no group stays wider than the explicit target width"
     );
+
+    // The previous version still reads its original 16-column group.
+    let previous = dataset.checkout_version(version_before).await.unwrap();
+    assert!(
+        previous
+            .manifest()
+            .column_groups
+            .iter()
+            .any(|definition| definition.group_id == base_id
+                && definition.field_ids.len() == 16)
+    );
+    assert_eq!(single_column_values(&previous, "col_15").await, values);
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(single_column_values(&reopened, "col_15").await, values);
@@ -5055,7 +5161,8 @@ async fn regroup_splits_oversized_base_group() {
             .manifest()
             .fragments
             .iter()
-            .all(|fragment| fragment.files.len() >= 4)
+            .all(|fragment| fragment.files.len() >= 6),
+        "two split halves plus four label groups"
     );
 }
 
@@ -5834,7 +5941,25 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
     );
 
     // An explicit regroup is allowed to split it down to the target width.
-    dataset.regroup_column_groups().await.unwrap().unwrap();
+    let base_group = dataset
+        .list_column_groups()
+        .unwrap()
+        .into_iter()
+        .find(|group| group.field_ids.len() == 16)
+        .expect("the anchored base group holds all 16 base columns");
+    let base_columns: Vec<String> = (0..16).map(|index| format!("col_{index}")).collect();
+    let mut request = RegroupColumnGroupsRequest::new();
+    request.source_groups.push(base_group.group_id);
+    for (position, chunk) in base_columns.chunks(4).enumerate() {
+        if position == 0 {
+            request
+                .groups
+                .push(RegroupGroup::retain(base_group.group_id, chunk.to_vec()));
+        } else {
+            request.groups.push(RegroupGroup::new(chunk.to_vec()));
+        }
+    }
+    dataset.regroup_column_groups(request).await.unwrap().unwrap();
     assert!(
         widest(&dataset) <= 4,
         "explicit regroup splits the oversized group"
@@ -5958,8 +6083,12 @@ async fn append_with_regroup_option_keeps_group_files() {
         .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
         .collect::<Vec<_>>();
     let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+
+    // Automatic regrouping is gone: appending with the legacy flag to a grouped
+    // table is refused before any data is written.
+    let version_before = dataset.version_id();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
-    dataset
+    let error = dataset
         .append(
             reader,
             Some(WriteParams {
@@ -5968,7 +6097,25 @@ async fn append_with_regroup_option_keeps_group_files() {
             }),
         )
         .await
-        .unwrap();
+        .expect_err("automatic regrouping must be refused on a grouped table");
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("RegroupColumnGroupsRequest"), "{error}");
+    assert_eq!(
+        dataset.version_id(),
+        version_before,
+        "a refused append must publish nothing"
+    );
+
+    // A plain append still writes one file per group through the grouped
+    // writer; groups are kept and nothing is regrouped implicitly.
+    let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let columns = (0..arrow_schema.fields().len())
+        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
+    dataset.append(reader, None).await.unwrap();
+    assert_eq!(dataset.version_id(), version_before + 1);
 
     let reopened = Dataset::open(uri).await.unwrap();
     assert!(
@@ -5976,7 +6123,8 @@ async fn append_with_regroup_option_keeps_group_files() {
             .manifest()
             .fragments
             .iter()
-            .all(|fragment| fragment.files.len() >= 4)
+            .all(|fragment| fragment.files.len() >= 25),
+        "one file per persisted group: base group plus 24 label groups"
     );
 }
 
@@ -8656,29 +8804,84 @@ async fn regroup_keeps_named_overwide_group_unique() {
         .await
         .unwrap();
     let refs_before = dataset.manifest().column_manifests.len();
+    let version_before = dataset.version_id();
+    let wide_columns: Vec<String> = (0..12).map(|index| format!("col_{index}")).collect();
 
-    dataset.regroup_column_groups().await.unwrap();
-
+    // An identity plan keeps the named group whole and commits nothing: a
+    // named over-wide group is never split implicitly.
+    let identity = RegroupColumnGroupsRequest {
+        source_groups: vec![wide_id],
+        groups: vec![RegroupGroup::retain(wide_id, wide_columns.clone())],
+    };
+    assert!(
+        dataset
+            .regroup_column_groups(identity)
+            .await
+            .unwrap()
+            .is_none(),
+        "an identity plan must not publish a version"
+    );
+    assert_eq!(dataset.version_id(), version_before);
+    assert_eq!(dataset.manifest().column_manifests.len(), refs_before);
     let groups = dataset.list_column_groups().unwrap();
     let named: Vec<_> = groups
         .iter()
         .filter(|group| group.name.as_deref() == Some("wide"))
         .collect();
+    assert_eq!(named.len(), 1, "no duplicate key may be created");
+    assert_eq!(named[0].field_ids.len(), 12, "the named group keeps all its fields");
+
+    // Splitting the named group into two groups that both keep `wide`/v1 is
+    // rejected: name-based APIs could not address the duplicate key.
+    let duplicate_key = RegroupColumnGroupsRequest {
+        source_groups: vec![wide_id],
+        groups: vec![
+            RegroupGroup::retain(wide_id, wide_columns[..6].to_vec()),
+            RegroupGroup::new(wide_columns[6..].to_vec()).with_key("wide", "v1"),
+        ],
+    };
+    let error = dataset
+        .regroup_column_groups(duplicate_key)
+        .await
+        .expect_err("a duplicate named key must be rejected");
+    assert!(error.to_string().contains("unique"), "{error}");
     assert_eq!(
-        named.len(),
-        1,
-        "regroup must not split a named group into duplicate keys"
+        dataset.version_id(),
+        version_before,
+        "a rejected plan must publish nothing"
     );
-    assert_eq!(
-        named[0].field_ids.len(),
-        12,
-        "the named group keeps all of its fields"
-    );
-    assert_eq!(
-        dataset.manifest().column_manifests.len(),
-        refs_before,
-        "no duplicate ref may be created for the named group"
-    );
+
+    // An explicit split keeps the retained half's key and id, and gives the new
+    // half its own unique key and a high-water id.
+    let high_water = dataset
+        .manifest()
+        .max_column_group_id
+        .expect("the named group has an allocated id");
+    let split = RegroupColumnGroupsRequest {
+        source_groups: vec![wide_id],
+        groups: vec![
+            RegroupGroup::retain(wide_id, wide_columns[..6].to_vec()),
+            RegroupGroup::new(wide_columns[6..].to_vec()).with_key("wide_next", "v1"),
+        ],
+    };
+    let metrics = dataset.regroup_column_groups(split).await.unwrap().unwrap();
+    assert_eq!(metrics.fragments, 2);
+    let groups = dataset.list_column_groups().unwrap();
+    let named: Vec<_> = groups
+        .iter()
+        .filter(|group| group.name.as_deref() == Some("wide"))
+        .collect();
+    assert_eq!(named.len(), 1, "the retained half keeps the original key");
+    assert_eq!(named[0].group_id, wide_id);
+    assert_eq!(named[0].field_ids.len(), 6);
+    let next: Vec<_> = groups
+        .iter()
+        .filter(|group| group.name.as_deref() == Some("wide_next"))
+        .collect();
+    assert_eq!(next.len(), 1, "the new half gets its explicit key");
+    assert_eq!(next[0].field_ids.len(), 6);
+    assert_eq!(next[0].group_id, high_water + 1);
+    assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 1));
 
     // Appending to the named group lands in that one group, not a second ref
     // with the same key.
@@ -8705,7 +8908,7 @@ async fn regroup_keeps_named_overwide_group_unique() {
         .filter(|group| group.name.as_deref() == Some("wide"))
         .collect();
     assert_eq!(named.len(), 1, "append must not create a duplicate key");
-    assert_eq!(named[0].field_ids.len(), 13);
+    assert_eq!(named[0].field_ids.len(), 7);
 
     let reopened = Dataset::open(uri).await.unwrap();
     let batch = reopened

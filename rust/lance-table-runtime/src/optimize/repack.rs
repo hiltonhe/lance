@@ -667,6 +667,162 @@ pub async fn execute_repack_plan_with_output_bases(
     Ok(metrics)
 }
 
+/// The files an explicit column-repack plan wrote, before any commit.
+///
+/// Returned by [`execute_repack_plan_files`] to a caller that publishes the
+/// files itself (for example inside a V2 composite that also changes column
+/// group definitions).
+pub struct RepackedPlanFiles {
+    /// Dataset version the plan was built against.
+    pub read_version: u64,
+    /// New files written per task, in plan task order.
+    pub repacked: Vec<RepackedFiles>,
+    /// Counts of files written by the tasks.
+    pub metrics: CompactionMetrics,
+    /// Registered target bases the task files were written to, kept so a
+    /// caller that abandons the files can delete them.
+    target_bases: Vec<TargetBaseInfo>,
+}
+
+impl RepackedPlanFiles {
+    /// An empty result: no files written.
+    pub fn empty() -> Self {
+        Self {
+            read_version: 0,
+            repacked: Vec::new(),
+            metrics: CompactionMetrics::default(),
+            target_bases: Vec::new(),
+        }
+    }
+}
+
+/// Execute an explicit column-repack plan and return its new files without
+/// committing them.
+///
+/// The files are fresh and unreferenced until the caller publishes them. A
+/// failure while writing deletes everything this call wrote; a caller that
+/// gives up before attempting a commit should call
+/// [`cleanup_repacked_plan_files`]. Once a commit has been attempted, files
+/// from a failed attempt must be left for dataset GC: the commit may have
+/// landed even if its response was lost.
+pub async fn execute_repack_plan_files(
+    table: &Table,
+    plan: RepackPlanWithOutputBases,
+    hooks: &CompactionHooks<'_>,
+) -> Result<RepackedPlanFiles> {
+    validate_repack_options(&plan.options)?;
+    if plan.tasks.is_empty() {
+        return Ok(RepackedPlanFiles {
+            read_version: plan.read_version,
+            repacked: Vec::new(),
+            metrics: CompactionMetrics::default(),
+            target_bases: Vec::new(),
+        });
+    }
+    let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
+    let stages = scope.stages();
+    let snapshot = compaction_snapshot(table, plan.read_version).await?;
+
+    let mut fragments = Vec::with_capacity(plan.tasks.len());
+    let mut seen = HashSet::with_capacity(plan.tasks.len());
+    let mut base_ids = BTreeSet::new();
+    for task in &plan.tasks {
+        if !seen.insert(task.fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "duplicate fragment ID {} in explicit column repack plan",
+                task.fragment.id
+            )));
+        }
+        let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment)?;
+        validate_repack_fragment_spec(snapshot.as_ref(), fragment, &task.files, &plan.options)?;
+        base_ids.extend(task.files.iter().filter_map(|spec| spec.output_base_id));
+        fragments.push(fragment);
+    }
+
+    let mut target_bases = HashMap::with_capacity(base_ids.len());
+    for base_id in base_ids {
+        let base = &snapshot.manifest.base_paths[&base_id];
+        target_bases.insert(
+            base_id,
+            TargetBaseInfo {
+                base_id,
+                object_store: snapshot.object_store(Some(base_id)).await?,
+                base_dir: base.extract_path(snapshot.state.session.store_registry())?,
+                is_dataset_root: base.is_dataset_root,
+            },
+        );
+    }
+    let cleanup_bases: Vec<_> = target_bases.values().cloned().collect();
+    let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
+
+    let execution_stage = stages.start("repack_files");
+    let mut results = Vec::with_capacity(plan.tasks.len());
+    for (task, fragment) in plan.tasks.iter().zip(fragments) {
+        match execute_repack_with_targets(
+            snapshot.as_ref(),
+            fragment,
+            &task.files,
+            &target_bases,
+            &plan.options,
+            hooks,
+        )
+        .await
+        {
+            Ok(result) => results.push(result),
+            Err(err) => {
+                for done in results {
+                    if let Some(repacked) = done.repacked_files {
+                        discard(
+                            snapshot.as_ref(),
+                            repacked.fragment_id,
+                            repacked.files,
+                            cleanup_ref,
+                        )
+                        .await;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    drop(snapshot);
+    execution_stage.complete();
+    scope.finish();
+
+    let mut metrics = CompactionMetrics::default();
+    let mut repacked = Vec::with_capacity(results.len());
+    for result in results {
+        metrics += result.metrics;
+        if let Some(files) = result.repacked_files {
+            repacked.push(files);
+        }
+    }
+    Ok(RepackedPlanFiles {
+        read_version: plan.read_version,
+        repacked,
+        metrics,
+        target_bases: cleanup_bases,
+    })
+}
+
+/// Delete the data files a caller received from
+/// [`execute_repack_plan_files`] and decided not to publish.
+///
+/// Only call this before the commit was attempted: once a commit may have
+/// landed, the files may be referenced and belong to dataset GC.
+pub async fn cleanup_repacked_plan_files(table: &Table, files: &RepackedPlanFiles) {
+    let cleanup_ref = (!files.target_bases.is_empty()).then_some(files.target_bases.as_slice());
+    for repacked in &files.repacked {
+        discard(
+            table,
+            repacked.fragment_id,
+            repacked.files.clone(),
+            cleanup_ref,
+        )
+        .await;
+    }
+}
+
 /// Write one new file per entry of `files` (the top-level field ids it holds)
 /// for repack task `task`, against `dataset`, which must be at the plan's
 /// read version.

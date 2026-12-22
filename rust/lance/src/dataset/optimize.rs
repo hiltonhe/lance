@@ -102,13 +102,14 @@ pub use planner::{
     CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
     CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
-pub use regroup::{RegroupMetrics, regroup_columns};
+pub use regroup::RegroupMetrics;
+pub(crate) use regroup::regroup_column_groups;
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
     COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
     CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
-    IndexRemapMode, RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult,
-    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
+    IndexRemapMode, RepackFileSpec, RepackFragmentRequest, RepackedFiles, RepackedPlanFiles,
+    RewriteResult, SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
@@ -116,7 +117,8 @@ use hooks::LanceCompactionHooks;
 /// Restore per-group files without changing the group width.
 ///
 /// Compaction and update repair use this so routine maintenance does not split
-/// an anchored group; the explicit [`regroup_columns`] keeps that freedom.
+/// an anchored group; the explicit [`Dataset::regroup_column_groups`] keeps
+/// that freedom.
 pub(crate) async fn regroup_columns_preserving_groups(
     dataset: &mut Dataset,
     options: &CompactionOptions,
@@ -279,6 +281,31 @@ pub async fn execute_repack_plan_with_output_bases(
             .await;
     (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
     result
+}
+
+/// Execute an explicit column-repack plan and return the new files without
+/// publishing them.
+///
+/// Used by the explicit regroup API, which publishes the files inside a V2
+/// composite that also updates the column-group definitions. The caller owns
+/// the returned files until it commits them; see
+/// [`cleanup_repacked_plan_files`] for abandoning an unpublished result.
+pub(crate) async fn execute_repack_plan_files(
+    dataset: &Dataset,
+    plan: RepackPlanWithOutputBases,
+) -> Result<RepackedPlanFiles> {
+    let table = dataset.table_view().to_table();
+    let bindings = LanceCompactionHooks::new(dataset, None);
+    runtime::execute_repack_plan_files(&table, plan.0, &bindings.runtime()).await
+}
+
+/// Delete the files of a repack plan that was executed but never committed.
+///
+/// Only valid before the commit is attempted; once a commit may have landed,
+/// leave the files to dataset GC.
+pub(crate) async fn cleanup_repacked_plan_files(dataset: &Dataset, files: &RepackedPlanFiles) {
+    let table = dataset.table_view().to_table();
+    runtime::cleanup_repacked_plan_files(&table, files).await;
 }
 
 /// Commit the results of file compaction.

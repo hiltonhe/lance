@@ -1070,6 +1070,16 @@ pub struct ManifestBuildConfig {
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
     /// Physical counts from the replacement files, in transaction order.
     pub(crate) replacement_rows: Option<Arc<[u64]>>,
+    /// Whether the manifest this build starts from has its column-group
+    /// objects loaded into its fragments.
+    ///
+    /// A commit entry sets this when the landing manifest carries column-group
+    /// state. Apply uses it to tell an empty committed group from a root-only
+    /// snapshot whose group object was never read (for example a lazy or
+    /// projected open): dropping a committed group on a false base is only
+    /// safe when its data files were visible to the check. A build-time input,
+    /// never serialized and never part of a transaction.
+    column_groups_loaded: bool,
 }
 
 impl Default for ManifestBuildConfig {
@@ -1085,6 +1095,7 @@ impl Default for ManifestBuildConfig {
             replacement_rows: None,
             verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
+            column_groups_loaded: false,
         }
     }
 }
@@ -1100,6 +1111,24 @@ impl ManifestBuildConfig {
     /// Create a new [`ManifestBuildConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record that the manifest this build starts from has its column-group
+    /// objects loaded into its fragments (a complete, reassembled manifest).
+    ///
+    /// Default is `false`: a build that does not say so is treated as a
+    /// root-only snapshot, which keeps the conservative group-placement checks.
+    #[doc(hidden)]
+    pub fn with_column_groups_loaded(mut self, loaded: bool) -> Self {
+        self.column_groups_loaded = loaded;
+        self
+    }
+
+    /// Whether the manifest this build starts from has its column-group
+    /// objects loaded into its fragments.
+    #[doc(hidden)]
+    pub fn column_groups_loaded(&self) -> bool {
+        self.column_groups_loaded
     }
 
     /// Recompute the manifest's feature flags from the fragments and settings.

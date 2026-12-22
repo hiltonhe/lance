@@ -12,6 +12,7 @@ mod column_group_create_v2;
 mod column_group_guards;
 mod column_group_overwrite_v2;
 mod column_group_publish_restore;
+mod column_group_regroup_v2;
 mod column_group_spill;
 mod column_group_wp6_digest;
 mod dataset_column_groups;

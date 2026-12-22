@@ -1,31 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright The Lance Authors
+// SPDX-FileCopyrightText: The Lance Authors
 
-//! Rewrite the data files of a dataset into per-column-group files.
+//! Explicit column-group regroup (3A) and per-group repair.
 //!
-//! A fragment rewrite (compaction, deletion cleanup, `add_columns` overflow)
-//! writes one file with every column. That file spans every column group and
-//! would either stay in the root manifest or force the column-group layout to
-//! be dropped. This module reuses the repack task to split those files without
-//! moving rows: fragment id, row addresses, deletion files, overlays, and index
-//! coverage are preserved.
+//! [`regroup_column_groups`] executes a caller-stated [`RegroupColumnGroupsRequest`]:
+//! its result groups repartition the fields of the source groups, either
+//! retaining a source group (same id) or minting a new one. The whole change is
+//! one atomic V2 composite:
+//!
+//! * data actions (`TombstoneFieldData` + `AddDataFile`, both `data_change =
+//!   false`) rewrite only the fragments that need new per-result-group files,
+//!   keeping fragment ids, row addresses, deletions, overlays and index
+//!   coverage;
+//! * group actions then `UpdateColumnGroup` the retained groups, `AddColumnGroup`
+//!   the new ones (ids allocated by apply from the high-water mark, so replay on
+//!   a newer version re-allocates them) and `DropColumnGroup` the unretained
+//!   sources.
+//!
+//! No default retention, width-based packing or name derivation is inferred;
+//! [`super::super::regroup_plan`] validates the whole plan before any data file
+//! is written.
+//!
+//! [`regroup_columns_preserving_groups`] is the maintenance repair pass used by
+//! compaction and update: it puts cross-group files back into the existing
+//! groups without changing their membership, key or base.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
-use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
 use lance_table::format::{
-    COLUMN_GROUPS_PACK_SIZE_KEY, ColumnGroupDefinition, ColumnManifestRef,
-    DEFAULT_COLUMN_GROUP_PACK_SIZE, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
-    file_top_level_fields, top_level_owner_map,
+    DataFile, Fragment, file_top_level_fields, top_level_owner_map,
+};
+use lance_table::transaction::action::{
+    Action, AddColumnGroup, AddDataFile, CompositeOperation, DropColumnGroup, FieldRef, Ref,
+    TombstoneFieldData, UpdateColumnGroup, UserStep,
 };
 
+use super::super::regroup_plan::{RegroupColumnGroupsRequest, RegroupPlan};
 use super::{
-    CompactionOptions, RepackFileSpec, RepackFragmentRequest,
+    CompactionOptions, RepackFileSpec, RepackFragmentRequest, RepackedPlanFiles,
+    cleanup_repacked_plan_files, execute_repack_plan_files,
     execute_repack_plan_with_output_bases, plan_repack_columns_with_output_bases,
 };
 use crate::Dataset;
+use crate::dataset::transaction::{Operation, TransactionBuilder};
+use crate::index::loading::load_all_indices;
 
 /// What a regroup pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -38,97 +58,303 @@ pub struct RegroupMetrics {
     pub files_removed: usize,
 }
 
-/// Split every fragment whose files span column groups into one file per group.
+/// Execute an explicit regroup/split/merge plan.
 ///
-/// The operation is a no-op when the dataset has no column groups, when every
-/// fragment is already group-aligned, or when the fragments that need it cannot
-/// be repacked (legacy V1 files, blob columns, spilled row lineage). It commits
-/// at most one `DataReplacement` version.
-///
-/// Callers that rewrite fragments into all-column files (notably
-/// [`crate::dataset::optimize::compact_files`]) rely on this to keep the
-/// column-group layout instead of silently falling back to a plain manifest.
-pub async fn regroup_columns(dataset: &mut Dataset) -> Result<Option<RegroupMetrics>> {
-    let options = CompactionOptions::default();
-    regroup_columns_with_options(dataset, &options).await
+/// Validation runs before anything is written, so a rejected request leaves
+/// the dataset and its storage untouched. An identity plan (nothing changes
+/// and no data needs rewriting) returns `Ok(None)` without committing a
+/// version. See [`crate::Dataset::regroup_column_groups`] for the rules.
+pub(crate) async fn regroup_column_groups(
+    dataset: &mut Dataset,
+    request: RegroupColumnGroupsRequest,
+) -> Result<Option<RegroupMetrics>> {
+    let indices = load_all_indices(dataset).await?;
+    let plan = super::super::regroup_plan::plan_regroup(
+        dataset.manifest.as_ref(),
+        dataset.schema(),
+        indices.as_ref(),
+        &request,
+    )?;
+    if plan.is_noop() {
+        return Ok(None);
+    }
+
+    // Write the new files first, without committing. A failure here cleans up
+    // whatever this call wrote (see `execute_repack_plan_files`).
+    let mut repacked = RepackedPlanFiles::empty();
+    if !plan.rewrites.is_empty() {
+        let requests: Vec<RepackFragmentRequest> = plan
+            .rewrites
+            .iter()
+            .map(|rewrite| RepackFragmentRequest {
+                fragment_id: rewrite.fragment_id,
+                files: rewrite
+                    .files
+                    .iter()
+                    .map(|file| RepackFileSpec {
+                        columns: file.columns.clone(),
+                        output_base_id: file.output_base_id,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let repack_plan = plan_repack_columns_with_output_bases(
+            dataset,
+            requests,
+            CompactionOptions::default(),
+        )?;
+        repacked = execute_repack_plan_files(dataset, repack_plan).await?;
+    }
+
+    let actions = match build_regroup_actions(&plan, &repacked) {
+        Ok(actions) => actions,
+        Err(error) => {
+            // Nothing was committed yet, so the files are certainly unreferenced.
+            if !repacked.repacked.is_empty() {
+                cleanup_repacked_plan_files(dataset, &repacked).await;
+            }
+            return Err(error);
+        }
+    };
+    let metrics = RegroupMetrics {
+        fragments: plan.rewrites.len(),
+        files_added: repacked.metrics.files_added,
+        files_removed: repacked.metrics.files_removed,
+    };
+    let operation = Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+        "regroup column groups",
+        actions,
+    )]));
+    let transaction = TransactionBuilder::new(dataset.manifest.version, operation).build();
+    // Once the commit is attempted an error does not prove the new files are
+    // unreferenced (it may have landed and only its response been lost), so
+    // they are left for dataset GC rather than deleted here.
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await?;
+    Ok(Some(metrics))
 }
 
-/// Restore per-group files without changing the group width.
+/// Build the ordered action list of one regroup composite.
 ///
-/// Used by maintenance that runs on its own (compaction, update repair). The
-/// explicit [`regroup_columns`] may split an oversized group; this variant
-/// keeps the persisted groups as they are so a routine compaction does not
-/// multiply the group objects behind the caller's back.
+/// The order satisfies apply's per-action checks:
+///
+/// 1. tombstone the source-group fields in every rewritten fragment;
+/// 2. remove departing members from retained groups (a retained group that
+///    keeps at least one member is never emptied);
+/// 3. drop the unretained source groups (their old files are already
+///    tombstoned and they own no index, checked by the plan);
+/// 4. add the new data files (their fields may be ungrouped at this point);
+/// 5. add incoming members / rename / rebase retained groups (their old fields
+///    are free after step 2, the dropped groups are gone after step 3, and the
+///    new files are visible for placement checks after step 4);
+/// 6. mint the new groups (all member fields are free, and the new files are
+///    visible for the placement check).
+fn build_regroup_actions(plan: &RegroupPlan, repacked: &RepackedPlanFiles) -> Result<Vec<Action>> {
+    let mut actions: Vec<Action> = Vec::new();
+    let files_by_fragment: HashMap<u64, &Vec<DataFile>> = repacked
+        .repacked
+        .iter()
+        .map(|repacked| (repacked.fragment_id, &repacked.files))
+        .collect();
+
+    // 1. Tombstone the source-group data in each rewritten fragment.
+    for rewrite in &plan.rewrites {
+        actions.push(Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
+            Ref::Committed(rewrite.fragment_id),
+            rewrite
+                .tombstone_fields
+                .iter()
+                .map(|field_id| FieldRef::Committed(*field_id))
+                .collect(),
+            false,
+        )));
+    }
+
+    // 2. Remove departing members from retained groups.
+    for result in &plan.results {
+        let Some(group_id) = result.retain else {
+            continue;
+        };
+        let source = plan.source(group_id).ok_or_else(|| {
+            Error::internal(format!(
+                "retained column group {group_id} is missing from the regroup plan"
+            ))
+        })?;
+        let new: HashSet<i32> = result.field_ids.iter().copied().collect();
+        let removed: Vec<FieldRef> = source
+            .field_ids
+            .iter()
+            .filter(|field_id| !new.contains(field_id))
+            .map(|field_id| FieldRef::Committed(*field_id))
+            .collect();
+        if removed.is_empty() {
+            continue;
+        }
+        actions.push(Action::UpdateColumnGroup(UpdateColumnGroup::try_new(
+            Ref::Committed(u64::from(group_id)),
+            None,
+            None,
+            Vec::new(),
+            removed,
+            None,
+            false,
+        )?));
+    }
+
+    // 3. Drop the unretained source groups.
+    for group_id in &plan.drops {
+        actions.push(Action::DropColumnGroup(DropColumnGroup::new(
+            Ref::Committed(u64::from(*group_id)),
+        )));
+    }
+
+    // 4. Bind the new data files.
+    for rewrite in &plan.rewrites {
+        let files = files_by_fragment
+            .get(&rewrite.fragment_id)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "fragment {} was planned for a regroup rewrite but no new files were written",
+                    rewrite.fragment_id
+                ))
+            })?;
+        if files.len() != rewrite.files.len() {
+            return Err(Error::internal(format!(
+                "fragment {} planned {} result-group files but the repack wrote {}",
+                rewrite.fragment_id,
+                rewrite.files.len(),
+                files.len()
+            )));
+        }
+        for file in files.iter() {
+            let field_ids: Vec<FieldRef> = file
+                .fields
+                .iter()
+                .map(|field_id| FieldRef::Committed(*field_id))
+                .collect();
+            if field_ids.is_empty() {
+                return Err(Error::internal(format!(
+                    "a repacked file for fragment {} carries no field ids",
+                    rewrite.fragment_id
+                )));
+            }
+            let mut stripped = file.clone();
+            stripped.fields = Arc::from([]);
+            stripped.base_id = None;
+            let base = file
+                .base_id
+                .map(|base_id| Ref::Committed(u64::from(base_id)));
+            actions.push(Action::AddDataFile(AddDataFile::try_new_unchecked(
+                Ref::Committed(rewrite.fragment_id),
+                stripped,
+                field_ids,
+                base,
+                false,
+            )?));
+        }
+    }
+
+    // 5. Apply member additions, renames and base changes to retained groups.
+    for result in &plan.results {
+        let Some(group_id) = result.retain else {
+            continue;
+        };
+        let source = plan.source(group_id).ok_or_else(|| {
+            Error::internal(format!(
+                "retained column group {group_id} is missing from the regroup plan"
+            ))
+        })?;
+        let old: HashSet<i32> = source.field_ids.iter().copied().collect();
+        let added: Vec<FieldRef> = result
+            .field_ids
+            .iter()
+            .filter(|field_id| !old.contains(field_id))
+            .map(|field_id| FieldRef::Committed(*field_id))
+            .collect();
+        let key_changed = result.name != source.name || result.version != source.version;
+        let base_changed = result.base_id != source.base_id;
+        if added.is_empty() && !key_changed && !base_changed {
+            continue;
+        }
+        let (name, version) = if key_changed {
+            (Some(result.name.clone()), Some(result.version.clone()))
+        } else {
+            (None, None)
+        };
+        let (base, clear_base) = if base_changed {
+            match result.base_id {
+                Some(base_id) => (Some(Ref::Committed(u64::from(base_id))), false),
+                None => (None, true),
+            }
+        } else {
+            (None, false)
+        };
+        actions.push(Action::UpdateColumnGroup(UpdateColumnGroup::try_new(
+            Ref::Committed(u64::from(group_id)),
+            name,
+            version,
+            added,
+            Vec::new(),
+            base,
+            clear_base,
+        )?));
+    }
+
+    // 6. Mint the new groups; apply allocates their ids from the high-water
+    // mark (and re-allocates on a replay), keyed by the local token.
+    let mut next_local = 0u32;
+    for result in &plan.results {
+        if result.retain.is_some() {
+            continue;
+        }
+        let field_refs: Vec<FieldRef> = result
+            .field_ids
+            .iter()
+            .map(|field_id| FieldRef::Committed(*field_id))
+            .collect();
+        let base = result
+            .base_id
+            .map(|base_id| Ref::Committed(u64::from(base_id)));
+        let add = AddColumnGroup::try_new(
+            next_local,
+            result.name.clone(),
+            result.version.clone(),
+            field_refs,
+            base,
+        )?;
+        next_local += 1;
+        actions.push(Action::AddColumnGroup(add));
+    }
+
+    Ok(actions)
+}
+
+/// Restore per-group files without changing the group layout.
+///
+/// Used by maintenance that runs on its own (compaction, update repair): every
+/// fragment whose files span the persisted groups is rewritten into one file
+/// per group on that group's definition base. Group definitions (ids, members,
+/// keys, bases) come from the authoritative definitions and never change, so
+/// this pass only commits data replacement.
 pub(super) async fn regroup_columns_preserving_groups(
     dataset: &mut Dataset,
     options: &CompactionOptions,
 ) -> Result<Option<RegroupMetrics>> {
-    regroup_columns_with_mode(dataset, options, false).await
-}
-
-pub(super) async fn regroup_columns_with_options(
-    dataset: &mut Dataset,
-    options: &CompactionOptions,
-) -> Result<Option<RegroupMetrics>> {
-    regroup_columns_with_mode(dataset, options, true).await
-}
-
-async fn regroup_columns_with_mode(
-    dataset: &mut Dataset,
-    options: &CompactionOptions,
-    split_oversized: bool,
-) -> Result<Option<RegroupMetrics>> {
-    let Some(pack_size) = dataset.manifest.column_groups_pack_size()?.or_else(|| {
-        (!dataset.manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
-    }) else {
-        return Ok(None);
-    };
-
-    let groups = if split_oversized {
-        dataset
-            .manifest
-            .column_group_field_sets_for_regroup(pack_size)?
-    } else {
-        dataset
-            .manifest
-            .column_group_field_sets_preserving_groups(pack_size)?
-    };
-    if groups.is_empty() {
+    let definitions = dataset.manifest.effective_column_groups()?;
+    if definitions.is_empty() {
+        // No persisted groups (a plain table or an empty B layout): routine
+        // maintenance has no group layout to restore.
         return Ok(None);
     }
-    // An explicit regroup may change the layout, so it must not create more
-    // files per fragment than the writer is willing to open. Automatic
-    // maintenance keeps the groups it was given and is not limited here.
-    if split_oversized {
-        let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
-        let root_bucket = dataset
-            .schema()
-            .fields
-            .iter()
-            .any(|field| !grouped.contains(&field.id));
-        let files_per_fragment = groups.len() + usize::from(root_bucket);
-        if files_per_fragment > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
-            // A table can already be above the limit: schema evolution through
-            // `add_columns` adds groups through the commit split, not the
-            // writer. Regrouping only splits groups, so a wider width cannot
-            // bring such a layout down.
-            let existing = dataset.manifest.column_manifests.len();
-            let hint = if existing > MAX_COLUMN_GROUP_FILES_PER_FRAGMENT {
-                format!(
-                    "the table already has {existing} column groups, above the limit of \
-                     {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}, and regrouping only splits groups; \
-                     recreate the table with a wider width"
-                )
-            } else {
-                format!("use a larger `{COLUMN_GROUPS_PACK_SIZE_KEY}`")
-            };
-            return Err(Error::invalid_input(format!(
-                "regrouping would create {files_per_fragment} data files per fragment, one \
-                 per column group, above the limit of {MAX_COLUMN_GROUP_FILES_PER_FRAGMENT}; \
-                 {hint}"
-            )));
-        }
-    }
+    let groups: Vec<Vec<i32>> = definitions
+        .iter()
+        .map(|definition| definition.field_ids.clone())
+        .collect();
+    let group_bases: Vec<Option<u32>> = definitions
+        .iter()
+        .map(|definition| definition.base_id)
+        .collect();
 
     let mut field_to_group: HashMap<i32, usize> = HashMap::new();
     for (group_idx, group) in groups.iter().enumerate() {
@@ -138,13 +364,6 @@ async fn regroup_columns_with_mode(
     }
 
     let owners = top_level_owner_map(&dataset.schema().fields);
-    let previous_refs = dataset.manifest.column_manifests.clone();
-    // Group identity, members and base come from the authoritative definitions.
-    let previous_definitions = dataset.manifest.effective_column_groups()?;
-    let carried_definitions = carried_definitions(&previous_definitions, &groups);
-    // The output base of every planned group, collected while building the
-    // repack specs. `None` means no fragment of the group is rewritten.
-    let mut group_bases: Vec<Option<Option<u32>>> = vec![None; groups.len()];
     let mut planned: Vec<(Fragment, Vec<(usize, Vec<i32>)>)> = Vec::new();
     for fragment in dataset.manifest.fragments.iter() {
         let Some(file_groups) = fragment_group_sets(fragment, &field_to_group, &groups, &owners)
@@ -154,9 +373,8 @@ async fn regroup_columns_with_mode(
         if file_groups.is_empty() {
             continue;
         }
-        // Already aligned: every file lives in exactly one group. A nested
-        // file names leaf columns, so the check resolves each file to the
-        // top-level fields it belongs to before comparing groups.
+        // Already aligned: every file lives in exactly one group and already on
+        // that group's definition base.
         let aligned = fragment.files.iter().all(|file| {
             let Some(tops) = file_top_level_fields(file, &owners) else {
                 return true;
@@ -165,13 +383,13 @@ async fn regroup_columns_with_mode(
             let Some(first) = file_group_ids.next() else {
                 return true;
             };
-            file_group_ids.all(|group| group == first)
+            file_group_ids.all(|group| group == first) && file.base_id == group_bases[*first]
         });
         if aligned {
             continue;
         }
         // Map each split back to the group it belongs to so the repack spec can
-        // keep writing to the base that owns the group's files.
+        // write to the base that owns the group's files.
         let mut mapped = Vec::with_capacity(file_groups.len());
         let mut all_groups_found = true;
         for file_group in file_groups {
@@ -197,7 +415,7 @@ async fn regroup_columns_with_mode(
 
     // Repack planning accepts only the read/write tuning overrides. Carry those
     // over from the compaction options so a grouped compaction and a standalone
-    // regroup use the same batch and file-version settings.
+    // repair use the same batch and file-version settings.
     let repack_options = CompactionOptions {
         batch_size: options.batch_size,
         io_buffer_size: options.io_buffer_size,
@@ -208,49 +426,17 @@ async fn regroup_columns_with_mode(
     };
 
     // Validate each fragment on its own first: legacy V1 fragments, blob
-    // columns, or spilled lineage cannot be repacked and should be left in the
-    // root rather than failing the whole maintenance pass.
+    // columns, or spilled lineage cannot be repacked and are left for the
+    // caller to report rather than failing the whole maintenance pass.
     let mut requests = Vec::with_capacity(planned.len());
     for (fragment, files) in planned {
-        let fragment_files: Vec<(DataFile, Vec<i32>)> = fragment
-            .files
-            .iter()
-            .filter_map(|file| {
-                file_top_level_fields(file, &owners).map(|tops| (file.clone(), tops))
+        let specs: Vec<RepackFileSpec> = files
+            .into_iter()
+            .map(|(group_idx, columns)| RepackFileSpec {
+                columns,
+                output_base_id: group_bases[group_idx],
             })
             .collect();
-        let mut specs = Vec::with_capacity(files.len());
-        let mut preserves_base_placement = true;
-        for (group_idx, columns) in files {
-            let Some(output_base_id) = group_output_base(
-                &groups[group_idx],
-                carried_definitions[group_idx].as_ref(),
-                &fragment_files,
-            ) else {
-                preserves_base_placement = false;
-                break;
-            };
-            match group_bases[group_idx] {
-                Some(existing) if existing != output_base_id => {
-                    preserves_base_placement = false;
-                    break;
-                }
-                Some(_) => {}
-                None => group_bases[group_idx] = Some(output_base_id),
-            }
-            specs.push(RepackFileSpec {
-                columns,
-                output_base_id,
-            });
-        }
-        if !preserves_base_placement {
-            log::warn!(
-                "regroup: leaving fragment {} in the root manifest: its files span bases and \
-                 the group placement cannot be preserved",
-                fragment.id
-            );
-            continue;
-        }
         let request = RepackFragmentRequest {
             fragment_id: fragment.id,
             files: specs,
@@ -263,7 +449,7 @@ async fn regroup_columns_with_mode(
             Ok(_) => requests.push(request),
             Err(error) => {
                 log::warn!(
-                    "regroup: leaving fragment {} in the root manifest: {}",
+                    "regroup: leaving fragment {} in its current files: {}",
                     fragment.id,
                     error
                 );
@@ -277,185 +463,13 @@ async fn regroup_columns_with_mode(
 
     let plan = plan_repack_columns_with_output_bases(dataset, requests, repack_options)?;
     let fragments = plan.num_tasks();
-
-    // The commit's storage split derives its groups from the definitions on the
-    // manifest it starts with. Publish the regrouped field sets and their
-    // definitions first so the commit does not fall back to the old (possibly
-    // oversized) groups. A group that kept all of its previous fields carries
-    // its old definition (identity, name/version and base) and its old ref
-    // (path and index hint) so publish can find the previous group manifest and
-    // carry its owned indices forward; a split or new group starts fresh with
-    // the legacy min-field-id value (TODO WP3: allocator-assigned ids).
-    let planned_definitions: Vec<ColumnGroupDefinition> = groups
-        .iter()
-        .enumerate()
-        .map(|(group_idx, group)| {
-            let carried = carried_definitions[group_idx].as_ref();
-            let group_id = carried.map_or_else(
-                || {
-                    group
-                        .iter()
-                        .copied()
-                        .min()
-                        .and_then(|field| u32::try_from(field).ok())
-                        .unwrap_or(0)
-                },
-                |definition| definition.group_id,
-            );
-            let (name, version, base_id) = match carried {
-                Some(definition) => (
-                    definition.name.clone(),
-                    definition.version.clone(),
-                    definition.base_id,
-                ),
-                None => (
-                    String::new(),
-                    String::new(),
-                    group_bases[group_idx].unwrap_or(None),
-                ),
-            };
-            ColumnGroupDefinition {
-                group_id,
-                name,
-                version,
-                field_ids: group.clone(),
-                base_id,
-            }
-        })
-        .collect();
-    let previous_refs_by_id: HashMap<u32, &ColumnManifestRef> = previous_refs
-        .iter()
-        .map(|reference| (reference.group_id, reference))
-        .collect();
-    let planned_refs = groups
-        .iter()
-        .enumerate()
-        .map(|(group_idx, _)| {
-            let definition = &planned_definitions[group_idx];
-            let carried_ref = carried_definitions[group_idx]
-                .as_ref()
-                .and_then(|carried| previous_refs_by_id.get(&carried.group_id).copied());
-            ColumnManifestRef {
-                group_id: definition.group_id,
-                // A brand-new or split group has no committed object yet. Give
-                // it a unique placeholder path so the pre-commit manifest is a
-                // structurally valid grouped manifest; `has_indices=false` lets
-                // publish skip reading it, and publish overwrites the path with
-                // the content address of the object it writes.
-                manifest_path: carried_ref.map_or_else(
-                    || format!("_column_manifests/planned/{}.manifest", definition.group_id),
-                    |reference| reference.manifest_path.clone(),
-                ),
-                manifest_size: carried_ref.and_then(|reference| reference.manifest_size),
-                has_indices: match carried_ref {
-                    Some(reference) => reference.has_indices,
-                    None => Some(false),
-                },
-            }
-        })
-        .collect::<Vec<_>>();
-    // The commit entry checks validate the manifest they are given, so the
-    // pre-commit manifest must be structurally sound: a previous all-spanning
-    // fallback may have cleared the group flags, while the planned refs now
-    // require them. Put the caller's refs *and* flags back if the commit does
-    // not land.
-    let previous_flags = (
-        dataset.manifest.reader_feature_flags,
-        dataset.manifest.writer_feature_flags,
-    );
-    // Publish the planned definitions alongside the references: the old
-    // definitions describe the pre-regroup groups and would not match the
-    // planned refs while they are the only manifest state. The high-water mark
-    // never decreases, so no planned allocation can reuse an id.
-    let previous_definitions = dataset.manifest.column_groups.clone();
-    let previous_high_water = dataset.manifest.max_column_group_id;
-    // The planned groups will own these ids once the commit lands, so the
-    // pre-commit manifest must already cover them; the mark never decreases.
-    let planned_high_water = lance_table::format::column_group::column_group_high_water(
-        previous_high_water,
-        &planned_definitions,
-        &planned_refs,
-    );
-    {
-        let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.column_groups = planned_definitions;
-        manifest.column_manifests = planned_refs;
-        manifest.max_column_group_id = planned_high_water;
-        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
-        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
-    }
-    let metrics = match execute_repack_plan_with_output_bases(dataset, plan).await {
-        Ok(metrics) => metrics,
-        Err(error) => {
-            // The planned refs were only an input to the storage split; put the
-            // caller's manifest back if the commit did not land.
-            let manifest = Arc::make_mut(&mut dataset.manifest);
-            manifest.column_groups = previous_definitions;
-            manifest.column_manifests = previous_refs;
-            manifest.max_column_group_id = previous_high_water;
-            manifest.reader_feature_flags = previous_flags.0;
-            manifest.writer_feature_flags = previous_flags.1;
-            return Err(error);
-        }
-    };
+    let metrics = execute_repack_plan_with_output_bases(dataset, plan).await?;
 
     Ok(Some(RegroupMetrics {
         fragments,
         files_added: metrics.files_added,
         files_removed: metrics.files_removed,
     }))
-}
-
-/// Match each regrouped field set to the previous group definition it
-/// continues.
-///
-/// A group keeps its identity (group id, name/version and data base) only when
-/// every field of the previous definition is still in the group (the group kept
-/// or grew its fields). A group that was split into smaller parts, or a new
-/// group, continues no definition: inheriting the old path would make publish
-/// carry the old group's indices into one of the new groups and point the ref
-/// at a manifest describing different fields.
-fn carried_definitions(
-    previous: &[ColumnGroupDefinition],
-    groups: &[Vec<i32>],
-) -> Vec<Option<ColumnGroupDefinition>> {
-    groups
-        .iter()
-        .map(|group| {
-            previous
-                .iter()
-                .find(|definition| {
-                    definition.field_ids.iter().all(|field| group.contains(field))
-                })
-                .cloned()
-        })
-        .collect()
-}
-
-/// The base a group's repacked files must be written to.
-///
-/// Returns `None` when the base cannot be preserved: an existing base-owned
-/// group keeps its base even when the rewritten fragment's files came from the
-/// root; a new group follows the base of the fragment files that supply its
-/// fields, and refuses to guess when those files live on different bases.
-fn group_output_base(
-    group: &[i32],
-    carried: Option<&ColumnGroupDefinition>,
-    files: &[(DataFile, Vec<i32>)],
-) -> Option<Option<u32>> {
-    if let Some(definition) = carried {
-        return Some(definition.base_id);
-    }
-    let mut bases = HashSet::new();
-    for (file, tops) in files {
-        if tops.iter().any(|field| group.contains(field)) {
-            bases.insert(file.base_id);
-        }
-    }
-    match bases.len() {
-        1 => bases.into_iter().next(),
-        _ => None,
-    }
 }
 
 /// The column sets a fragment should be split into, or `None` when the
