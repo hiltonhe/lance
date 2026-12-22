@@ -58,6 +58,10 @@ use lance_table::format::{
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
+use lance_table::transaction::action::{
+    Action, AlterField, CompositeOperation, DropColumnGroup, DropField, DropIndex, FieldRef, Ref,
+    UpdateColumnGroup, UserStep,
+};
 use lance_table_runtime::write::ColumnGroupMode;
 
 pub use lance_table::format::ColumnAlteration;
@@ -609,8 +613,166 @@ pub(super) async fn move_column_group(
     Ok(())
 }
 
-/// Drop every field of a business group through the normal `drop_columns`
-/// path; the group ref disappears once its last field is gone.
+/// Human-readable label for a group in errors.
+fn describe_column_group(definition: &ColumnGroupDefinition) -> String {
+    match column_group_key(definition) {
+        Some((name, version)) => format!(
+            "column group {} (`{name}` version `{version}`)",
+            definition.group_id
+        ),
+        None => format!("column group {} (anonymous)", definition.group_id),
+    }
+}
+
+/// Collect every field's depth below the schema root.
+fn collect_field_depths(fields: &[Field], depth: usize, depths: &mut HashMap<i32, usize>) {
+    for field in fields {
+        depths.insert(field.id, depth);
+        collect_field_depths(&field.children, depth + 1, depths);
+    }
+}
+
+/// Plan the `DropField` actions that turn `current` into `new_schema`.
+///
+/// A field is dropped only once its children are, so the actions are ordered
+/// deepest first; every removed field is named explicitly because a footprint
+/// cannot expand a subtree. Returns the actions and the set of removed ids.
+fn plan_drop_field_actions(
+    current: &Schema,
+    new_schema: &Schema,
+) -> Result<(Vec<Action>, HashSet<i32>)> {
+    let remaining: HashSet<i32> = new_schema.field_ids().into_iter().collect();
+    let mut depths = HashMap::new();
+    collect_field_depths(&current.fields, 0, &mut depths);
+    let mut removed: Vec<(usize, i32)> = depths
+        .iter()
+        .filter(|(field_id, _)| !remaining.contains(field_id))
+        .map(|(field_id, depth)| (*depth, *field_id))
+        .collect();
+    removed.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    let removed_ids: HashSet<i32> = removed.iter().map(|(_, field_id)| *field_id).collect();
+    let actions = removed
+        .into_iter()
+        .map(|(_, field_id)| Action::DropField(DropField::new(FieldRef::Committed(field_id))))
+        .collect();
+    Ok((actions, removed_ids))
+}
+
+/// The logical indices whose segments are owned by `group_id`.
+///
+/// `DropColumnGroup` refuses a group that still owns index metadata, and the
+/// index list is pruned only when the operation finishes, so a full group drop
+/// must name those indices explicitly in the same composite.
+async fn group_owned_index_names(dataset: &Dataset, group_id: u32) -> Result<Vec<String>> {
+    let indices = load_all_indices(dataset).await?;
+    let mut names: Vec<String> = indices
+        .iter()
+        .filter(|index| index.column_group_id == Some(group_id))
+        .map(|index| index.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Plan the group actions that keep definitions consistent with a schema drop.
+///
+/// A group whose last member is dropped goes away (`DropColumnGroup`), and its
+/// owned indices are dropped first in the same operation. A group that keeps
+/// some members only loses the dropped ones through `UpdateColumnGroup`; its
+/// id, base and remaining members are untouched, and indices that depend on a
+/// dropped field disappear with that field at the end of apply.
+///
+/// Dropping a committed group on a non-root base is refused conservatively:
+/// apply cannot verify from the root manifest that the group's object holds no
+/// data, so it would not know the drop is safe.
+async fn plan_drop_group_actions(
+    dataset: &Dataset,
+    removed_fields: &HashSet<i32>,
+) -> Result<Vec<Action>> {
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let mut actions = Vec::new();
+    for definition in &definitions {
+        let removed: Vec<i32> = definition
+            .field_ids
+            .iter()
+            .copied()
+            .filter(|field_id| removed_fields.contains(field_id))
+            .collect();
+        if removed.is_empty() {
+            continue;
+        }
+        if removed.len() == definition.field_ids.len() {
+            if let Some(base_id) = definition.base_id {
+                return Err(Error::not_supported(format!(
+                    "{} stores its data on base {base_id}; dropping the whole group is refused \
+                     conservatively until per-base group object removal lands. Drop only part \
+                     of the group's fields, or keep the group in place",
+                    describe_column_group(definition)
+                )));
+            }
+            for name in group_owned_index_names(dataset, definition.group_id).await? {
+                actions.push(Action::DropIndex(DropIndex::try_new(name)?));
+            }
+            actions.push(Action::DropColumnGroup(DropColumnGroup::new(
+                Ref::Committed(u64::from(definition.group_id)),
+            )));
+        } else {
+            actions.push(Action::UpdateColumnGroup(UpdateColumnGroup::try_new(
+                Ref::Committed(u64::from(definition.group_id)),
+                None,
+                None,
+                Vec::new(),
+                removed.into_iter().map(FieldRef::Committed).collect(),
+                None,
+                false,
+            )?));
+        }
+    }
+    Ok(actions)
+}
+
+/// One atomic V2 composite operation from its actions.
+fn composite_group_operation(description: &str, actions: Vec<Action>) -> Operation {
+    Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+        description,
+        actions,
+    )]))
+}
+
+/// Commit a B-table schema drop as one V2 composite.
+///
+/// `new_schema` is the projection the legacy `Project` path would have
+/// committed. Every removed field is dropped explicitly, and every affected
+/// group is updated or dropped in the same transaction, so no group is left
+/// with a removed member and no field is dropped without its group change.
+async fn commit_schema_drop(
+    dataset: &mut Dataset,
+    new_schema: &Schema,
+    transaction_properties: Option<HashMap<String, String>>,
+    description: &str,
+) -> Result<()> {
+    let (drop_fields, removed_fields) = plan_drop_field_actions(dataset.schema(), new_schema)?;
+    let group_actions = plan_drop_group_actions(dataset, &removed_fields).await?;
+    let mut actions = drop_fields;
+    actions.extend(group_actions);
+    if actions.is_empty() {
+        // An empty projection removes no field: there is nothing to commit.
+        return Ok(());
+    }
+    let transaction = TransactionBuilder::new(
+        dataset.manifest.version,
+        composite_group_operation(description, actions),
+    )
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+}
+
+/// Drop every field of a business group through the group-aware drop path; the
+/// group ref disappears once its last field is gone.
 pub(super) async fn drop_column_group(
     dataset: &mut Dataset,
     name: &str,
@@ -631,10 +793,32 @@ pub(super) async fn drop_column_group(
         )));
     }
     let names: Vec<&str> = field_names.iter().map(String::as_str).collect();
-    drop_columns(dataset, &names, None).await
+    let new_schema = plan_drop_columns(dataset, &names)?;
+    // Dropping every member must respect the same constraints as `drop_columns`.
+    let drops_key = dataset
+        .schema()
+        .unenforced_primary_key()
+        .iter()
+        .any(|key| new_schema.field_by_id(key.id).is_none());
+    reject_on_mem_wal(
+        dataset,
+        drops_key.then_some(UnsupportedSchemaChange::DropKey),
+    )
+    .await?;
+    if !dataset.manifest.has_column_groups() {
+        return Err(Error::internal(format!(
+            "column group `{name}` version `{version}` exists without column-group state"
+        )));
+    }
+    commit_schema_drop(dataset, &new_schema, None, "drop column group").await
 }
 
 /// Give an anonymous group a business name/version without moving its data.
+///
+/// The definition is the only authority for a group's key, so the rename is a
+/// single `UpdateColumnGroup` action: group id, base, members, reference and
+/// group object stay untouched, and nothing is written to the manifest or
+/// field metadata before the commit is attempted.
 pub(super) async fn name_column_group(
     dataset: &mut Dataset,
     group_id: u32,
@@ -656,10 +840,9 @@ pub(super) async fn name_column_group(
                 .to_string(),
         ));
     }
-    let definition = dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
+    dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
         Error::invalid_input(format!("column group id {group_id} does not exist"))
     })?;
-    let field_ids = definition.field_ids;
     let existing = dataset.manifest.effective_column_groups()?;
     for other in &existing {
         if other.group_id == group_id {
@@ -672,52 +855,23 @@ pub(super) async fn name_column_group(
             )));
         }
     }
-    let mut schema = dataset.schema().clone();
-    for field_id in &field_ids {
-        let field = schema.field_by_id_mut(*field_id).ok_or_else(|| {
-            Error::internal(format!(
-                "column group {group_id} references missing field {field_id}"
-            ))
-        })?;
-        field
-            .metadata
-            .insert(COLUMN_GROUP_NAME_KEY.to_string(), name.to_string());
-        field
-            .metadata
-            .insert(COLUMN_GROUP_VERSION_KEY.to_string(), version.to_string());
-    }
-    // Definitions are the group name/version authority; update the target
-    // definition before the commit so the split keeps the new key. The legacy
-    // field metadata above is still written for compatibility (WP4 moves
-    // naming to the V2 group actions).
-    let previous_definitions = dataset.manifest.column_groups.clone();
-    if !previous_definitions.is_empty() {
-        let manifest = Arc::make_mut(&mut dataset.manifest);
-        for definition in manifest.column_groups.iter_mut() {
-            if definition.group_id == group_id {
-                definition.name = name.to_string();
-                definition.version = version.to_string();
-            }
-        }
-    }
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::Project {
-            schema,
-            preserves_nullability: true,
-        },
+    let update = UpdateColumnGroup::try_new(
+        Ref::Committed(u64::from(group_id)),
+        Some(name.to_string()),
+        Some(version.to_string()),
+        Vec::new(),
+        Vec::new(),
         None,
-    );
-    if let Err(error) = dataset
+        false,
+    )?;
+    let transaction = TransactionBuilder::new(
+        dataset.manifest.version,
+        composite_group_operation("name column group", vec![Action::UpdateColumnGroup(update)]),
+    )
+    .build();
+    dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
-        .await
-    {
-        if !previous_definitions.is_empty() {
-            let manifest = Arc::make_mut(&mut dataset.manifest);
-            manifest.column_groups = previous_definitions;
-        }
-        return Err(error);
-    }
+        .await?;
     Ok(())
 }
 
@@ -2021,6 +2175,53 @@ async fn add_columns_from_stream(
 /// Modify columns in the dataset, changing their name, type, or nullability.
 ///
 /// If a column has an index, its index will be preserved.
+/// Plan the `AlterField` actions for metadata-only alterations.
+///
+/// Renames and nullability changes reuse the field id, so they are expressed
+/// as in-place `AlterField` actions on a B table and need no group action:
+/// group membership is keyed by field id, so a rename or a nullability change
+/// leaves every definition valid. Facets equal to the current value are
+/// skipped, which keeps a call that changes nothing from producing a commit.
+fn plan_alter_field_actions(
+    schema: &Schema,
+    alterations: &[ColumnAlteration],
+) -> Result<Vec<Action>> {
+    let mut actions = Vec::with_capacity(alterations.len());
+    for alteration in alterations {
+        let field = schema.field(&alteration.path).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Column \"{}\" does not exist in the dataset",
+                alteration.path
+            ))
+        })?;
+        if alteration.data_type.is_some() {
+            return Err(Error::internal(format!(
+                "column \"{}\" has a type change; AlterField cannot express a cast",
+                alteration.path
+            )));
+        }
+        let rename = alteration
+            .rename
+            .as_deref()
+            .filter(|name| *name != field.name);
+        let nullable = alteration
+            .nullable
+            .filter(|nullable| *nullable != field.nullable);
+        if rename.is_none() && nullable.is_none() {
+            continue;
+        }
+        let mut action = AlterField::new(FieldRef::Committed(field.id));
+        if let Some(name) = rename {
+            action = action.with_name(name);
+        }
+        if let Some(nullable) = nullable {
+            action = action.with_nullable(nullable);
+        }
+        actions.push(Action::AlterField(action));
+    }
+    Ok(actions)
+}
+
 pub(super) async fn alter_columns(
     dataset: &mut Dataset,
     alterations: &[ColumnAlteration],
@@ -2193,6 +2394,39 @@ pub(super) async fn alter_columns(
             "cannot make a column non-nullable and cast columns in the same call: \
              apply the cast first, then the nullability change",
         ));
+    }
+
+    // A table carrying column-group state (including an empty B layout) must
+    // not change its schema through the legacy `Project`/`Merge` paths. A
+    // rename or nullability change reuses field ids, so one V2 composite of
+    // `AlterField` actions expresses it and leaves group definitions, bases
+    // and group-owned indices untouched. A cast reassigns field ids and
+    // rewrites column data; moving that to `DropField`/`AddField` plus group
+    // member actions is not implemented yet, so it is refused explicitly
+    // instead of corrupting group membership. L0 tables keep the legacy path.
+    if dataset.manifest.has_column_groups() {
+        if !cast_fields.is_empty() {
+            return Err(Error::not_supported(
+                "Casting columns on a table with column-group state is not supported yet: a cast \
+                 reassigns field ids and rewrites the column data, which requires the V2 \
+                 DropField/AddField and group member actions. Rename or change nullability \
+                 instead, or run the cast before creating column groups."
+                    .to_string(),
+            ));
+        }
+        let actions = plan_alter_field_actions(dataset.schema(), alterations)?;
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let transaction = TransactionBuilder::new(
+            dataset.manifest.version,
+            composite_group_operation("alter columns", actions),
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
+        return dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await;
     }
 
     // If we aren't casting a column, we don't need to touch the fragments.
@@ -2414,6 +2648,16 @@ pub(super) async fn drop_columns(
         drops_key.then_some(UnsupportedSchemaChange::DropKey),
     )
     .await?;
+
+    // A table carrying column-group state (including an empty B layout) must
+    // not drop fields through the legacy `Project` path: that would leave
+    // group members dangling or silently empty groups. One V2 composite drops
+    // the fields and updates or removes the affected groups atomically. L0
+    // tables keep the legacy path.
+    if dataset.manifest.has_column_groups() {
+        return commit_schema_drop(dataset, &new_schema, transaction_properties, "drop columns")
+            .await;
+    }
 
     let transaction = TransactionBuilder::new(
         dataset.manifest.version,
@@ -10140,5 +10384,754 @@ mod test {
             .unwrap();
         let txn = dataset.read_transaction().await.unwrap().unwrap();
         assert_eq!(txn.transaction_properties.as_deref(), Some(&drop_props));
+    }
+
+    /// V2 schema changes on a table carrying column-group state (scheme B).
+    ///
+    /// These tests pin the group-aware paths for `drop_columns`,
+    /// `drop_column_group`, `name_column_group` and `alter_columns`: only a B
+    /// table takes them, definitions change through the V2 group actions in
+    /// one atomic composite, group ids/bases/high-water marks are preserved,
+    /// and an L0 table keeps the legacy behavior.
+    mod column_group_schema_v2 {
+        use std::sync::Arc;
+
+        use arrow_array::cast::AsArray;
+        use arrow_array::{
+            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray,
+        };
+        use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+        use lance_core::Error;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::IndexType;
+        use lance_index::scalar::ScalarIndexParams;
+        use lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        use lance_table::format::BasePath;
+
+        use crate::dataset::{
+            ColumnAlteration, ColumnGroupInfo, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec,
+            ColumnGroupWriteMode, Dataset, NewColumnTransform, WriteParams,
+        };
+        use crate::index::DatasetIndexExt;
+
+        const ROWS: usize = 8;
+        const NAMED: (&str, &str) = ("traffic_light", "v1");
+
+        fn flat_schema() -> Arc<ArrowSchema> {
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("b", DataType::Int32, false),
+                ArrowField::new("c", DataType::Int32, true),
+            ]))
+        }
+
+        fn flat_batch(schema: &Arc<ArrowSchema>) -> RecordBatch {
+            let id: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS as i32));
+            let a: ArrayRef = Arc::new(Int32Array::from_iter_values(100..100 + ROWS as i32));
+            let b: ArrayRef = Arc::new(Int32Array::from_iter_values(200..200 + ROWS as i32));
+            let c: ArrayRef = Arc::new(Int32Array::from(vec![
+                Some(1),
+                None,
+                Some(3),
+                None,
+                Some(5),
+                None,
+                Some(7),
+                None,
+            ]));
+            RecordBatch::try_new(schema.clone(), vec![id, a, b, c]).unwrap()
+        }
+
+        /// A B table whose initial four columns form one anonymous root group.
+        async fn write_grouped(uri: &str, initial_bases: Option<Vec<BasePath>>) -> Dataset {
+            let schema = flat_schema();
+            let batch = flat_batch(&schema);
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            Dataset::write(
+                reader,
+                uri,
+                Some(WriteParams {
+                    max_rows_per_file: ROWS,
+                    column_groups: ColumnGroupMode::Fixed(4),
+                    initial_bases,
+                    skip_auto_cleanup: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        /// Add a new named group whose columns copy `source`.
+        async fn add_named_group(
+            dataset: &mut Dataset,
+            key: (&str, &str),
+            source: &str,
+            columns: &[&str],
+            base_id: Option<u32>,
+        ) {
+            let expressions = columns
+                .iter()
+                .map(|column| (column.to_string(), source.to_string()))
+                .collect();
+            dataset
+                .add_columns_with_groups(
+                    NewColumnTransform::SqlExpressions(expressions),
+                    None,
+                    None,
+                    ColumnGroupSpec {
+                        key: ColumnGroupKey {
+                            name: key.0.to_string(),
+                            version: key.1.to_string(),
+                        },
+                        mode: ColumnGroupWriteMode::NewGeneration,
+                        columns: columns.iter().map(|column| (*column).to_string()).collect(),
+                        base_id,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn int_values(dataset: &Dataset, column: &str) -> Vec<i32> {
+            let batch = dataset
+                .scan()
+                .project(&[column])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        }
+
+        fn named_group(groups: &[ColumnGroupInfo], name: &str) -> ColumnGroupInfo {
+            groups
+                .iter()
+                .find(|group| group.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing named column group `{name}`"))
+                .clone()
+        }
+
+        fn anonymous_group(groups: &[ColumnGroupInfo]) -> ColumnGroupInfo {
+            groups
+                .iter()
+                .find(|group| group.name.is_none())
+                .expect("missing anonymous column group")
+                .clone()
+        }
+
+        fn registered_false_base(dataset: &Dataset) -> u32 {
+            let base = dataset
+                .manifest()
+                .base_paths
+                .iter()
+                .find(|(_, base)| !base.is_dataset_root)
+                .expect("expected a registered data-only base");
+            *base.0
+        }
+
+        #[tokio::test]
+        async fn drop_columns_updates_group_members_and_leaves_other_groups_alone() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_grouped(uri, None).await;
+            add_named_group(&mut dataset, NAMED, "id", &["tl_red", "tl_yellow"], None).await;
+
+            let before = dataset.list_column_groups().unwrap();
+            assert_eq!(before.len(), 2);
+            let base_before = anonymous_group(&before);
+            let named_before = named_group(&before, NAMED.0);
+            let high_water = dataset.manifest().max_column_group_id;
+            let version = dataset.manifest().version;
+            let a_id = dataset.schema().field("a").unwrap().id;
+            let expected_b = int_values(&dataset, "b").await;
+            let expected_tl = int_values(&dataset, "tl_red").await;
+
+            dataset.drop_columns(&["a"]).await.unwrap();
+
+            assert_eq!(dataset.manifest().version, version + 1);
+            assert!(dataset.schema().field("a").is_none());
+            assert_eq!(int_values(&dataset, "b").await, expected_b);
+            assert_eq!(int_values(&dataset, "tl_red").await, expected_tl);
+            assert_eq!(dataset.manifest().max_column_group_id, high_water);
+
+            let after = dataset.list_column_groups().unwrap();
+            assert_eq!(after.len(), 2);
+            let base_after = after
+                .iter()
+                .find(|group| group.group_id == base_before.group_id)
+                .expect("the base group keeps its id");
+            assert_eq!(base_after.base_id, base_before.base_id);
+            assert_eq!(base_after.field_ids.len(), 3);
+            assert!(!base_after.field_ids.contains(&a_id));
+            assert_eq!(base_after.field_names, vec!["id", "b", "c"]);
+
+            // The unaffected group keeps its object pointer as well as its id.
+            let named_after = named_group(&after, NAMED.0);
+            assert_eq!(named_after.field_ids, named_before.field_ids);
+            assert_eq!(named_after.base_id, named_before.base_id);
+            assert_eq!(named_after.manifest_path, named_before.manifest_path);
+            assert_eq!(named_after.manifest_size, named_before.manifest_size);
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert_eq!(reopened.list_column_groups().unwrap().len(), 2);
+            assert!(reopened.schema().field("a").is_none());
+            assert_eq!(int_values(&reopened, "b").await, expected_b);
+            assert_eq!(int_values(&reopened, "tl_yellow").await, expected_tl);
+        }
+
+        #[tokio::test]
+        async fn drop_columns_drops_the_group_with_its_last_member_and_never_reuses_the_id() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_grouped(uri, None).await;
+            add_named_group(&mut dataset, NAMED, "id", &["tl_red", "tl_yellow"], None).await;
+
+            let before = dataset.list_column_groups().unwrap();
+            let base_before = anonymous_group(&before);
+            let named_before = named_group(&before, NAMED.0);
+            let high_water = dataset.manifest().max_column_group_id.unwrap();
+            let expected_tl = int_values(&dataset, "tl_red").await;
+
+            dataset.drop_columns(&["id", "a", "b", "c"]).await.unwrap();
+
+            assert!(dataset.schema().field("id").is_none());
+            let after = dataset.list_column_groups().unwrap();
+            assert_eq!(after.len(), 1);
+            assert!(
+                after
+                    .iter()
+                    .all(|group| group.group_id != base_before.group_id)
+            );
+            let named_after = named_group(&after, NAMED.0);
+            assert_eq!(named_after.field_ids, named_before.field_ids);
+            assert_eq!(named_after.manifest_path, named_before.manifest_path);
+            // The high-water mark survives dropping the group, so its id is
+            // never handed out again.
+            assert_eq!(dataset.manifest().max_column_group_id, Some(high_water));
+            assert_eq!(dataset.manifest().column_manifests.len(), 1);
+            assert_ne!(
+                dataset.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+                0
+            );
+            assert_eq!(int_values(&dataset, "tl_yellow").await, expected_tl);
+
+            add_named_group(
+                &mut dataset,
+                ("fresh", "v1"),
+                "tl_red",
+                &["fresh_col"],
+                None,
+            )
+            .await;
+            let fresh = named_group(&dataset.list_column_groups().unwrap(), "fresh");
+            assert_eq!(fresh.group_id, high_water + 1);
+            assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 1));
+        }
+
+        fn nested_schema() -> Arc<ArrowSchema> {
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new(
+                    "s",
+                    DataType::Struct(Fields::from(vec![
+                        ArrowField::new("a", DataType::Int32, true),
+                        ArrowField::new("b", DataType::Int32, true),
+                    ])),
+                    true,
+                ),
+            ]))
+        }
+
+        async fn write_nested_grouped(uri: &str) -> Dataset {
+            let schema = nested_schema();
+            let id: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS as i32));
+            let a: ArrayRef = Arc::new(Int32Array::from_iter_values(100..100 + ROWS as i32));
+            let b: ArrayRef = Arc::new(Int32Array::from_iter_values(200..200 + ROWS as i32));
+            let s = StructArray::new(
+                Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, true),
+                    ArrowField::new("b", DataType::Int32, true),
+                ]),
+                vec![a, b],
+                None,
+            );
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![id, Arc::new(s) as ArrayRef]).unwrap();
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            Dataset::write(
+                reader,
+                uri,
+                Some(WriteParams {
+                    max_rows_per_file: ROWS,
+                    column_groups: ColumnGroupMode::Fixed(2),
+                    skip_auto_cleanup: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn drop_columns_drops_nested_fields_deepest_first() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_nested_grouped(uri).await;
+            let group_before = dataset.list_column_groups().unwrap().remove(0);
+            let s_id = dataset.schema().field("s").unwrap().id;
+            assert_eq!(group_before.field_ids.len(), 2);
+            assert!(group_before.field_ids.contains(&s_id));
+
+            // Dropping a nested child drops only that field; the top-level
+            // member and the group definition stay unchanged.
+            dataset.drop_columns(&["s.a"]).await.unwrap();
+            assert!(dataset.schema().field("s.a").is_none());
+            assert!(dataset.schema().field("s.b").is_some());
+            let groups = dataset.list_column_groups().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].group_id, group_before.group_id);
+            assert_eq!(groups[0].field_ids, group_before.field_ids);
+            let batch = dataset
+                .scan()
+                .project(&["s"])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let b = batch
+                .column(0)
+                .as_struct()
+                .column_by_name("b")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(
+                b.values().to_vec(),
+                (200..200 + ROWS as i32).collect::<Vec<_>>()
+            );
+
+            // Dropping the whole struct drops its remaining child first and
+            // then removes the member from the group.
+            let mut reopened = Dataset::open(uri).await.unwrap();
+            reopened.drop_columns(&["s"]).await.unwrap();
+            assert!(reopened.schema().field("s").is_none());
+            let groups = reopened.list_column_groups().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].group_id, group_before.group_id);
+            assert_eq!(
+                groups[0].field_ids,
+                vec![reopened.schema().field("id").unwrap().id]
+            );
+            assert_eq!(
+                int_values(&reopened, "id").await,
+                (0..ROWS as i32).collect::<Vec<_>>()
+            );
+        }
+
+        #[tokio::test]
+        async fn drop_column_group_drops_members_and_group_atomically() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_grouped(uri, None).await;
+            add_named_group(&mut dataset, NAMED, "id", &["tl_red", "tl_yellow"], None).await;
+
+            let before = dataset.list_column_groups().unwrap();
+            let base_before = anonymous_group(&before);
+            let high_water = dataset.manifest().max_column_group_id;
+            let version = dataset.manifest().version;
+            let expected_id = int_values(&dataset, "id").await;
+
+            dataset.drop_column_group(NAMED.0, NAMED.1).await.unwrap();
+
+            assert_eq!(dataset.manifest().version, version + 1);
+            assert!(dataset.schema().field("tl_red").is_none());
+            assert!(dataset.schema().field("tl_yellow").is_none());
+            let after = dataset.list_column_groups().unwrap();
+            assert_eq!(after.len(), 1);
+            let base_after = anonymous_group(&after);
+            assert_eq!(base_after.group_id, base_before.group_id);
+            assert_eq!(base_after.field_ids, base_before.field_ids);
+            assert_eq!(
+                base_after.manifest_path, base_before.manifest_path,
+                "an unrelated group object must not be rewritten"
+            );
+            assert_eq!(dataset.manifest().max_column_group_id, high_water);
+            assert_eq!(int_values(&dataset, "id").await, expected_id);
+
+            let error = dataset
+                .drop_column_group(NAMED.0, NAMED.1)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("does not exist"), "{error}");
+            assert_eq!(dataset.manifest().version, version + 1);
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert_eq!(reopened.list_column_groups().unwrap().len(), 1);
+            assert!(reopened.schema().field("tl_red").is_none());
+            assert_eq!(int_values(&reopened, "id").await, expected_id);
+        }
+
+        #[tokio::test]
+        async fn drop_column_group_clears_its_owned_indices_in_the_same_operation() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let base_dir = TempStrDir::default();
+            let base_path = format!("file://{}", base_dir.as_ref());
+            let mut dataset = write_grouped(
+                uri,
+                Some(vec![BasePath::new(
+                    1,
+                    base_path,
+                    Some("labels".into()),
+                    false,
+                )]),
+            )
+            .await;
+            let base_id = registered_false_base(&dataset);
+            add_named_group(&mut dataset, NAMED, "id", &["tl_red", "tl_yellow"], None).await;
+            let group = named_group(&dataset.list_column_groups().unwrap(), NAMED.0);
+
+            // Build a group-owned index (a fast index placed on the registered
+            // base) so dropping the group has index metadata to clear first.
+            dataset
+                .create_index_on_base(
+                    &["tl_red"],
+                    IndexType::BTree,
+                    Some("tl_red_idx".to_string()),
+                    &ScalarIndexParams::default(),
+                    true,
+                    base_id,
+                )
+                .await
+                .unwrap();
+            let indices = dataset.load_indices_by_name("tl_red_idx").await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].column_group_id, Some(group.group_id));
+
+            dataset.drop_column_group(NAMED.0, NAMED.1).await.unwrap();
+
+            assert!(
+                dataset
+                    .load_indices_by_name("tl_red_idx")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(dataset.schema().field("tl_red").is_none());
+            assert_eq!(dataset.list_column_groups().unwrap().len(), 1);
+            assert_ne!(
+                dataset.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+                0
+            );
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert!(
+                reopened
+                    .load_indices_by_name("tl_red_idx")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(reopened.schema().field("tl_red").is_none());
+            assert_eq!(reopened.list_column_groups().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn full_drop_of_a_non_root_group_is_refused_conservatively() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let base_dir = TempStrDir::default();
+            let base_path = format!("file://{}", base_dir.as_ref());
+            let mut dataset = write_grouped(
+                uri,
+                Some(vec![BasePath::new(
+                    1,
+                    base_path,
+                    Some("labels".into()),
+                    false,
+                )]),
+            )
+            .await;
+            let base_id = registered_false_base(&dataset);
+            add_named_group(
+                &mut dataset,
+                NAMED,
+                "id",
+                &["tl_red", "tl_yellow"],
+                Some(base_id),
+            )
+            .await;
+            let group = named_group(&dataset.list_column_groups().unwrap(), NAMED.0);
+            assert_eq!(group.base_id, Some(base_id));
+            let version = dataset.manifest().version;
+
+            let error = dataset
+                .drop_column_group(NAMED.0, NAMED.1)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("stores its data on base"),
+                "{error}"
+            );
+            assert_eq!(dataset.manifest().version, version);
+            assert!(dataset.schema().field("tl_red").is_some());
+
+            // Dropping only part of a non-root group is allowed: the group
+            // keeps its id, base and remaining member.
+            dataset.drop_columns(&["tl_red"]).await.unwrap();
+            assert!(dataset.schema().field("tl_red").is_none());
+            let after_partial = dataset.list_column_groups().unwrap();
+            let group_after = named_group(&after_partial, NAMED.0);
+            assert_eq!(group_after.group_id, group.group_id);
+            assert_eq!(group_after.base_id, Some(base_id));
+            assert_eq!(group_after.field_names, vec!["tl_yellow"]);
+
+            // Dropping its last member would drop the whole group, which is
+            // refused conservatively for a non-root base as well.
+            let version = dataset.manifest().version;
+            let error = dataset.drop_columns(&["tl_yellow"]).await.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert_eq!(dataset.manifest().version, version);
+            assert!(dataset.schema().field("tl_yellow").is_some());
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert_eq!(
+                int_values(&reopened, "tl_yellow").await,
+                (0..ROWS as i32).collect::<Vec<_>>()
+            );
+        }
+
+        #[tokio::test]
+        async fn name_column_group_updates_only_the_definition() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_grouped(uri, None).await;
+            let before = dataset.list_column_groups().unwrap();
+            assert_eq!(before.len(), 1);
+            let group = before[0].clone();
+            let high_water = dataset.manifest().max_column_group_id;
+            let version = dataset.manifest().version;
+
+            dataset
+                .name_column_group(group.group_id, "price", "v1")
+                .await
+                .unwrap();
+            assert_eq!(dataset.manifest().version, version + 1);
+            let after = dataset.list_column_groups().unwrap();
+            assert_eq!(after.len(), 1);
+            let named = &after[0];
+            assert_eq!(named.group_id, group.group_id);
+            assert_eq!(named.name.as_deref(), Some("price"));
+            assert_eq!(named.version.as_deref(), Some("v1"));
+            assert_eq!(named.field_ids, group.field_ids);
+            assert_eq!(named.base_id, group.base_id);
+            assert_eq!(named.manifest_path, group.manifest_path);
+            assert_eq!(named.manifest_size, group.manifest_size);
+            assert_eq!(dataset.manifest().max_column_group_id, high_water);
+
+            // Renaming again keeps the id and the object pointer.
+            dataset
+                .name_column_group(group.group_id, "cost", "v2")
+                .await
+                .unwrap();
+            let mut renamed = dataset.list_column_groups().unwrap();
+            let renamed = renamed.remove(0);
+            assert_eq!(
+                (renamed.name.as_deref(), renamed.version.as_deref()),
+                (Some("cost"), Some("v2"))
+            );
+            assert_eq!(renamed.manifest_path, group.manifest_path);
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            let listed = reopened.list_column_groups().unwrap();
+            assert_eq!(listed[0].name.as_deref(), Some("cost"));
+            assert_eq!(listed[0].manifest_path, group.manifest_path);
+
+            // Another group may not take a key that is already in use.
+            add_named_group(&mut dataset, ("other", "v1"), "id", &["other_col"], None).await;
+            let other_id = named_group(&dataset.list_column_groups().unwrap(), "other").group_id;
+            let version = dataset.manifest().version;
+            let error = dataset
+                .name_column_group(other_id, "cost", "v2")
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains("already names group"), "{error}");
+            assert_eq!(dataset.manifest().version, version);
+
+            // Empty, overlong and unknown keys fail before any commit.
+            let error = dataset
+                .name_column_group(other_id, "", "v1")
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            let error = dataset
+                .name_column_group(other_id, &"x".repeat(129), "v1")
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            let error = dataset.name_column_group(99, "x", "v1").await.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert_eq!(dataset.manifest().version, version);
+        }
+
+        #[tokio::test]
+        async fn alter_columns_on_b_layout_uses_alter_field_actions() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let mut dataset = write_grouped(uri, None).await;
+            let group_before = dataset.list_column_groups().unwrap().remove(0);
+            let a_id = dataset.schema().field("a").unwrap().id;
+            let a_values = int_values(&dataset, "a").await;
+            let version = dataset.manifest().version;
+
+            dataset
+                .alter_columns(&[ColumnAlteration::new("a".into())
+                    .rename("a2".into())
+                    .set_nullable(false)])
+                .await
+                .unwrap();
+            assert_eq!(dataset.manifest().version, version + 1);
+            let renamed = dataset.schema().field("a2").expect("renamed column");
+            assert_eq!(renamed.id, a_id, "a rename keeps the field id");
+            assert!(!renamed.nullable);
+            assert!(dataset.schema().field("a").is_none());
+            assert_eq!(int_values(&dataset, "a2").await, a_values);
+            let group_after = dataset.list_column_groups().unwrap().remove(0);
+            assert_eq!(group_after.group_id, group_before.group_id);
+            assert_eq!(group_after.base_id, group_before.base_id);
+            assert_eq!(
+                group_after.field_ids, group_before.field_ids,
+                "group membership is by field id, so a rename leaves it unchanged"
+            );
+            assert_eq!(
+                group_after.manifest_path, group_before.manifest_path,
+                "a rename does not rebuild the group object"
+            );
+
+            // Tightening a column that still holds NULLs is refused, unchanged.
+            let version = dataset.manifest().version;
+            let error = dataset
+                .alter_columns(&[ColumnAlteration::new("c".into()).set_nullable(false)])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("contains NULL values"),
+                "{error}"
+            );
+            assert_eq!(dataset.manifest().version, version);
+
+            // A cast reassigns field ids; it is refused on the B layout for now.
+            let error = dataset
+                .alter_columns(&[ColumnAlteration::new("b".into()).cast_to(DataType::Int64)])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(error.to_string().contains("Casting columns"), "{error}");
+            assert_eq!(dataset.manifest().version, version);
+
+            // Renaming onto a sibling is refused without publishing anything.
+            let error = dataset
+                .alter_columns(&[ColumnAlteration::new("a2".into()).rename("b".into())])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("Duplicate field name"),
+                "{error}"
+            );
+            assert_eq!(dataset.manifest().version, version);
+
+            // A top-level system name is refused by the apply layer.
+            let error = dataset
+                .alter_columns(&[ColumnAlteration::new("a2".into()).rename("_rowid".into())])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains("reserved name"), "{error}");
+            assert_eq!(dataset.manifest().version, version);
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert!(reopened.schema().field("a2").is_some());
+            assert!(reopened.schema().field("a").is_none());
+            assert_eq!(
+                reopened.list_column_groups().unwrap()[0].field_ids,
+                group_before.field_ids
+            );
+        }
+
+        #[tokio::test]
+        async fn drop_column_group_on_an_empty_s2_group_removes_only_that_group() {
+            let dir = TempStrDir::default();
+            let uri = dir.as_ref();
+            let schema = flat_schema();
+            let empty = RecordBatch::new_empty(schema.clone());
+            let reader = RecordBatchIterator::new(vec![Ok(empty)], schema);
+            let mut dataset = Dataset::write(
+                reader,
+                uri,
+                Some(WriteParams {
+                    max_rows_per_file: ROWS,
+                    column_groups: ColumnGroupMode::Fixed(2),
+                    skip_auto_cleanup: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            // A zero-row create persists S2 groups (members, no data files):
+            // `[id, a]` and `[b, c]`.
+            let before = dataset.list_column_groups().unwrap();
+            assert_eq!(before.len(), 2);
+            let target = before[0].clone();
+            let other = before[1].clone();
+            assert!(dataset.manifest().fragments.is_empty());
+            dataset
+                .name_column_group(target.group_id, "empty_group", "v1")
+                .await
+                .unwrap();
+            let high_water = dataset.manifest().max_column_group_id;
+            let version = dataset.manifest().version;
+
+            dataset
+                .drop_column_group("empty_group", "v1")
+                .await
+                .unwrap();
+            assert_eq!(dataset.manifest().version, version + 1);
+            assert!(dataset.schema().field("id").is_none());
+            assert!(dataset.schema().field("a").is_none());
+            assert!(dataset.schema().field("b").is_some());
+            assert!(dataset.schema().field("c").is_some());
+            let after = dataset.list_column_groups().unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].group_id, other.group_id);
+            assert_eq!(after[0].field_ids, other.field_ids);
+            assert_eq!(
+                after[0].manifest_path, other.manifest_path,
+                "the surviving S2 group object must not be rewritten"
+            );
+            assert_eq!(dataset.manifest().max_column_group_id, high_water);
+            assert_ne!(
+                dataset.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+                0
+            );
+
+            let reopened = Dataset::open(uri).await.unwrap();
+            assert_eq!(reopened.count_rows(None).await.unwrap(), 0);
+            assert_eq!(reopened.list_column_groups().unwrap().len(), 1);
+            assert!(reopened.schema().field("id").is_none());
+            assert!(reopened.schema().field("b").is_some());
+        }
     }
 }
