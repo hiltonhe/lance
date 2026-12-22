@@ -27,12 +27,14 @@
 
 use super::*;
 use crate::dataset::cleanup::CleanupPolicy;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{CreateColumnGroupSpec, WriteParams};
-use crate::index::artifacts::ArtifactWarningCode;
+use crate::index::artifacts::{ArtifactWarningCode, ChangeKind};
 use arrow_array::ArrayRef;
 use lance_index::scalar::BuiltinIndexType;
 use lance_table::format::{
-    BasePath, CONTENT_DIGEST_LEN, ColumnManifest, IndexMetadata, content_digest_of, file_digest,
+    BasePath, CONTENT_DIGEST_LEN, ColumnManifest, IndexMetadata, ManifestBuildConfig,
+    content_digest_of, file_digest,
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use lance_table::io::manifest::read_manifest_indexes;
@@ -1570,4 +1572,532 @@ async fn b_table_multi_segment_fmindex_commit_conflict_reclaims_loser_directorie
         2
     );
     assert_fm_query(&opened, "base_a_text", &needle_rows()).await;
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance paths: compaction/remap, Q4 relocation and append migration
+// ---------------------------------------------------------------------------
+
+async fn collect_segments(
+    dataset: &Dataset,
+    cases: &[FmCase],
+) -> HashMap<&'static str, Vec<IndexMetadata>> {
+    let mut segments = HashMap::new();
+    for case in cases {
+        segments.insert(
+            case.name,
+            dataset.load_indices_by_name(case.name).await.unwrap(),
+        );
+    }
+    segments
+}
+
+/// Append one fragment of new rows carrying every fixture column, so the
+/// grouped append covers all three groups. Row `ROWS` is a `needle` row.
+async fn append_new_rows(dataset: &mut Dataset) -> Result<()> {
+    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let rows = ROWS..ROWS + ROWS_PER_FRAGMENT;
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int32Array::from_iter_values(
+        rows.clone().map(|row| row as i32),
+    ))];
+    for column in FM_TEXT_COLUMNS {
+        columns.push(Arc::new(StringArray::from_iter(
+            rows.clone().map(|row| text_value(column, row)),
+        )) as ArrayRef);
+    }
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+        .await?;
+    Ok(())
+}
+
+/// Compaction rewrites the fragments each multi-segment FM segment covers, so
+/// the commit hook must remap every segment: a fresh UUID, the same owner and
+/// base, a fresh file list with per-file digests and a matching content digest.
+/// Group-owned segments stay in their group object, root/global segments in the
+/// root section, and the remapped indexes keep answering queries.
+#[tokio::test]
+async fn b_table_multi_segment_fmindex_compaction_remaps_with_owner_base_and_digest() {
+    let mut fx = b_table_fm_fixture().await;
+    let uri = fx.uri().to_string();
+    let (dataset, cases) = build_all_fm_indices(fx.dataset.clone(), &fx).await;
+    fx.dataset = dataset;
+    let before = collect_segments(&fx.dataset, &cases).await;
+    let fragments_before = fx.dataset.get_fragments().len();
+    assert_eq!(fragments_before, FRAGMENTS);
+
+    let metrics = compact_files(
+        &mut fx.dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 2 * ROWS_PER_FRAGMENT,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.fragments_removed > 0,
+        "compaction must rewrite the fragments: {metrics:?}"
+    );
+
+    let opened = Dataset::open(&uri).await.unwrap();
+    assert!(
+        opened.get_fragments().len() < fragments_before,
+        "compaction must reduce the fragment count"
+    );
+    for case in &cases {
+        let old_uuids: HashSet<Uuid> = before[case.name].iter().map(|index| index.uuid).collect();
+        let new = opened.load_indices_by_name(case.name).await.unwrap();
+        assert_eq!(
+            new.len(),
+            FM_SEGMENTS,
+            "{}: remap keeps one segment per covered fragment chunk",
+            case.name
+        );
+        for segment in &new {
+            assert!(
+                !old_uuids.contains(&segment.uuid),
+                "{}: remap must write a fresh UUID, not {}",
+                case.name,
+                segment.uuid
+            );
+        }
+        assert_fm_case(&opened, &fx, case).await;
+    }
+    assert_persisted_placement(&opened, &fx, &cases).await;
+    assert_index_artifacts(&opened, &cases).await;
+    for case in &cases {
+        assert_fm_query(&opened, case.column, &needle_rows()).await;
+    }
+}
+
+/// Moving `base_a_group` from base 1 to base 2 is a Q4 move: its co-located
+/// multi-segment FM segments relocate to base 2 with the same UUID, owner, file
+/// list and content digest. Explicit fast segments (already on base 2) and the
+/// root/global and root-group segments stay put; the old version still reads
+/// from base 1 and the artifact diff reports relocation.
+#[tokio::test]
+async fn b_table_multi_segment_fmindex_q4_relocates_colocated_segments_and_keeps_identity() {
+    let mut fx = b_table_fm_fixture().await;
+    let uri = fx.uri().to_string();
+    let (dataset, cases) = build_all_fm_indices(fx.dataset.clone(), &fx).await;
+    fx.dataset = dataset;
+    // Read the baseline from a reopened handle so both sides of the comparison
+    // carry the persisted (millisecond) timestamp precision.
+    let before_handle = Dataset::open(&uri).await.unwrap();
+    let before = collect_segments(&before_handle, &cases).await;
+    let before_version = before_handle.version_id();
+
+    // `base_a_fm` is co-located on base 1 and must follow the group;
+    // `fast_fm` is an explicit fast index on base 2; `root_group_fm` is owned by
+    // the root group (not moving); the rest are root/global.
+    let moving_before = before["base_a_fm"].clone();
+    assert!(
+        moving_before
+            .iter()
+            .all(|segment| segment.base_id == Some(fx.base1_id)),
+        "precondition: base_a_fm is co-located on base 1"
+    );
+
+    fx.dataset
+        .move_column_group("base_a_group", "v1", fx.base2_id)
+        .await
+        .unwrap();
+    let moved = Dataset::open(&uri).await.unwrap();
+    let after_version = moved.version_id();
+    assert!(after_version > before_version, "Q4 must commit");
+
+    // The co-located segments keep UUID, owner, files and content digest.
+    let moved_segments = moved.load_indices_by_name("base_a_fm").await.unwrap();
+    assert_eq!(moved_segments.len(), FM_SEGMENTS);
+    let old_by_uuid: HashMap<Uuid, &IndexMetadata> = moving_before
+        .iter()
+        .map(|segment| (segment.uuid, segment))
+        .collect();
+    for segment in &moved_segments {
+        let old = old_by_uuid
+            .get(&segment.uuid)
+            .unwrap_or_else(|| panic!("relocation must keep segment UUID {}", segment.uuid));
+        assert_eq!(segment.column_group_id, Some(fx.base_a_group));
+        assert_eq!(segment.base_id, Some(fx.base2_id));
+        assert_eq!(segment.files, old.files, "relocation keeps the file list");
+        assert_eq!(
+            segment.content_digest, old.content_digest,
+            "relocation keeps the content digest"
+        );
+        assert_full_digests(&moved, segment).await;
+        assert_segment_placement(&fx, segment);
+        assert!(
+            fx.local_index_dir(Some(fx.base1_id), segment.uuid).is_dir(),
+            "the old base files stay for the old version"
+        );
+    }
+
+    // Nothing else moves or changes: root/global, the root-group index and the
+    // explicit fast index are untouched.
+    for name in [
+        "root_fm",
+        "root_group_fm",
+        "fast_fm",
+        "base_b_fm",
+        "global_on_base_fm",
+    ] {
+        let after = moved.load_indices_by_name(name).await.unwrap();
+        let expected = &before[name];
+        assert_eq!(
+            after.len(),
+            expected.len(),
+            "{name}: segment count must not change"
+        );
+        let expected_by_uuid: HashMap<Uuid, &IndexMetadata> = expected
+            .iter()
+            .map(|segment| (segment.uuid, segment))
+            .collect();
+        for segment in &after {
+            let old = expected_by_uuid
+                .get(&segment.uuid)
+                .unwrap_or_else(|| panic!("{name}: segment {} must not change UUID", segment.uuid));
+            assert_eq!(segment, *old, "{name} must not move or change");
+        }
+    }
+
+    let cases_after: Vec<FmCase> = cases
+        .into_iter()
+        .map(|mut case| {
+            if case.name == "base_a_fm" {
+                case.base = Some(fx.base2_id);
+            }
+            case
+        })
+        .collect();
+    for case in &cases_after {
+        assert_fm_case(&moved, &fx, case).await;
+    }
+    assert_persisted_placement(&moved, &fx, &cases_after).await;
+    assert_index_artifacts(&moved, &cases_after).await;
+    assert_fm_query(&moved, "base_a_text", &needle_rows()).await;
+
+    // The pre-move version still reads its co-located index from base 1.
+    let old = moved.checkout_version(before_version).await.unwrap();
+    let old_segments = old.load_indices_by_name("base_a_fm").await.unwrap();
+    assert_eq!(old_segments.len(), FM_SEGMENTS);
+    assert!(
+        old_segments
+            .iter()
+            .all(|segment| segment.base_id == Some(fx.base1_id)),
+        "the old version must still point at base 1"
+    );
+    assert_fm_query(&old, "base_a_text", &needle_rows()).await;
+
+    // The diff presents the relocation with old/new placement and the same
+    // digest, and reports no other index change.
+    let diff = moved
+        .index_artifact_diff(before_version, after_version)
+        .await
+        .unwrap();
+    let moved_uuids: HashSet<String> = moved_segments
+        .iter()
+        .map(|segment| segment.uuid.to_string())
+        .collect();
+    let relocated: Vec<_> = diff
+        .changed
+        .iter()
+        .filter(|change| moved_uuids.contains(&change.uuid))
+        .collect();
+    assert_eq!(
+        relocated.len(),
+        FM_SEGMENTS,
+        "both relocated segments are reported: {:?}",
+        diff.changed
+    );
+    for change in &relocated {
+        assert_eq!(change.change_kind, ChangeKind::Relocation, "{change:?}");
+        assert_eq!(change.old.base_id, Some(fx.base1_id));
+        assert_eq!(change.new.base_id, Some(fx.base2_id));
+        assert_eq!(change.old_owner, Some(fx.base_a_group));
+        assert_eq!(change.new_owner, Some(fx.base_a_group));
+        assert_eq!(change.old_content_digest, change.new_content_digest);
+        assert_eq!(change.old.files, change.new.files);
+    }
+    assert!(
+        diff.added.is_empty() && diff.removed.is_empty() && diff.changed.len() == FM_SEGMENTS,
+        "a Q4 relocation changes no other segment: added={} removed={} changed={}",
+        diff.added.len(),
+        diff.removed.len(),
+        diff.changed.len()
+    );
+    assert!(
+        diff.group_changes
+            .iter()
+            .any(|change| change.group_id == fx.base_a_group),
+        "the group base change is reported: {:?}",
+        diff.group_changes
+    );
+}
+
+/// An append commits a new fragment and runs `migrate_indices` over every
+/// committed segment. On the column-group layout that migration must leave the
+/// multi-segment FM segments untouched: same UUID, owner, base, file list and
+/// content digest. The new rows are visible through the fallback scan and the
+/// artifact diff reports no index change.
+#[tokio::test]
+async fn b_table_multi_segment_fmindex_append_keeps_owner_base_and_digests() {
+    let mut fx = b_table_fm_fixture().await;
+    let uri = fx.uri().to_string();
+    let (dataset, cases) = build_all_fm_indices(fx.dataset.clone(), &fx).await;
+    fx.dataset = dataset;
+    let before_handle = Dataset::open(&uri).await.unwrap();
+    let before = collect_segments(&before_handle, &cases).await;
+    let before_version = before_handle.version_id();
+
+    append_new_rows(&mut fx.dataset).await.unwrap();
+    let appended = Dataset::open(&uri).await.unwrap();
+    assert_eq!(appended.get_fragments().len(), FRAGMENTS + 1);
+    let after_version = appended.version_id();
+
+    for case in &cases {
+        let expected = &before[case.name];
+        let actual = appended.load_indices_by_name(case.name).await.unwrap();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{}: append must not add or drop segments",
+            case.name
+        );
+        let expected_by_uuid: HashMap<Uuid, &IndexMetadata> = expected
+            .iter()
+            .map(|segment| (segment.uuid, segment))
+            .collect();
+        for new in &actual {
+            let old = expected_by_uuid.get(&new.uuid).unwrap_or_else(|| {
+                panic!("{}: append must not remap segment {}", case.name, new.uuid)
+            });
+            assert_eq!(
+                new.column_group_id, old.column_group_id,
+                "{}: owner must not change",
+                case.name
+            );
+            assert_eq!(
+                new.base_id, old.base_id,
+                "{}: base must not change",
+                case.name
+            );
+            assert_eq!(
+                new.files, old.files,
+                "{}: migration must not rewrite files",
+                case.name
+            );
+            assert_eq!(
+                new.content_digest, old.content_digest,
+                "{}: migration must not rewrite the content digest",
+                case.name
+            );
+            assert_eq!(
+                new, *old,
+                "{}: append must not rewrite segment {}",
+                case.name, new.uuid
+            );
+        }
+    }
+    assert_persisted_placement(&appended, &fx, &cases).await;
+    assert_index_artifacts(&appended, &cases).await;
+
+    // The new rows are found: the appended rows 16..20 include the needle row
+    // 18. The query combines the indexed fragments with the unindexed new
+    // fragment.
+    let mut expected_rows = needle_rows();
+    expected_rows.push((ROWS + 2) as i32);
+    let filter = "contains(base_a_text, 'needle')";
+    for use_index in [true, false] {
+        let mut scan = appended.scan();
+        scan.use_scalar_index(use_index);
+        scan.project(&["id"]).unwrap().filter(filter).unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_rows, "use_scalar_index={use_index}");
+    }
+
+    // The diff across the append shows no index change at all.
+    let diff = appended
+        .index_artifact_diff(before_version, after_version)
+        .await
+        .unwrap();
+    assert!(
+        diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty(),
+        "an append must not change committed indexes: added={} removed={} changed={}",
+        diff.added.len(),
+        diff.removed.len(),
+        diff.changed.len()
+    );
+    assert_eq!(
+        diff.unchanged.len(),
+        cases.len() * FM_SEGMENTS,
+        "every committed segment is unchanged across the append"
+    );
+}
+
+/// Write the current grouped dataset's full index list as one raw manifest
+/// version, with every segment stripped of its file list and content digest.
+/// This models a legacy/imported digest-less index on the column-group layout.
+async fn rewrite_as_legacy_digestless_indexes(dataset: &Dataset) -> Dataset {
+    let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
+    for index in &mut indices {
+        index.files = None;
+        index.content_digest = None;
+    }
+    let mut manifest = (*dataset.manifest).clone();
+    manifest.version += 1;
+    for reference in &mut manifest.column_manifests {
+        reference.manifest_path.clear();
+        reference.manifest_size = None;
+    }
+    let naming_scheme = dataset.table_state.manifest_location.naming_scheme;
+    crate::dataset::write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &ManifestBuildConfig::default(),
+        naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    Dataset::open(dataset.uri()).await.unwrap()
+}
+
+/// A digest-less legacy/imported segment on the column-group layout stays
+/// read-only through `migrate_indices`: a later commit must not materialize a
+/// file list without digests (which would look like a new B-layout write and
+/// hide the missing content identity). Full-digest segments are unaffected.
+#[tokio::test]
+async fn b_table_digest_less_legacy_segments_stay_read_only_through_migration() {
+    let fx = b_table_fm_fixture().await;
+    let uri = fx.uri().to_string();
+    let (dataset, cases) = build_all_fm_indices(fx.dataset.clone(), &fx).await;
+    let dataset = rewrite_as_legacy_digestless_indexes(&dataset).await;
+    let before_version = dataset.version_id();
+    let legacy_before = collect_segments(&dataset, &cases).await;
+    for case in &cases {
+        for segment in &legacy_before[case.name] {
+            assert!(
+                segment.files.is_none() && segment.content_digest.is_none(),
+                "{}: the fixture must be digest-less",
+                case.name
+            );
+        }
+    }
+
+    // The listing reports the missing content identity instead of hiding it.
+    let artifacts = dataset.index_artifacts(None).await.unwrap();
+    assert!(
+        artifacts
+            .warnings
+            .iter()
+            .any(|warning| warning.code == ArtifactWarningCode::DigestUnavailable),
+        "digest-less segments must be reported as digest_unavailable: {:?}",
+        artifacts.warnings
+    );
+
+    // An append runs `migrate_indices` over every segment.
+    let mut dataset = dataset;
+    append_new_rows(&mut dataset).await.unwrap();
+    let appended = Dataset::open(&uri).await.unwrap();
+    let after_version = appended.version_id();
+    let legacy_after = collect_segments(&appended, &cases).await;
+    for case in &cases {
+        assert_eq!(
+            legacy_after[case.name], legacy_before[case.name],
+            "{}",
+            case.name
+        );
+        for segment in &legacy_after[case.name] {
+            assert!(
+                segment.files.is_none(),
+                "{}: migration must not materialize digest-less files for segment {}",
+                case.name,
+                segment.uuid
+            );
+            assert!(
+                segment.content_digest.is_none(),
+                "{}: a digest-less segment cannot gain a content digest",
+                case.name
+            );
+        }
+    }
+    let diff = appended
+        .index_artifact_diff(before_version, after_version)
+        .await
+        .unwrap();
+    assert!(
+        diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty(),
+        "migration must not alter digest-less segments: added={} removed={} changed={}",
+        diff.added.len(),
+        diff.removed.len(),
+        diff.changed.len()
+    );
+    assert!(
+        appended
+            .index_artifacts(None)
+            .await
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.code == ArtifactWarningCode::DigestUnavailable),
+        "the digest-less segments remain digest_unavailable after the append"
+    );
+}
+
+/// Optimize rebuild/merge paths write fresh index files through the dataset
+/// root, so a base-local or group-owned index cannot keep its placement through
+/// them. The entry refuses such a run instead of silently publishing the index
+/// at the root or with stale placement metadata; nothing is committed or
+/// rewritten.
+#[tokio::test]
+async fn b_table_optimize_refuses_placed_indexes_fail_closed() {
+    let mut fx = b_table_fm_fixture().await;
+    let uri = fx.uri().to_string();
+    let params = multi_segment_fm_params();
+    fx.dataset
+        .create_group_index(
+            fx.base_a_group,
+            &["base_a_text"],
+            IndexType::Fm,
+            Some("base_a_fm".into()),
+            &params,
+            false,
+            Some(fx.base1_id),
+        )
+        .await
+        .unwrap();
+    let before_version = fx.dataset.version_id();
+    let before = fx.dataset.load_indices_by_name("base_a_fm").await.unwrap();
+    assert_eq!(before.len(), FM_SEGMENTS);
+
+    let error = fx
+        .dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("base_a_fm"), "{message}");
+    assert!(message.contains("placement"), "{message}");
+
+    // No version was published and the index still lives on its base.
+    let reopened = Dataset::open(&uri).await.unwrap();
+    assert_eq!(reopened.version_id(), before_version);
+    let after = reopened.load_indices_by_name("base_a_fm").await.unwrap();
+    assert_eq!(after.len(), FM_SEGMENTS);
+    for segment in &after {
+        assert_eq!(segment.column_group_id, Some(fx.base_a_group));
+        assert_eq!(segment.base_id, Some(fx.base1_id));
+        assert_segment_placement(&fx, segment);
+    }
+    assert_fm_query(&reopened, "base_a_text", &needle_rows()).await;
 }

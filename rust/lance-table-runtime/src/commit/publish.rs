@@ -16,13 +16,13 @@ use lance_table::feature_flags::{
     apply_index_object_metadata_flag, ensure_can_read_manifest,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
+use lance_table::format::column_manifest::field_contains_blob;
 use lance_table::format::{
     BasePath, ColumnGroupDefinition, ColumnGroupSplit, ColumnManifest, ColumnManifestRef,
     DEFAULT_COLUMN_GROUP_PACK_SIZE, IndexMetadata, Manifest, ManifestBuildConfig,
     file_top_level_fields, pb, storage_contract::finalize_manifest_storage_version,
     top_level_owner_map,
 };
-use lance_table::format::column_manifest::field_contains_blob;
 use lance_table::io::column_manifest::{
     column_manifest_path, read_column_manifest_checked, resolve_column_manifest_path,
     write_column_manifest,
@@ -31,7 +31,9 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     write_manifest_file_to_path,
 };
-use lance_table::io::manifest::{GroupManifestResolver, read_manifest_with_groups_on_bases};
+use lance_table::io::manifest::{
+    GroupManifestResolver, merge_group_index_listing, read_manifest_with_groups_on_bases,
+};
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
@@ -39,6 +41,7 @@ use prost::Message;
 use uuid::Uuid;
 
 use super::artifacts::BaseArtifactPath;
+use crate::TableStorage;
 use crate::blob::thresholds::validate_blob_threshold_metadata;
 use crate::caches::{ColumnManifestKey, DSMetadataCache};
 use crate::frag_reuse::{
@@ -46,7 +49,6 @@ use crate::frag_reuse::{
 };
 use crate::paths::TRANSACTIONS_DIR;
 use crate::write::schema::validate_decimal32_and_decimal64;
-use crate::TableStorage;
 
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -194,66 +196,63 @@ pub(super) async fn verify_commit_outcome(
 
     let mut backoff = Backoff::default();
     let failure = loop {
-        let failure = match try_read_manifest_at(
-            object_store,
-            commit_handler,
-            base_path,
-            version,
-            resolver,
-        )
-        .await
-        {
-            Ok(Some((manifest, location))) => {
-                // Only a guarded first publication can rule out a pending write
-                // at the other key before inspecting the winner there.
-                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
-                    || validate_paired_feature_flags(&manifest).is_err()
-                {
-                    return CommitOutcome::Unknown;
-                }
-                if keyed_append
-                    .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
-                {
-                    return CommitOutcome::Ours {
-                        manifest: Box::new(manifest),
-                        location,
-                    };
-                }
-                match read_manifest_transaction(object_store, base_path, &manifest, &location).await
-                {
-                    Ok(Some(committed_transaction)) => {
-                        return if keyed_append.is_none() && committed_transaction == transaction_pb
-                        {
-                            CommitOutcome::Ours {
-                                manifest: Box::new(manifest),
-                                location,
-                            }
-                        } else {
-                            let duplicate_append = keyed_append.is_some_and(|(key, _)| {
-                                matches!(
-                                    committed_transaction.operation,
-                                    Some(pb::transaction::Operation::Append(_))
-                                ) && key.matches_properties(
-                                    &committed_transaction.transaction_properties,
-                                )
-                            });
-                            CommitOutcome::Foreign { duplicate_append }
+        let failure =
+            match try_read_manifest_at(object_store, commit_handler, base_path, version, resolver)
+                .await
+            {
+                Ok(Some((manifest, location))) => {
+                    // Only a guarded first publication can rule out a pending write
+                    // at the other key before inspecting the winner there.
+                    if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
+                        || validate_paired_feature_flags(&manifest).is_err()
+                    {
+                        return CommitOutcome::Unknown;
+                    }
+                    if keyed_append
+                        .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
+                    {
+                        return CommitOutcome::Ours {
+                            manifest: Box::new(manifest),
+                            location,
                         };
                     }
-                    Ok(None) => {
-                        return CommitOutcome::Foreign {
-                            duplicate_append: false,
-                        };
+                    match read_manifest_transaction(object_store, base_path, &manifest, &location)
+                        .await
+                    {
+                        Ok(Some(committed_transaction)) => {
+                            return if keyed_append.is_none()
+                                && committed_transaction == transaction_pb
+                            {
+                                CommitOutcome::Ours {
+                                    manifest: Box::new(manifest),
+                                    location,
+                                }
+                            } else {
+                                let duplicate_append = keyed_append.is_some_and(|(key, _)| {
+                                    matches!(
+                                        committed_transaction.operation,
+                                        Some(pb::transaction::Operation::Append(_))
+                                    ) && key.matches_properties(
+                                        &committed_transaction.transaction_properties,
+                                    )
+                                });
+                                CommitOutcome::Foreign { duplicate_append }
+                            };
+                        }
+                        Ok(None) => {
+                            return CommitOutcome::Foreign {
+                                duplicate_append: false,
+                            };
+                        }
+                        Err(error) => VerificationFailure::Read(error),
                     }
-                    Err(error) => VerificationFailure::Read(error),
                 }
-            }
-            Ok(None) if commit_handler.is_version_not_found_definitive() => {
-                return CommitOutcome::Absent;
-            }
-            Ok(None) => VerificationFailure::NotFound,
-            Err(error) => VerificationFailure::Read(error),
-        };
+                Ok(None) if commit_handler.is_version_not_found_definitive() => {
+                    return CommitOutcome::Absent;
+                }
+                Ok(None) => VerificationFailure::NotFound,
+                Err(error) => VerificationFailure::Read(error),
+            };
 
         if backoff.attempt() + 1 >= COMMIT_VERIFICATION_ATTEMPTS {
             break failure;
@@ -576,17 +575,26 @@ pub async fn read_group_indices_for_commit_with_storage(
         .iter()
         .map(|definition| (definition.group_id, definition.base_id))
         .collect();
+    // The column-group objects form one segment namespace: collecting them
+    // through the shared listing helper makes a repeated UUID fail closed
+    // (naming the UUID and both entries) instead of silently dropping one group
+    // entry from `previous`. The legacy layout keeps its unchanged behavior.
+    let column_group_layout = manifest.has_column_groups();
     let mut previous = HashMap::new();
+    let mut carried_listing = Vec::new();
     for reference in &manifest.column_manifests {
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
-        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
-            Error::invalid_input(format!(
-                "column group {} has no definition to resolve its data base",
-                reference.group_id
-            ))
-        })?;
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no definition to resolve its data base",
+                    reference.group_id
+                ))
+            })?;
         let cached = if let Some(cache) = group_manifest_cache {
             let key = ColumnManifestKey {
                 path: &reference.manifest_path,
@@ -602,9 +610,7 @@ pub async fn read_group_indices_for_commit_with_storage(
         let group = if let Some(group) = cached {
             group
         } else {
-            let (store, path) = storage
-                .group_manifest_location(manifest, reference)
-                .await?;
+            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
             Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -616,6 +622,12 @@ pub async fn read_group_indices_for_commit_with_storage(
             )
         };
         if !group.indices.is_empty() {
+            if column_group_layout {
+                // A mirror is only allowed between the root index section and a
+                // group object, and this reader sees group objects alone; within
+                // and across groups a repeated UUID is corruption.
+                merge_group_index_listing(&mut carried_listing, 0, &group.indices)?;
+            }
             previous.insert(reference.group_id, group.indices.clone());
         }
     }
@@ -643,10 +655,7 @@ fn definition_bases(manifest: &Manifest) -> HashMap<u32, Option<u32>> {
 #[derive(Clone, Copy)]
 enum LogicalOwner {
     Global,
-    Group {
-        group_id: u32,
-        base_id: Option<u32>,
-    },
+    Group { group_id: u32, base_id: Option<u32> },
 }
 
 /// Validate the explicit ownership of the live index list against the group
@@ -1249,8 +1258,14 @@ async fn publish_manifest(
             .map_err(CommitError::OtherError)?,
         None => None,
     };
-    if let Some(ColumnGroupSplit { mut root, mut groups }) = split {
-        let split_definitions = root.effective_column_groups().map_err(CommitError::OtherError)?;
+    if let Some(ColumnGroupSplit {
+        mut root,
+        mut groups,
+    }) = split
+    {
+        let split_definitions = root
+            .effective_column_groups()
+            .map_err(CommitError::OtherError)?;
         let definitions_by_id: HashMap<u32, &ColumnGroupDefinition> = split_definitions
             .iter()
             .map(|definition| (definition.group_id, definition))
@@ -1299,11 +1314,8 @@ async fn publish_manifest(
         // base, and never revive an index the live list removed.
         if indices.is_none()
             && !live_index_uuids.as_ref().is_some_and(HashSet::is_empty)
-            && let Some(previous_state) = prev_manifest.or(if is_restore {
-                Some(&*manifest)
-            } else {
-                None
-            })
+            && let Some(previous_state) =
+                prev_manifest.or(if is_restore { Some(&*manifest) } else { None })
         {
             let previous_group_indices = read_group_indices_for_commit_with_storage(
                 &storage,
@@ -1321,20 +1333,14 @@ async fn publish_manifest(
                 })?;
                 let group_fields: HashSet<i32> = definition.field_ids.iter().copied().collect();
                 if let Some(previous) = previous_group_indices.get(&group.group_id) {
-                    for index in previous {
-                        if group_index_survives(
-                            index,
-                            live_index_uuids.as_ref(),
-                            &removed_index_uuids,
-                            &group_fields,
-                        ) && !group
-                            .indices
-                            .iter()
-                            .any(|existing| existing.uuid == index.uuid)
-                        {
-                            group.indices.push(index.clone());
-                        }
-                    }
+                    merge_carried_group_indices(
+                        &mut group.indices,
+                        previous,
+                        live_index_uuids.as_ref(),
+                        &removed_index_uuids,
+                        &group_fields,
+                    )
+                    .map_err(CommitError::OtherError)?;
                 }
                 group.indices.sort_by_key(|index| index.uuid);
             }
@@ -1362,11 +1368,12 @@ async fn publish_manifest(
             let previous_path = previous_ref
                 .map(|previous| previous.manifest_path.as_str())
                 .unwrap_or_default();
-            let same_base = previous_definition_bases.get(&group.group_id).copied()
-                == Some(definition.base_id);
+            let same_base =
+                previous_definition_bases.get(&group.group_id).copied() == Some(definition.base_id);
             // A previous object is reusable only when it already lives at the
             // same base and the group's content address is unchanged.
-            let unchanged = same_base && !previous_path.is_empty() && previous_path == path.as_ref();
+            let unchanged =
+                same_base && !previous_path.is_empty() && previous_path == path.as_ref();
             if unchanged {
                 // A direct write supplies the reference itself: the object it
                 // names must exist and pass the A8 content-address checks before
@@ -1423,12 +1430,9 @@ async fn publish_manifest(
                             .group_base_location(&root.base_paths, base_id)
                             .await
                             .map_err(CommitError::OtherError)?;
-                        let existed = group_object_existed(
-                            group_store.as_ref(),
-                            &group_base,
-                            path.as_ref(),
-                        )
-                        .await;
+                        let existed =
+                            group_object_existed(group_store.as_ref(), &group_base, path.as_ref())
+                                .await;
                         let (written, size) =
                             write_column_manifest(group_store.as_ref(), &group_base, group)
                                 .await
@@ -1441,8 +1445,8 @@ async fn publish_manifest(
                         )
                     }
                     None => {
-                        let existed = group_object_existed(object_store, base_path, path.as_ref())
-                            .await;
+                        let existed =
+                            group_object_existed(object_store, base_path, path.as_ref()).await;
                         let (written, size) = write_column_manifest(object_store, base_path, group)
                             .await
                             .map_err(CommitError::OtherError)?;
@@ -1635,6 +1639,40 @@ fn group_index_survives(
             .all(|field| group_fields.contains(field))
 }
 
+/// Carry the group-owned index segments of the previous group object into the
+/// group object a split publish writes.
+///
+/// The live index list is authoritative: [`group_index_survives`] drops every
+/// segment the operation removed (a drop, replacement, or field removal) so a
+/// published commit cannot revive it from the previous group object. The
+/// surviving entries are merged through the shared column-group listing helper:
+/// a UUID the group listing already carries collapses only when it is the same
+/// segment identity `(uuid, name, owner, base)` (a root+group mirror of one
+/// committed segment), and any other UUID reuse fails closed naming the UUID.
+fn merge_carried_group_indices(
+    group_indices: &mut Vec<IndexMetadata>,
+    previous: &[IndexMetadata],
+    live_index_uuids: Option<&HashSet<Uuid>>,
+    removed_index_uuids: &HashSet<Uuid>,
+    group_fields: &HashSet<i32>,
+) -> Result<()> {
+    let surviving: Vec<IndexMetadata> = previous
+        .iter()
+        .filter(|index| {
+            group_index_survives(index, live_index_uuids, removed_index_uuids, group_fields)
+        })
+        .cloned()
+        .collect();
+    if surviving.is_empty() {
+        return Ok(());
+    }
+    // The entries the split already carries from the live list are the
+    // protected prefix: a carried entry that repeats one of them is a mirror
+    // when the segment identity matches and a conflict otherwise.
+    let existing_len = group_indices.len();
+    merge_group_index_listing(group_indices, existing_len, &surviving)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,7 +1742,12 @@ mod tests {
         ));
         // Without a live list (legacy callers passing no index metadata), the
         // ownership check still rejects indices over fields outside the group.
-        assert!(group_index_survives(&index(live_uuid, vec![0]), None, &removed, &fields));
+        assert!(group_index_survives(
+            &index(live_uuid, vec![0]),
+            None,
+            &removed,
+            &fields
+        ));
         assert!(!group_index_survives(
             &index(live_uuid, vec![7]),
             None,
@@ -1750,20 +1793,14 @@ mod tests {
             .iter()
             .map(|definition| ColumnManifestRef {
                 group_id: definition.group_id,
-                manifest_path: format!(
-                    "_column_manifests/00/{:064}.manifest",
-                    definition.group_id
-                ),
+                manifest_path: format!("_column_manifests/00/{:064}.manifest", definition.group_id),
                 manifest_size: Some(1),
                 has_indices: Some(false),
             })
             .collect();
         manifest.max_column_group_id = groups.iter().map(|group| group.group_id).max();
         manifest.column_groups = groups;
-        manifest.base_paths = HashMap::from([
-            (1, base_path(1, false)),
-            (2, base_path(2, true)),
-        ]);
+        manifest.base_paths = HashMap::from([(1, base_path(1, false)), (2, base_path(2, true))]);
         manifest
     }
 
@@ -1794,20 +1831,40 @@ mod tests {
         // A root/global index on the group's data base stays root/global:
         // publishing never infers ownership from base + fields.
         let root_on_group_base = owned_index(Uuid::new_v4(), "root", vec![0], Some(1), None);
-        validate_index_ownership(&[root_on_group_base], &groups, &base_paths, false, &HashMap::new())
-            .unwrap();
+        validate_index_ownership(
+            &[root_on_group_base],
+            &groups,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
 
         // Co-located group-owned index.
         let colocated = owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0));
-        validate_index_ownership(&[colocated.clone()], &groups, &base_paths, false, &HashMap::new())
-            .unwrap();
+        validate_index_ownership(
+            &[colocated.clone()],
+            &groups,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
 
         // A group-owned index may not live on a dataset-root-layout (true) base.
         let on_true_base = owned_index(Uuid::new_v4(), "idx", vec![0], Some(2), Some(0));
-        let error =
-            validate_index_ownership(&[on_true_base], &groups, &base_paths, false, &HashMap::new())
-                .unwrap_err();
-        assert!(error.to_string().contains("is_dataset_root=true"), "{error}");
+        let error = validate_index_ownership(
+            &[on_true_base],
+            &groups,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("is_dataset_root=true"),
+            "{error}"
+        );
 
         // A group-owned index at the root is only a root group's Q4 intermediate
         // version (or a restore of one).
@@ -1840,9 +1897,14 @@ mod tests {
 
         // An owner without a definition is refused.
         let unknown_owner = owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(9));
-        let error =
-            validate_index_ownership(&[unknown_owner], &groups, &base_paths, false, &HashMap::new())
-                .unwrap_err();
+        let error = validate_index_ownership(
+            &[unknown_owner],
+            &groups,
+            &base_paths,
+            false,
+            &HashMap::new(),
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("no column-group definition"),
             "{error}"
@@ -1853,9 +1915,8 @@ mod tests {
             owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), Some(0)),
             owned_index(Uuid::new_v4(), "idx", vec![0], Some(1), None),
         ];
-        let error =
-            validate_index_ownership(&mixed, &groups, &base_paths, false, &HashMap::new())
-                .unwrap_err();
+        let error = validate_index_ownership(&mixed, &groups, &base_paths, false, &HashMap::new())
+            .unwrap_err();
         assert!(error.to_string().contains("mixes"), "{error}");
 
         // ...nor two bases under one owner.
@@ -1941,7 +2002,12 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("group data files must live on their group's base"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("group data files must live on their group's base"),
+            "{error}"
+        );
 
         // A file carrying a root group's field on a false base is refused.
         root.fragments = Arc::new(vec![Fragment {
@@ -1949,7 +2015,12 @@ mod tests {
             ..Fragment::new(0)
         }]);
         let error = validate_group_data_placement(&root, &[], false).unwrap_err();
-        assert!(error.to_string().contains("group data files must live on their group's base"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("group data files must live on their group's base"),
+            "{error}"
+        );
 
         // A root file carrying a false-base group's field is refused: a root
         // file may carry only ungrouped fields and members of root groups.
@@ -1959,7 +2030,9 @@ mod tests {
         }]);
         let error = validate_group_data_placement(&root, &[], false).unwrap_err();
         assert!(
-            error.to_string().contains("at the dataset root carries field 1"),
+            error
+                .to_string()
+                .contains("at the dataset root carries field 1"),
             "{error}"
         );
         assert!(error.to_string().contains("move_column_group"), "{error}");
@@ -1970,7 +2043,9 @@ mod tests {
         }]);
         let error = validate_group_data_placement(&root, &[], false).unwrap_err();
         assert!(
-            error.to_string().contains("at the dataset root carries field 1"),
+            error
+                .to_string()
+                .contains("at the dataset root carries field 1"),
             "{error}"
         );
         // A root file carrying only a root group's field (0) is allowed.
@@ -1996,7 +2071,10 @@ mod tests {
             ..Fragment::new(0)
         }]);
         let error = validate_group_data_placement(&root, &[], false).unwrap_err();
-        assert!(error.to_string().contains("is_dataset_root=true"), "{error}");
+        assert!(
+            error.to_string().contains("is_dataset_root=true"),
+            "{error}"
+        );
 
         // A non-inline deletion file on an extra base is refused.
         let mut deleted = Fragment::new(0);
@@ -2032,9 +2110,10 @@ mod tests {
         )
         .unwrap();
         blob_field.id = 0;
-        blob_field
-            .metadata
-            .insert("ARROW:extension:name".to_string(), "lance.blob.v2".to_string());
+        blob_field.metadata.insert(
+            "ARROW:extension:name".to_string(),
+            "lance.blob.v2".to_string(),
+        );
         assert!(blob_field.is_blob_v2());
         let mut manifest = Manifest::new(
             lance_core::datatypes::Schema {
@@ -2052,5 +2131,255 @@ mod tests {
         manifest.base_paths = HashMap::from([(1, base_path(1, false))]);
         let error = validate_group_data_placement(&manifest, &[], false).unwrap_err();
         assert!(error.to_string().contains("blob"), "{error}");
+    }
+
+    #[test]
+    fn carry_forward_collapses_a_segment_mirror_and_rejects_uuid_conflicts() {
+        let uuid = Uuid::new_v4();
+        let fields: HashSet<i32> = [0, 1].into_iter().collect();
+        let live: HashSet<Uuid> = [uuid].into_iter().collect();
+        let mirror = owned_index(uuid, "idx", vec![1], Some(1), Some(0));
+
+        // The listing already carries the segment from the live index list; the
+        // previous group object carries the same identity. One committed segment
+        // mirrored in both places collapses to a single entry.
+        let mut group_indices = vec![mirror.clone()];
+        merge_carried_group_indices(
+            &mut group_indices,
+            std::slice::from_ref(&mirror),
+            Some(&live),
+            &HashSet::new(),
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(group_indices.len(), 1);
+        assert_eq!(group_indices[0].uuid, uuid);
+
+        // The same UUID naming another logical index, owner or base is a
+        // conflict, not a mirror: fail closed with the UUID and append nothing.
+        for conflicting in [
+            owned_index(uuid, "other_name", vec![1], Some(1), Some(0)),
+            owned_index(uuid, "idx", vec![1], Some(1), None),
+            owned_index(uuid, "idx", vec![1], Some(2), Some(0)),
+        ] {
+            let mut group_indices = vec![mirror.clone()];
+            let error = merge_carried_group_indices(
+                &mut group_indices,
+                &[conflicting],
+                Some(&live),
+                &HashSet::new(),
+                &fields,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(&uuid.to_string()), "{message}");
+            assert!(message.contains("must name one logical index"), "{message}");
+            assert_eq!(group_indices.len(), 1, "a rejected carry must not append");
+        }
+    }
+
+    #[test]
+    fn carry_forward_does_not_revive_removed_or_foreign_indices() {
+        let kept = Uuid::new_v4();
+        let dropped_from_live = Uuid::new_v4();
+        let removed_by_operation = Uuid::new_v4();
+        let dropped_field = Uuid::new_v4();
+        let fields: HashSet<i32> = [0, 1].into_iter().collect();
+        let live: HashSet<Uuid> = [kept, removed_by_operation].into_iter().collect();
+        let removed: HashSet<Uuid> = [removed_by_operation].into_iter().collect();
+        let previous = vec![
+            owned_index(kept, "kept", vec![1], Some(1), Some(0)),
+            owned_index(dropped_from_live, "gone", vec![1], Some(1), Some(0)),
+            owned_index(removed_by_operation, "removed", vec![1], Some(1), Some(0)),
+            owned_index(dropped_field, "foreign", vec![7], Some(1), Some(0)),
+        ];
+
+        let mut group_indices = Vec::new();
+        merge_carried_group_indices(
+            &mut group_indices,
+            &previous,
+            Some(&live),
+            &removed,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(
+            group_indices
+                .iter()
+                .map(|index| index.uuid)
+                .collect::<Vec<_>>(),
+            vec![kept],
+            "only the live, owned segment may be carried forward"
+        );
+
+        // A previous group object that repeats a segment UUID is corrupt: fail
+        // closed instead of silently dropping one copy.
+        let repeated = vec![
+            owned_index(kept, "kept", vec![1], Some(1), Some(0)),
+            owned_index(kept, "kept", vec![1], Some(1), Some(0)),
+        ];
+        let mut group_indices = Vec::new();
+        let error = merge_carried_group_indices(
+            &mut group_indices,
+            &repeated,
+            Some(&live),
+            &HashSet::new(),
+            &fields,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&kept.to_string()), "{message}");
+        assert!(group_indices.is_empty(), "a rejected carry must not append");
+
+        // A segment that was not in the live list is never revived even when no
+        // operation-level removal names it.
+        let mut group_indices = Vec::new();
+        merge_carried_group_indices(
+            &mut group_indices,
+            &[owned_index(
+                dropped_from_live,
+                "gone",
+                vec![1],
+                Some(1),
+                Some(0),
+            )],
+            Some(&live),
+            &HashSet::new(),
+            &fields,
+        )
+        .unwrap();
+        assert!(group_indices.is_empty());
+    }
+
+    /// Write a group object carrying `indices` under `base` and point the
+    /// manifest reference at the returned content address.
+    async fn write_group_object(
+        store: &ObjectStore,
+        base: &Path,
+        manifest: &mut Manifest,
+        group_id: u32,
+        field_ids: Vec<i32>,
+        indices: Vec<IndexMetadata>,
+    ) {
+        let group = ColumnManifest {
+            group_id,
+            field_ids: field_ids.clone(),
+            fragments: Vec::new(),
+            fields: Vec::new(),
+            indices,
+        };
+        let (path, size) = write_column_manifest(store, base, &group).await.unwrap();
+        let reference = manifest
+            .column_manifests
+            .iter_mut()
+            .find(|reference| reference.group_id == group_id)
+            .unwrap();
+        reference.manifest_path = path.to_string();
+        reference.manifest_size = Some(size);
+        reference.has_indices = Some(!group.indices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn carry_forward_read_fails_closed_on_repeated_group_uuids() {
+        let (store, base) = ObjectStore::from_uri("memory://").await.unwrap();
+        let base = base.join("carry-forward");
+        let storage = TableStorage::simple(store.clone(), base.clone(), "memory://".to_string());
+
+        // Two group objects carrying the same segment UUID are one namespace, so
+        // the read fails closed naming the UUID instead of keeping the last
+        // group object's copy.
+        let duplicate = Uuid::new_v4();
+        let groups = vec![
+            ColumnGroupDefinition {
+                base_id: None,
+                ..ColumnGroupDefinition::anonymous(0, vec![0])
+            },
+            ColumnGroupDefinition {
+                base_id: None,
+                ..ColumnGroupDefinition::anonymous(1, vec![1])
+            },
+        ];
+        let mut manifest = group_manifest(groups.clone());
+        write_group_object(
+            store.as_ref(),
+            &base,
+            &mut manifest,
+            0,
+            vec![0],
+            vec![owned_index(duplicate, "idx", vec![0], None, Some(0))],
+        )
+        .await;
+        write_group_object(
+            store.as_ref(),
+            &base,
+            &mut manifest,
+            1,
+            vec![1],
+            vec![owned_index(duplicate, "idx", vec![1], None, Some(1))],
+        )
+        .await;
+        let error = read_group_indices_for_commit_with_storage(&storage, &manifest, None)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&duplicate.to_string()), "{message}");
+        assert!(message.contains("must name one logical index"), "{message}");
+
+        // A group object that repeats a UUID inside itself is refused too.
+        let within = Uuid::new_v4();
+        let mut manifest = group_manifest(vec![ColumnGroupDefinition {
+            base_id: None,
+            ..ColumnGroupDefinition::anonymous(0, vec![0])
+        }]);
+        write_group_object(
+            store.as_ref(),
+            &base,
+            &mut manifest,
+            0,
+            vec![0],
+            vec![
+                owned_index(within, "idx", vec![0], None, Some(0)),
+                owned_index(within, "idx", vec![0], None, Some(0)),
+            ],
+        )
+        .await;
+        let error = read_group_indices_for_commit_with_storage(&storage, &manifest, None)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&within.to_string()), "{message}");
+        assert!(
+            message.contains("duplicate index segment UUID"),
+            "{message}"
+        );
+
+        // Distinct segments in separate group objects still read through.
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut manifest = group_manifest(groups);
+        write_group_object(
+            store.as_ref(),
+            &base,
+            &mut manifest,
+            0,
+            vec![0],
+            vec![owned_index(first, "first", vec![0], None, Some(0))],
+        )
+        .await;
+        write_group_object(
+            store.as_ref(),
+            &base,
+            &mut manifest,
+            1,
+            vec![1],
+            vec![owned_index(second, "second", vec![1], None, Some(1))],
+        )
+        .await;
+        let previous = read_group_indices_for_commit_with_storage(&storage, &manifest, None)
+            .await
+            .unwrap();
+        assert_eq!(previous.len(), 2);
+        assert_eq!(previous[&0][0].uuid, first);
+        assert_eq!(previous[&1][0].uuid, second);
     }
 }

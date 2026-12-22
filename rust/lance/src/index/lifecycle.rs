@@ -1882,6 +1882,32 @@ pub(in crate::index) async fn decide_segment_commit(
     Ok((transaction, requires_unchanged_snapshot))
 }
 
+/// Refuse an optimize run whose placed indexes cannot keep their placement.
+///
+/// The optimize task/merge rebuild paths write fresh segment files through the
+/// dataset root index directory, and some of them cannot carry an explicit
+/// owner or base stamp. On the column-group layout that would publish a
+/// base-local or group-owned index at the root (or with stale placement
+/// metadata), so those indexes are refused up front instead of being silently
+/// downgraded. Root/global indexes at the dataset root keep working.
+fn ensure_optimize_preserves_placement(dataset: &Dataset, indices: &[IndexMetadata]) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Ok(());
+    }
+    if let Some(index) = indices.iter().find(|index| {
+        !is_system_index(index) && (index.base_id.is_some() || index.column_group_id.is_some())
+    }) {
+        return Err(Error::not_supported(format!(
+            "optimize_indices cannot preserve the placement of index '{}' (segment {}) on the \
+             column-group layout (owner {:?}, base {:?}): its rebuild/merge paths write new \
+             segment files at the dataset root. Rebuild the index explicitly, or keep the \
+             index root/global at the dataset root",
+            index.name, index.uuid, index.column_group_id, index.base_id
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
@@ -2523,6 +2549,7 @@ impl DatasetIndexExt for Dataset {
             // against a group whose coverage is only partly visible would commit a
             // new segment claiming fragments an existing one already holds.
             let indices = load_all_indices(self).await?;
+            ensure_optimize_preserves_placement(self, &indices)?;
 
             // The stages a distributed optimize runs across workers, run here in
             // turn: without row bounds every index is one task that does the

@@ -16,14 +16,20 @@ use std::sync::Arc;
 
 use super::*;
 
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray};
+use arrow_array::{
+    ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+    StringArray, StructArray,
+};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::{BuiltinIndexType, InvertedIndexParams, ScalarIndexParams};
+use lance_linalg::distance::MetricType;
 use lance_table::format::{
     BasePath, DataFile, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
+    is_detached_version,
 };
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -34,9 +40,11 @@ use lance_table::transaction::action::{
 
 use crate::Dataset;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::refs::Ref;
+use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
 use crate::dataset::{ColumnGroupMode, CommitBuilder, CreateColumnGroupSpec, WriteParams};
 use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
 
 const ROWS: usize = 8;
 
@@ -2124,4 +2132,540 @@ async fn in_process_handle_exposes_root_index_section_after_split_commit() {
             .iter()
             .any(|index| index.name == "in_process_root")
     );
+}
+
+// ---------------------------------------------------------------------------
+// C7 close-out: tagged/detached/staged snapshots, real index types, Q4 residual
+// ---------------------------------------------------------------------------
+
+/// Compare two listings ignoring the per-call `generated_at` timestamp. Every
+/// other field must be identical for the same snapshot.
+fn assert_listings_equal(left: &IndexArtifacts, right: &IndexArtifacts) {
+    let mut left = serde_json::to_value(left).unwrap();
+    let mut right = serde_json::to_value(right).unwrap();
+    left["dataset"]["generated_at"] = serde_json::Value::Null;
+    right["dataset"]["generated_at"] = serde_json::Value::Null;
+    assert_eq!(left, right);
+}
+
+/// A tag pins a snapshot: the listing read through the tag reports the pinned
+/// version rather than the latest one, and the diff from the tag to the latest
+/// version reports only the post-tag index. A detached manifest version (outside
+/// the main history) is readable by number and lists the same index state.
+#[tokio::test]
+async fn artifacts_read_tagged_and_detached_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut fixture = grouped_dataset(uri, 2).await;
+    let dataset = &mut fixture.dataset;
+    let rootgroup = group_id(dataset, "rootgroup");
+
+    let pinned_global = create_btree(dataset, &["u"], "tag_global").await;
+    let pinned_owned = create_group_btree(dataset, rootgroup, &["b1"], "tag_owned", None).await;
+    let tagged_version = dataset.version_id();
+    dataset
+        .tags()
+        .create("artifacts-v1", tagged_version)
+        .await
+        .unwrap();
+
+    // A later commit adds a root/global index; the tag keeps pointing at the
+    // earlier snapshot.
+    let post_tag = create_btree(dataset, &["v"], "post_tag_global").await;
+    let latest_version = dataset.version_id();
+    assert!(latest_version > tagged_version);
+
+    // Reading through the tag lists the pinned snapshot and matches reading the
+    // numeric version directly.
+    let tagged = dataset
+        .checkout_version(Ref::Tag("artifacts-v1".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(tagged.version_id(), tagged_version);
+    let by_tag = tagged.index_artifacts(None).await.unwrap();
+    let by_number = dataset.index_artifacts(Some(tagged_version)).await.unwrap();
+    assert_listings_equal(&by_tag, &by_number);
+    assert_eq!(by_tag.dataset.version, tagged_version);
+    assert!(by_tag.logical_index("tag_global").is_some());
+    assert!(by_tag.logical_index("tag_owned").is_some());
+    assert!(
+        by_tag.logical_index("post_tag_global").is_none(),
+        "the tag must not list indices committed after it"
+    );
+
+    let latest_artifacts = dataset.index_artifacts(None).await.unwrap();
+    assert_eq!(latest_artifacts.dataset.version, latest_version);
+    assert!(latest_artifacts.logical_index("post_tag_global").is_some());
+    let diff = dataset
+        .index_artifact_diff(tagged_version, latest_version)
+        .await
+        .unwrap();
+    assert_eq!(
+        diff.added.len(),
+        1,
+        "only the post-tag index is added: {:?}",
+        diff.added
+    );
+    assert_eq!(diff.added[0].name, "post_tag_global");
+    assert_eq!(diff.added[0].uuid, post_tag.uuid.to_string());
+    assert!(diff.removed.is_empty() && diff.changed.is_empty());
+    let unchanged_uuids: BTreeSet<String> = diff
+        .unchanged
+        .iter()
+        .map(|entry| entry.uuid.clone())
+        .collect();
+    assert!(unchanged_uuids.contains(&pinned_global.uuid.to_string()));
+    assert!(unchanged_uuids.contains(&pinned_owned.uuid.to_string()));
+
+    // A detached manifest version carries the same index state; it is readable
+    // by version number without becoming the dataset's latest version.
+    let detached_tx = Transaction::new(
+        latest_version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: Some(UpdateMap {
+                update_entries: vec![UpdateMapEntry::from((
+                    "artifacts.detached".to_string(),
+                    Some("yes".to_string()),
+                ))],
+                replace: false,
+            }),
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+        None,
+    );
+    let detached_version = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_detached(true)
+        .execute(detached_tx)
+        .await
+        .unwrap()
+        .version_id();
+    assert!(is_detached_version(detached_version));
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.version_id(),
+        latest_version,
+        "a detached commit must not advance the history"
+    );
+    let detached = reopened.checkout_version(detached_version).await.unwrap();
+    assert_eq!(detached.version_id(), detached_version);
+    let detached_artifacts = detached.index_artifacts(None).await.unwrap();
+    let detached_by_number = reopened
+        .index_artifacts(Some(detached_version))
+        .await
+        .unwrap();
+    assert_listings_equal(&detached_artifacts, &detached_by_number);
+    assert_eq!(detached_artifacts.dataset.version, detached_version);
+    assert_eq!(
+        detached_artifacts.logical_indices, latest_artifacts.logical_indices,
+        "a metadata-only detached snapshot leaves the index artifacts unchanged"
+    );
+    let detached_diff = reopened
+        .index_artifact_diff(latest_version, detached_version)
+        .await
+        .unwrap();
+    assert!(
+        detached_diff.added.is_empty()
+            && detached_diff.removed.is_empty()
+            && detached_diff.changed.is_empty(),
+        "detached index state must equal the parent: {:?}",
+        detached_diff
+    );
+}
+
+/// Staged/uncommitted snapshots are never index artifacts. The public API cannot
+/// hand a staged `Dataset` to the listing (staged writes refuse a column-group
+/// base), so the guard is exercised on a handle whose manifest carries the
+/// staged version marker, and a committed handle keeps listing normally.
+#[tokio::test]
+async fn artifacts_reject_staged_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fixture = grouped_dataset(uri, 1).await;
+
+    let mut staged = fixture.dataset.clone();
+    let mut manifest = (*staged.manifest).clone();
+    manifest.version = lance_table::format::STAGED_VERSION;
+    staged.manifest = Arc::new(manifest);
+    let error = staged.index_artifacts(None).await.unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("staged"), "{message}");
+    assert!(message.contains("committed"), "{message}");
+
+    // The committed handle on the same table still lists.
+    let artifacts = fixture.dataset.index_artifacts(None).await.unwrap();
+    assert_eq!(artifacts.dataset.version, fixture.dataset.version_id());
+    assert_eq!(artifacts.dataset.layout, LayoutArtifact::ColumnGroup);
+}
+
+/// A grouped table with real FTS+covering, IVF_FLAT vector and zone-map indexes:
+/// the listing derives each type from the persisted details, reports covering
+/// and dependency fields, and pins complete file/content digests that match the
+/// files on the recorded base.
+struct IndexTypesFixture {
+    dataset: Dataset,
+    base1: tempfile::TempDir,
+    base2: tempfile::TempDir,
+}
+
+async fn index_types_fixture(uri: &str) -> IndexTypesFixture {
+    let base1 = tempfile::tempdir().unwrap();
+    let base2 = tempfile::tempdir().unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("doc", DataType::Utf8, true),
+        ArrowField::new("tag", DataType::Int32, true),
+        ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                4,
+            ),
+            true,
+        ),
+    ]));
+    let batches = (0..2)
+        .map(|fragment| {
+            let rows = fragment * ROWS..(fragment + 1) * ROWS;
+            let ids = Int32Array::from_iter_values(rows.clone().map(|row| row as i32));
+            let docs = StringArray::from_iter_values(
+                rows.clone()
+                    .map(|row| format!("document {row} contains needle")),
+            );
+            let tags = Int32Array::from_iter_values(rows.clone().map(|row| (row % 5) as i32));
+            let values = Float32Array::from_iter_values(
+                (0..ROWS * 4).map(|value| ((fragment * ROWS * 4 + value) % 17) as f32),
+            );
+            let vector = FixedSizeListArray::try_new_from_values(values, 4).unwrap();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(ids) as ArrayRef,
+                    Arc::new(docs) as ArrayRef,
+                    Arc::new(tags) as ArrayRef,
+                    Arc::new(vector) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: ROWS,
+            column_groups: ColumnGroupMode::Disabled,
+            column_group_specs: vec![
+                CreateColumnGroupSpec {
+                    name: Some("docs".to_string()),
+                    version: Some("v1".to_string()),
+                    columns: vec!["id".to_string(), "doc".to_string(), "tag".to_string()],
+                    base_id: Some(1),
+                },
+                CreateColumnGroupSpec {
+                    name: Some("embs".to_string()),
+                    version: Some("v1".to_string()),
+                    columns: vec!["vec".to_string()],
+                    base_id: Some(2),
+                },
+            ],
+            initial_bases: Some(vec![
+                open_base(1, base1.path(), false),
+                open_base(2, base2.path(), false),
+            ]),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    IndexTypesFixture {
+        dataset,
+        base1,
+        base2,
+    }
+}
+
+#[tokio::test]
+async fn artifacts_list_real_vector_fts_covering_and_zone_map_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut fixture = index_types_fixture(uri).await;
+    let dataset = &mut fixture.dataset;
+    let docs_group = group_id(dataset, "docs");
+    let embs_group = group_id(dataset, "embs");
+    let doc_field = field_id(dataset, "doc");
+    let tag_field = field_id(dataset, "tag");
+    let vec_field = field_id(dataset, "vec");
+
+    let fts_params = InvertedIndexParams::default().with_covering_columns(vec!["tag".to_string()]);
+    let fts = dataset
+        .create_group_index(
+            docs_group,
+            &["doc"],
+            IndexType::Inverted,
+            Some("doc_fts".to_string()),
+            &fts_params,
+            true,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fts.column_group_id, Some(docs_group));
+    assert_eq!(fts.base_id, Some(1));
+
+    let vector = dataset
+        .create_group_index(
+            embs_group,
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".to_string()),
+            &VectorIndexParams::ivf_flat(2, MetricType::L2),
+            true,
+            Some(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vector.column_group_id, Some(embs_group));
+    assert_eq!(vector.base_id, Some(2));
+
+    let zone = dataset
+        .create_group_index(
+            docs_group,
+            &["tag"],
+            IndexType::ZoneMap,
+            Some("tag_zone".to_string()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            true,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zone.column_group_id, Some(docs_group));
+    assert_eq!(zone.base_id, Some(1));
+
+    let artifacts = dataset.index_artifacts(None).await.unwrap();
+    assert!(
+        !artifacts
+            .warnings
+            .iter()
+            .any(|warning| warning.code == ArtifactWarningCode::DigestUnavailable),
+        "new B-layout segments must carry complete content identity: {:?}",
+        artifacts.warnings
+    );
+    assert_eq!(artifacts.logical_indices.len(), 3);
+
+    let fts_artifact = artifacts
+        .logical_index("doc_fts")
+        .expect("FTS index in listing");
+    assert_eq!(fts_artifact.index_type, "Inverted");
+    assert_eq!(fts_artifact.column_group_id, Some(docs_group));
+    assert_eq!(fts_artifact.base_id, Some(1));
+    assert_eq!(fts_artifact.fields, vec![doc_field]);
+    assert!(
+        fts_artifact.covering_fields.contains(&tag_field),
+        "covering column must be reported: {:?}",
+        fts_artifact.covering_fields
+    );
+    assert!(
+        fts_artifact.dependency_fields.contains(&doc_field)
+            && fts_artifact.dependency_fields.contains(&tag_field),
+        "dependency fields must include keyed and covering columns: {:?}",
+        fts_artifact.dependency_fields
+    );
+    assert!(!fts_artifact.segments.is_empty());
+
+    let vec_artifact = artifacts
+        .logical_index("vec_idx")
+        .expect("vector index in listing");
+    assert_eq!(vec_artifact.index_type, "IVF_FLAT");
+    assert_eq!(vec_artifact.column_group_id, Some(embs_group));
+    assert_eq!(vec_artifact.base_id, Some(2));
+    assert_eq!(vec_artifact.fields, vec![vec_field]);
+
+    let zone_artifact = artifacts
+        .logical_index("tag_zone")
+        .expect("zone map index in listing");
+    assert_eq!(zone_artifact.index_type, "ZoneMap");
+    assert_eq!(zone_artifact.column_group_id, Some(docs_group));
+    assert_eq!(zone_artifact.base_id, Some(1));
+
+    // Every segment pins its files and content digests, and the files exist on
+    // the recorded base.
+    for logical in &artifacts.logical_indices {
+        for segment in &logical.segments {
+            let files = segment.files.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{}: segment {} records no files",
+                    logical.name, segment.uuid
+                )
+            });
+            assert!(
+                !files.is_empty(),
+                "{}: segment {} records an empty file list",
+                logical.name,
+                segment.uuid
+            );
+            for file in files {
+                let digest = file.digest.as_deref().unwrap_or_else(|| {
+                    panic!("{}: file '{}' has no digest", logical.name, file.path)
+                });
+                assert_eq!(digest.len(), 64, "{}: digest hex length", logical.name);
+            }
+            let content = segment.content_digest.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "{}: segment {} has no content_digest",
+                    logical.name, segment.uuid
+                )
+            });
+            assert_eq!(
+                content.len(),
+                64,
+                "{}: content digest hex length",
+                logical.name
+            );
+            let base_dir = match segment.base_id {
+                Some(1) => fixture.base1.path().to_path_buf(),
+                Some(2) => fixture.base2.path().to_path_buf(),
+                other => panic!("{}: unexpected segment base {other:?}", logical.name),
+            };
+            for file in files {
+                assert!(
+                    base_dir.join(&segment.uuid).join(&file.path).is_file(),
+                    "{}: file '{}' missing on disk under base {}",
+                    logical.name,
+                    file.path,
+                    segment.base_id.unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    // Group artifacts attribute each logical index to its owner group.
+    let docs = artifacts
+        .groups
+        .iter()
+        .find(|group| group.group_id == docs_group)
+        .expect("docs group");
+    assert_eq!(
+        docs.index_names,
+        vec!["doc_fts".to_string(), "tag_zone".to_string()]
+    );
+    let embs = artifacts
+        .groups
+        .iter()
+        .find(|group| group.group_id == embs_group)
+        .expect("embs group");
+    assert_eq!(embs.index_names, vec!["vec_idx".to_string()]);
+
+    // The JSON shape carries the real index type strings.
+    let value = serde_json::to_value(&artifacts).unwrap();
+    let types: BTreeSet<&str> = value["logical_indices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["index_type"].as_str().unwrap())
+        .collect();
+    assert!(
+        types.contains("Inverted") && types.contains("IVF_FLAT") && types.contains("ZoneMap"),
+        "unexpected JSON index types: {types:?}"
+    );
+}
+
+/// After a real Q4 move of a non-root group, a lineage-only file left on the old
+/// base is reported as a `hidden_lineage_residual` warning on a real grouped
+/// dataset/manifest, while the group definitions report the new base. The
+/// stable-row-id column-backed variant of this state is still a documented
+/// residual (see the WP6-C7 report).
+#[tokio::test]
+async fn artifacts_report_hidden_lineage_residual_after_a_q4_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut fixture = grouped_dataset(uri, 2).await;
+    let dataset = &mut fixture.dataset;
+    let nonroot = group_id(dataset, "nonroot");
+    assert_eq!(
+        dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .find(|definition| definition.group_id == nonroot)
+            .and_then(|definition| definition.base_id),
+        Some(1),
+        "precondition: the nonroot group starts on false base 1"
+    );
+
+    // Q4: move the group's data from base 1 to false base 5.
+    dataset.move_column_group("nonroot", "v1", 5).await.unwrap();
+    let moved_version = dataset.version_id();
+    let moved = Dataset::open(uri).await.unwrap();
+
+    // A Q4 move with column-backed hidden row lineage can leave a lineage-only
+    // data file on the old base. Inject that state through the direct-write
+    // path (the public move does not create it in this fixture).
+    let mut manifest = (*moved.manifest).clone();
+    manifest.version += 1;
+    let fragment_id = manifest
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut residual = Fragment::new(fragment_id);
+    // Reuse a written file's exact format version so the injected V2 file does
+    // not break the manifest's storage-version contract; only its fields,
+    // location and base identify it as a hidden-lineage residual.
+    let mut residual_file = manifest
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .next()
+        .cloned()
+        .expect("fixture has at least one data file");
+    residual_file.path = "residual-lineage.lance".to_string();
+    residual_file.fields = Arc::from([ROW_ID_FIELD_ID]);
+    residual_file.column_indices = Arc::from([] as [i32; 0]);
+    residual_file.base_id = Some(1);
+    residual.files.push(residual_file);
+    let mut fragments = manifest.fragments.as_ref().clone();
+    fragments.push(residual);
+    manifest.fragments = Arc::new(fragments);
+    commit_raw_manifest(&moved, &mut manifest, None)
+        .await
+        .expect("direct write must publish the residual lineage fragment");
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert!(reopened.version_id() > moved_version);
+    let artifacts = reopened.index_artifacts(None).await.unwrap();
+    let residual_warnings: Vec<_> = artifacts
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == ArtifactWarningCode::HiddenLineageResidual)
+        .collect();
+    assert_eq!(residual_warnings.len(), 1, "{:?}", artifacts.warnings);
+    let warning = residual_warnings[0];
+    assert_eq!(warning.path.as_deref(), Some("residual-lineage.lance"));
+    assert!(
+        warning.message.contains(&format!("fragment {fragment_id}")),
+        "{}",
+        warning.message
+    );
+    assert!(
+        warning.message.contains("false base 1"),
+        "{}",
+        warning.message
+    );
+
+    // The listing itself stays valid: the group reports its new base and no
+    // index is invented for the residual file.
+    let group = artifacts
+        .groups
+        .iter()
+        .find(|group| group.group_id == nonroot)
+        .expect("nonroot group");
+    assert_eq!(group.base_id, Some(5));
+    assert!(artifacts.logical_indices.is_empty());
 }
