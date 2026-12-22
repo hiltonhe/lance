@@ -66,6 +66,10 @@ pub struct IndexSegment {
     index_version: i32,
     /// Dataset version at which this segment's physical contents were built.
     dataset_version: u64,
+    /// The registered base whose index directory holds this segment's files.
+    /// `None` means the dataset root; `Some(base_id)` is a registered base
+    /// (`is_dataset_root=false` on the column-group layout).
+    base_id: Option<u32>,
     /// The clustering definition this segment was built under, if any.
     clustering_id: Option<u32>,
     /// Generic metadata published with the segment; see `IndexMetadata::metadata`.
@@ -92,6 +96,7 @@ impl PartialEq for IndexSegment {
             && self.index_details == other.index_details
             && self.index_version == other.index_version
             && self.dataset_version == other.dataset_version
+            && self.base_id == other.base_id
             && self.clustering_id == other.clustering_id
             && self.metadata == other.metadata
             && self.minor_version == other.minor_version
@@ -122,6 +127,7 @@ impl IndexSegment {
             index_details,
             index_version,
             dataset_version,
+            base_id: None,
             clustering_id: None,
             metadata: HashMap::new(),
             minor_version: 0,
@@ -153,6 +159,19 @@ impl IndexSegment {
     pub fn with_created_at(mut self, created_at: Option<chrono::DateTime<chrono::Utc>>) -> Self {
         self.created_at = created_at;
         self
+    }
+
+    /// Record the registered base whose index directory holds this segment's
+    /// files. `None` keeps the dataset root.
+    pub fn with_base_id(mut self, base_id: Option<u32>) -> Self {
+        self.base_id = base_id;
+        self
+    }
+
+    /// Return the registered base holding this segment's files, or `None` for
+    /// the dataset root.
+    pub fn base_id(&self) -> Option<u32> {
+        self.base_id
     }
 
     /// Return the build timestamp recorded for this segment, if any.
@@ -205,7 +224,7 @@ impl IndexSegment {
                     .collect(),
             ),
             files: self.files.unwrap_or_default(),
-            base: None,
+            base: self.base_id.map(|id| Ref::Committed(u64::from(id))),
             column_group: None,
             created_at: self.created_at,
             dataset_version: Some(self.dataset_version),
@@ -387,7 +406,7 @@ impl IndexSegment {
             index_details: Some(self.index_details),
             index_version: self.index_version,
             created_at: self.created_at,
-            base_id: None,
+            base_id: self.base_id,
             files,
             clustering_id: self.clustering_id,
             metadata: self.metadata,
@@ -440,7 +459,8 @@ impl IntoIndexSegment for IndexMetadata {
         .with_object_metadata(self.clustering_id, self.metadata)
         .with_minor_version(self.minor_version)
         .with_files(files)
-        .with_created_at(self.created_at);
+        .with_created_at(self.created_at)
+        .with_base_id(self.base_id);
         Ok(segment)
     }
 }

@@ -906,6 +906,13 @@ fn execute_segment<'a>(
         let details = Arc::new(created_index_details);
         let index_version = created_index_version as i32;
         let minor_version = written_minor_version_for_segment(index_version, &details);
+        // A segment's files were written to the installed write target (a
+        // registered base) or the dataset root. Publish that placement with
+        // the segment so later metadata construction lists the right store.
+        let segment_base_id = dataset
+            .index_write_target
+            .as_ref()
+            .map(|(base_id, _, _)| *base_id);
         let mut segment = IndexSegment::new(
             output_index_uuid,
             fragment_bitmap,
@@ -917,7 +924,8 @@ fn execute_segment<'a>(
         )
         .with_files(created_index_files)
         .with_created_at(Some(chrono::Utc::now()))
-        .with_minor_version(minor_version);
+        .with_minor_version(minor_version)
+        .with_base_id(segment_base_id);
         crate::index::fts_covering::record_build_segment(&mut segment, dataset).await?;
         Ok((segment, observed))
     }
@@ -1560,14 +1568,6 @@ impl<'a> CreateIndexBuilder<'a> {
                 self.options.progress.clone(),
             )
             .await?;
-            let mut created_files = created_index.files;
-            let content_digest = if column_group_layout {
-                let (store, dir) = self.dataset.new_index_location(segment_uuid);
-                digest_index_files(store.as_ref(), &dir, &mut created_files).await?;
-                Some(content_digest_of(&created_files)?)
-            } else {
-                None
-            };
             let mut metadata = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
@@ -1579,17 +1579,20 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: self.index_base,
-                files: Some(created_files),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
                 column_group_id: None,
-                content_digest,
+                content_digest: None,
             };
             metadata.minor_version = written_minor_version(&metadata);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
             let segments = vec![metadata.into_index_segment()?];
+            // `build_index_metadata_from_segments` lists each segment from its
+            // recorded base and, on the column-group layout, pins the file
+            // list, per-file digests and `content_digest` from storage.
             let mut new_indices =
                 build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                     .await?;
@@ -1657,15 +1660,6 @@ impl<'a> CreateIndexBuilder<'a> {
                 progress.clone(),
             )
             .await?;
-            let mut created_files = created_index.files;
-            let content_digest = if column_group_layout {
-                let (store, dir) = self.dataset.new_index_location(segment_uuid);
-                digest_index_files(store.as_ref(), &dir, &mut created_files).await?;
-                Some(content_digest_of(&created_files)?)
-            } else {
-                None
-            };
-
             let mut segment = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
@@ -1677,13 +1671,13 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: self.index_base,
-                files: Some(created_files),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
                 column_group_id: None,
-                content_digest,
+                content_digest: None,
             };
             segment.minor_version = written_minor_version(&segment);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;
@@ -1695,6 +1689,9 @@ impl<'a> CreateIndexBuilder<'a> {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
+        // `build_index_metadata_from_segments` lists each segment from its
+        // recorded base and, on the column-group layout, pins the file list,
+        // per-file digests and `content_digest` from storage.
         let mut new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
@@ -2559,6 +2556,7 @@ impl Dataset {
 
 #[cfg(test)]
 mod tests {
+    mod fm_b;
     mod staged_publication;
     mod staged_tagged;
     mod standalone_segment;
@@ -8017,14 +8015,9 @@ mod tests {
     }
 
     /// A multi-segment FM build on a base reclaims every segment directory it
-    /// minted before the failing segment, and leaves the base's existing
-    /// directories alone.
-    ///
-    /// Only the build-error reclaim is asserted here: committing a
-    /// multi-segment FM index on the column-group layout currently fails in
-    /// `build_index_metadata_from_segments` (it lists files from the dataset
-    /// root and leaves `content_digest` unset), which is a pre-existing gap
-    /// outside this build-error cleanup.
+    /// minted before the failing segment, leaves the base's existing
+    /// directories alone, and a retry commits the column-group layout index
+    /// with per-segment file lists, digests, ownership and base placement.
     #[tokio::test]
     async fn test_failed_base_local_multi_segment_fmindex_reclaims_segment_directories() {
         let root = TempStrDir::default();
@@ -8074,6 +8067,82 @@ mod tests {
             dataset.load_indices().await.unwrap().is_empty(),
             "the failed build must not commit any index"
         );
+
+        // A retry commits on the column-group layout: each segment lists the
+        // files written on the base and pins its owner, base and content digest.
+        let base_group = dataset
+            .manifest
+            .column_groups
+            .iter()
+            .find(|definition| definition.base_id == Some(base_id))
+            .expect("fixture must own a group on the base")
+            .group_id;
+        let created = dataset
+            .create_index_builder(&["base_text"], IndexType::Fm, &params)
+            .base_id(Some(base_id))
+            .name("base_text_fm".into())
+            .await
+            .unwrap();
+        assert_eq!(created.base_id, Some(base_id));
+        assert_eq!(created.column_group_id, Some(base_group));
+        assert!(created.content_digest.is_some());
+        let segments = dataset.load_indices_by_name("base_text_fm").await.unwrap();
+        assert_eq!(
+            segments.len(),
+            2,
+            "multi-segment FM must commit two segments"
+        );
+        for segment in &segments {
+            assert_eq!(segment.base_id, Some(base_id));
+            assert_eq!(segment.column_group_id, Some(base_group));
+            let files = segment
+                .files
+                .as_deref()
+                .expect("a column-group layout segment persists its files");
+            assert!(!files.is_empty());
+            for file in files {
+                assert_eq!(
+                    file.digest.as_ref().map(Vec::len),
+                    Some(32),
+                    "every new segment file must record a BLAKE3-256 digest"
+                );
+                assert!(
+                    base_path
+                        .join(segment.uuid.to_string())
+                        .join(&file.path)
+                        .is_file(),
+                    "segment files must live on the base"
+                );
+            }
+            let recorded = segment
+                .content_digest
+                .as_deref()
+                .expect("a column-group layout segment records content_digest");
+            assert_eq!(
+                recorded,
+                content_digest_of(files).unwrap().as_slice(),
+                "content_digest must match the recorded file list"
+            );
+            assert!(
+                !std::path::Path::new(uri)
+                    .join("_indices")
+                    .join(segment.uuid.to_string())
+                    .exists(),
+                "base-local segment files must not also be written at the root"
+            );
+        }
+        // The committed FM index answers queries from its base-local files.
+        let mut scan = dataset.scan();
+        scan.filter("contains(base_text, 'alpha')").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("Fm"),
+            "expected the FM index in the query plan, got:\n{plan}"
+        );
+        let result = scan.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 1]);
     }
 
     /// A base-local CreateIndex that loses a concurrent commit race reclaims
