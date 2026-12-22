@@ -38,6 +38,9 @@ use super::schema::{
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
+use super::create_groups::{
+    is_v2_create, plan_create_groups, plan_group_base_ids, plan_group_field_ids,
+};
 use super::{
     ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
 };
@@ -61,6 +64,9 @@ pub struct FragmentWriteOptions<'a> {
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
     pub pending_single_puts: Option<PendingSinglePutCollector>,
+    /// Object stores for the `initial_bases` a grouped create registers, so
+    /// per-group files can be written straight to each group's base.
+    pub initial_base_targets: Option<Vec<TargetBaseInfo>>,
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -120,6 +126,32 @@ fn planned_write_groups(
     has_preassigned_name: bool,
     has_target_bases: bool,
 ) -> Result<Option<Vec<Vec<i32>>>> {
+    let v2_create = dataset.is_none() && is_v2_create(params);
+    if v2_create {
+        // The write entry rejects a fixed output name and round-robin target
+        // bases for a grouped create before it gets here; keep the legacy
+        // single-file fallback for callers that reach the planner directly.
+        if has_preassigned_name || has_target_bases {
+            return Ok(None);
+        }
+        if matches!(version, ConcreteFileVersion::V1) || schema.has_dictionary_types() {
+            // V1 files and dictionary-typed schemas keep the single-file writer,
+            // which cannot be split per group. The write still creates the
+            // definitions, but every group must be a root group: a false-base
+            // group would leave its data file on the wrong base.
+            let plan = plan_create_groups(params, schema)?.ok_or_else(|| {
+                Error::internal("a grouped create did not produce a column group plan")
+            })?;
+            if plan.groups.iter().any(|group| group.base_id.is_some()) {
+                return Err(Error::not_supported(
+                    "a group placed on a non-root base needs one data file per group, which a \
+                     V1 file format or a dictionary-typed schema cannot produce"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+    }
     if has_preassigned_name
         || has_target_bases
         || matches!(version, ConcreteFileVersion::V1)
@@ -129,6 +161,25 @@ fn planned_write_groups(
         || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite))
     {
         return Ok(None);
+    }
+    if v2_create {
+        let plan = plan_create_groups(params, schema)?.ok_or_else(|| {
+            Error::internal("a grouped create did not produce a column group plan")
+        })?;
+        let groups = plan_group_field_ids(schema, &plan)?;
+        if groups.is_empty() {
+            return Err(Error::invalid_input(
+                "creating a dataset with column groups needs at least one group",
+            ));
+        }
+        // A single root group stays on the single-file writer: one all-column
+        // file at the root is both the group's file and the fragment's only
+        // file. A single group on a false base must be written to that base,
+        // which only the grouped writer does.
+        if groups.len() == 1 && plan.groups[0].base_id.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(groups));
     }
     // Blob files carry sidecars and spilled lineage must stay in the root, so
     // neither can share a group file.
@@ -244,6 +295,7 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     pending_single_puts: Option<PendingSinglePutCollector>,
     write_groups: Option<Vec<Vec<i32>>>,
     group_base_ids: Option<Vec<Option<u32>>>,
+    initial_base_targets: Option<Vec<TargetBaseInfo>>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -268,14 +320,42 @@ where
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
-    let group_targets = if let (Some(dataset), Some(group_base_ids)) = (dataset, group_base_ids) {
+    let group_targets = if let Some(group_base_ids) = group_base_ids {
         let mut targets = Vec::with_capacity(group_base_ids.len());
         for base_id in group_base_ids {
-            targets.push(GroupWriterTarget {
-                object_store: dataset.object_store(base_id).await?,
-                data_dir: dataset.view().data_file_dir_for_base(base_id)?,
-                base_id,
-            });
+            match (dataset, base_id) {
+                (Some(dataset), Some(base_id)) => targets.push(Some(GroupWriterTarget {
+                    object_store: dataset.object_store(Some(base_id)).await?,
+                    data_dir: dataset.view().data_file_dir_for_base(Some(base_id))?,
+                    base_id: Some(base_id),
+                })),
+                // A grouped create has no table to resolve bases against yet:
+                // its initial bases were opened when the write resolved them.
+                (None, Some(base_id)) => {
+                    let base = initial_base_targets
+                        .as_ref()
+                        .and_then(|bases| bases.iter().find(|base| base.base_id == base_id))
+                        .ok_or_else(|| {
+                            Error::internal(format!(
+                                "grouped create targets base id {base_id}, which was not resolved \
+                                 from initial_bases"
+                            ))
+                        })?;
+                    if base.is_dataset_root {
+                        return Err(Error::invalid_input(format!(
+                            "base id {base_id} ('{}') is a dataset root (is_dataset_root=true) \
+                             and cannot store column-group data",
+                            base.base_dir
+                        )));
+                    }
+                    targets.push(Some(GroupWriterTarget {
+                        object_store: base.object_store.clone(),
+                        data_dir: base.base_dir.clone(),
+                        base_id: Some(base.base_id),
+                    }));
+                }
+                _ => targets.push(None),
+            }
         }
         Some(targets)
     } else {
@@ -966,7 +1046,7 @@ struct WriterGenerator<OpenWriter> {
     /// Resolved per-group data destinations, aligned with `write_groups`.
     /// Missing entries (including the synthetic root bucket) use the primary
     /// dataset base.
-    group_targets: Option<Vec<GroupWriterTarget>>,
+    group_targets: Option<Vec<Option<GroupWriterTarget>>>,
     writers_created: AtomicUsize,
     /// Counter for round-robin selection
     next_base_index: AtomicUsize,
@@ -986,7 +1066,7 @@ where
         target_bases_info: Option<Vec<TargetBaseInfo>>,
         options: WriterOptions,
         write_groups: Option<Vec<Vec<i32>>>,
-        group_targets: Option<Vec<GroupWriterTarget>>,
+        group_targets: Option<Vec<Option<GroupWriterTarget>>>,
     ) -> Self {
         Self {
             object_store,
@@ -1097,7 +1177,8 @@ where
             let group_target = self
                 .group_targets
                 .as_ref()
-                .and_then(|targets| targets.get(bucket_index));
+                .and_then(|targets| targets.get(bucket_index))
+                .and_then(|target| target.as_ref());
             let (target_store, target_dir, target_base_id, add_data_dir) =
                 if let Some(target) = group_target {
                     (
@@ -1194,6 +1275,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         sidecar_rewrite,
         seed_hook,
         pending_single_puts,
+        initial_base_targets,
     } = options;
     params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
     validate_external_blob_write_params(&params)?;
@@ -1249,6 +1331,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         v1_buffer_accounting,
         pending_single_puts,
         write_groups,
+        initial_base_targets,
     ))
     .await?;
     Ok((fragments, schema))
@@ -1291,6 +1374,7 @@ pub async fn write_fragments_direct(
         // This builder writes ad-hoc fragments; grouped output is only produced
         // by the dataset write path.
         None,
+        None,
     )
     .await
 }
@@ -1314,6 +1398,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
     pending_single_puts: Option<PendingSinglePutCollector>,
     write_groups: Option<Vec<Vec<i32>>>,
+    initial_base_targets: Option<Vec<TargetBaseInfo>>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -1421,7 +1506,16 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
                     .collect::<Vec<_>>(),
             )
         }
-        (None, Some(groups)) => Some(vec![None; groups.len()]),
+        (None, Some(groups)) => {
+            if is_v2_create(&params) {
+                let plan = plan_create_groups(&params, &schema)?.ok_or_else(|| {
+                    Error::internal("a grouped create did not produce a column group plan")
+                })?;
+                Some(plan_group_base_ids(&plan))
+            } else {
+                Some(vec![None; groups.len()])
+            }
+        }
         _ => None,
     };
     do_write_fragments_impl(
@@ -1452,6 +1546,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         pending_single_puts,
         write_groups,
         group_base_ids,
+        initial_base_targets,
     )
     .await
 }
@@ -1966,6 +2061,7 @@ mod tests {
             None,
             Some(vec![vec![ids[0]], vec![ids[1]]]),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2342,6 +2438,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,

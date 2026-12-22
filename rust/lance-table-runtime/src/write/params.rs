@@ -60,6 +60,31 @@ pub enum ColumnGroupMode {
     Fixed(usize),
 }
 
+/// One explicit column group to create together with a new dataset.
+///
+/// Specs are only used in `WriteMode::Create`; they describe the whole initial
+/// group layout (every groupable top-level column belongs to exactly one
+/// group). A group is anonymous when `name` and `version` are both absent; a
+/// named group requires both. An absent `base_id` places the group at the
+/// dataset root; a present one must name a data-only (`is_dataset_root =
+/// false`) base registered in [`WriteParams::initial_bases`] by the same id.
+///
+/// The group ids themselves are assigned by the commit's id allocator, not by
+/// the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateColumnGroupSpec {
+    /// Business key of the group; `None` for an anonymous group.
+    pub name: Option<String>,
+    /// Business key version of the group; `None` for an anonymous group.
+    pub version: Option<String>,
+    /// Top-level column names owned by this group, in membership order.
+    /// Nested columns follow their top-level parent and are not named here.
+    pub columns: Vec<String>,
+    /// Caller id (from [`WriteParams::initial_bases`]) of the data-only base
+    /// that stores this group's data files; `None` = dataset root.
+    pub base_id: Option<u32>,
+}
+
 /// The strategy for handling external blob URIs on write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExternalBlobMode {
@@ -239,8 +264,21 @@ pub struct WriteParams<S> {
     ///
     /// Ignored when appending to or overwriting an existing dataset. `Auto`
     /// derives the default pack size from the schema and persists it as the
-    /// table's `lance.column_groups.pack_size`.
+    /// table's `lance.column_groups.pack_size`; the create writes one group
+    /// per chunk of `Auto`/`Fixed(N)` top-level columns. When
+    /// [`Self::column_group_specs`] is non-empty the specs decide the layout
+    /// instead. `Disabled` with no specs creates a plain (un-grouped) table.
     pub column_groups: ColumnGroupMode,
+
+    /// Explicit column groups for a newly created dataset.
+    ///
+    /// Only valid in `WriteMode::Create`. When non-empty, every groupable
+    /// top-level column must be listed in exactly one spec; the specs decide
+    /// the initial layout and `column_groups` only decides whether a pack size
+    /// is persisted for later `add_columns` routing. Groups are created as
+    /// part of the same atomic commit as the dataset's fields and data files.
+    /// Default is empty.
+    pub column_group_specs: Vec<CreateColumnGroupSpec>,
 
     /// If true, this write's commit stores its transaction only inline in the
     /// manifest and skips the separate file under `_transactions/`, saving one
@@ -349,6 +387,7 @@ impl<S> Default for WriteParams<S> {
             skip_auto_cleanup: false,
             regroup_column_groups: false,
             column_groups: ColumnGroupMode::Disabled,
+            column_group_specs: Vec::new(),
             disable_transaction_file: false,
             overlap_data_manifest_write: false,
             transaction_properties: None,
@@ -388,6 +427,7 @@ impl<S> WriteParams<S> {
             skip_auto_cleanup: self.skip_auto_cleanup,
             regroup_column_groups: self.regroup_column_groups,
             column_groups: self.column_groups,
+            column_group_specs: self.column_group_specs,
             disable_transaction_file: self.disable_transaction_file,
             overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,
@@ -460,6 +500,16 @@ impl<S> WriteParams<S> {
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
             initial_bases: Some(bases),
+            ..self
+        }
+    }
+
+    /// Set the explicit column groups for a newly created dataset.
+    ///
+    /// Only valid in `WriteMode::Create`; see [`CreateColumnGroupSpec`].
+    pub fn with_column_group_specs(self, specs: Vec<CreateColumnGroupSpec>) -> Self {
+        Self {
+            column_group_specs: specs,
             ..self
         }
     }

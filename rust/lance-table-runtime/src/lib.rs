@@ -23,7 +23,9 @@ pub mod session;
 pub mod take;
 pub mod write;
 
-pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments};
+pub use write::{
+    CreateColumnGroupSpec, InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments,
+};
 
 #[doc(hidden)]
 pub mod base;

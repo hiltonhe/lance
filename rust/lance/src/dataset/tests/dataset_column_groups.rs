@@ -31,7 +31,7 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, Transaction};
 use crate::dataset::{
     BatchUDF, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
-    NewColumnTransform, WriteMode, WriteParams,
+    CreateColumnGroupSpec, NewColumnTransform, WriteMode, WriteParams,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -290,20 +290,77 @@ async fn build_sized(
         batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
     }
     let reader = RecordBatchIterator::new(batches, schema);
+    // The initial layout is chosen at create time: the base columns form one
+    // group per eight columns. Every later plain `add_columns` opens one new
+    // anonymous root group for its column, never filling an existing group.
     let params = WriteParams {
         max_rows_per_file: ROWS,
+        column_groups: if grouped {
+            ColumnGroupMode::Fixed(8)
+        } else {
+            ColumnGroupMode::Disabled
+        },
         skip_auto_cleanup: true,
         ..Default::default()
     };
     let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
 
-    if grouped {
+    for label in 0..labels {
         dataset
-            .update_config([("lance.column_groups.pack_size", "8")])
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![(
+                    format!("label_{label:02}"),
+                    "col_0".to_string(),
+                )]),
+                None,
+                None,
+            )
             .await
             .unwrap();
     }
+    dataset
+}
 
+/// Create a grouped table whose base columns form one explicit (anonymous)
+/// group, with `pack_size = 8` persisted for later regroup routing.
+///
+/// A create-time `Fixed(8)` splits 16 base columns into two groups already;
+/// tests that need an over-wide initial group express it as an explicit spec.
+async fn build_explicit_base_group(
+    uri: &str,
+    base_columns: usize,
+    labels: usize,
+    fragments: usize,
+) -> Dataset {
+    let fields = (0..base_columns)
+        .map(|idx| ArrowField::new(format!("col_{idx}"), DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut batches = Vec::with_capacity(fragments);
+    for fragment in 0..fragments {
+        let columns = (0..base_columns)
+            .map(|column| {
+                Arc::new(Int32Array::from_iter_values(
+                    (0..ROWS).map(|row| (fragment * 100 + column * 10 + row) as i32),
+                )) as ArrayRef
+            })
+            .collect::<Vec<_>>();
+        batches.push(Ok(RecordBatch::try_new(schema.clone(), columns).unwrap()));
+    }
+    let reader = RecordBatchIterator::new(batches, schema);
+    let params = WriteParams {
+        max_rows_per_file: ROWS,
+        column_groups: ColumnGroupMode::Fixed(8),
+        column_group_specs: vec![CreateColumnGroupSpec {
+            name: None,
+            version: None,
+            columns: (0..base_columns).map(|idx| format!("col_{idx}")).collect(),
+            base_id: None,
+        }],
+        skip_auto_cleanup: true,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
     for label in 0..labels {
         dataset
             .add_columns(
@@ -442,9 +499,9 @@ async fn create_writes_one_file_per_column_group() {
     assert_same_batches(&actual, &expected);
 }
 
-/// A table created without rows has no files to anchor its groups, so the
-/// create commit persists none. The first write must still honor the width the
-/// table was created with instead of collapsing every column into one group.
+/// A table created without rows still commits its initial layout: the create
+/// persists the definitions and empty (S2) group objects, and the first write
+/// fills those groups instead of collapsing every column into one group.
 #[tokio::test]
 async fn empty_table_groups_its_first_write() {
     // Created empty with an explicit width.
@@ -463,15 +520,49 @@ async fn empty_table_groups_its_first_write() {
     )
     .await
     .unwrap();
-    assert!(dataset.manifest().column_manifests.is_empty());
+    // Eight groups of eight columns are defined at create, with no data yet.
+    assert_eq!(dataset.manifest().column_groups.len(), 8);
+    assert_eq!(dataset.manifest().column_manifests.len(), 8);
+    assert_eq!(dataset.manifest().max_column_group_id, Some(7));
+    assert!(dataset.manifest().fragments.is_empty());
     assert_eq!(dataset.versions().await.unwrap().len(), 1);
+    for (index, definition) in dataset.manifest().column_groups.iter().enumerate() {
+        assert_eq!(definition.group_id, index as u32);
+        assert_eq!(definition.field_ids.len(), 8);
+        let reference = dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .find(|reference| reference.group_id == definition.group_id)
+            .expect("every definition has a reference");
+        let (store, path) = crate::dataset::group_manifest_location(
+            dataset.table_state.object_store.as_ref(),
+            &dataset.table_state.base,
+            &dataset.manifest,
+            reference,
+        )
+        .await
+        .unwrap();
+        let object = read_column_manifest_checked(
+            store.as_ref(),
+            &path,
+            &reference.manifest_path,
+            reference.manifest_size,
+        )
+        .await
+        .unwrap();
+        assert_eq!(object.field_ids, definition.field_ids);
+        assert!(object.fragments.is_empty(), "empty group is persisted as S2");
+    }
 
     let (_, batches) = bench_batches(64, 1);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     dataset.append(reader, None).await.unwrap();
 
+    // The append fills the existing definitions: no group is created or
+    // rewritten, and the files land one per group.
+    assert_eq!(dataset.manifest().column_groups.len(), 8);
     assert_eq!(dataset.manifest().column_manifests.len(), 8);
-    // The write produces the group files directly: no regrouping commit.
     assert_eq!(dataset.versions().await.unwrap().len(), 2);
     assert!(
         dataset
@@ -4918,15 +5009,15 @@ async fn compact_files_respects_column_group_consolidation_threshold() {
 async fn regroup_splits_oversized_base_group() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    // 16 base columns in one physical file, but the target group size is 8:
-    // the initial split cannot break the base file, so it becomes one 16-column
-    // group. Regroup must split it into two without moving rows.
+    // 16 base columns in one explicit group while the target group size is 8:
+    // the create-time layout keeps them together, so regroup must split the
+    // group into two without moving rows.
     //
     // The four extra columns get group ids 1..=4 from the V2 high-water
     // allocator; legacy regroup still derives a split group's id from its
     // smallest field id (8 here, TODO WP3/3A), so keep the labels below 8
     // until regroup allocates ids from the high-water mark too.
-    let mut dataset = build_sized(uri, true, 16, 4, FRAGMENTS).await;
+    let mut dataset = build_explicit_base_group(uri, 16, 4, FRAGMENTS).await;
     let before = dataset
         .manifest()
         .column_groups
@@ -8433,13 +8524,13 @@ async fn rejects_dataset_root_base_as_writable_group_target() {
 async fn regroup_keeps_named_overwide_group_unique() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let mut dataset = build_sized(uri, true, 12, 1, 2).await;
+    let mut dataset = build_explicit_base_group(uri, 12, 1, 2).await;
     let wide_id = dataset
         .list_column_groups()
         .unwrap()
         .into_iter()
         .find(|group| group.field_ids.len() == 12)
-        .expect("the 12-column base file forms one group")
+        .expect("the explicit 12-column group stays whole")
         .group_id;
     dataset
         .name_column_group(wide_id, "wide", "v1")

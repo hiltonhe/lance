@@ -8,7 +8,9 @@ use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
-use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
+use lance_table::feature_flags::{
+    CoveringContract, FLAG_STABLE_ROW_IDS, FLAG_TABLE_UUID, ensure_can_write_manifest,
+};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
@@ -82,6 +84,29 @@ pub fn assign_new_table_field_ids(schema: &mut Schema, inherited: bool) -> Resul
     }
 }
 
+/// Build the manifest an action-set create applies its actions onto.
+///
+/// It represents the not-yet-existing dataset: version 0 (so the assembled
+/// manifest is version 1), an empty schema and fragment list, and no bases.
+/// The stable-row-id flag mirrors the commit's configuration, because the
+/// builder refuses an action set that enables stable row ids on a manifest
+/// without them; the assembled manifest carries the final flags.
+fn create_seed_manifest(config: &ManifestBuildConfig) -> Manifest {
+    let data_storage_format = config.storage_format().cloned().unwrap_or_default();
+    let mut seed = Manifest::new(
+        Schema::default(),
+        Arc::new(Vec::new()),
+        data_storage_format,
+        HashMap::new(),
+    );
+    seed.version = 0;
+    if config.use_stable_row_ids() {
+        seed.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        seed.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    }
+    seed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_new_dataset(
     object_store: &ObjectStore,
@@ -152,8 +177,14 @@ pub(super) async fn commit_new_dataset_with_publication(
         assign_new_table_field_ids(schema, inherited_field_ids)?;
         schema.verify_primary_key()?;
     }
+    // An action set carries its own schema and is validated action by action
+    // while it is applied (on the empty seed manifest below); the legacy
+    // fragment/schema checks only describe the Overwrite operation.
+    let is_action_create = matches!(transaction.operation, Operation::CompositeOperation(_));
     let transaction = &transaction;
-    validate_operation(None, &transaction.operation)?;
+    if !is_action_create {
+        validate_operation(None, &transaction.operation)?;
+    }
     let pb_transaction = pb::Transaction::try_from(transaction)?;
     let inline_transaction = hooks.inlines_transaction(
         pb_transaction.encoded_len(),
@@ -431,6 +462,20 @@ pub(super) async fn commit_new_dataset_with_publication(
 
                 (new_manifest, updated_indices)
             }
+        } else if is_action_create {
+            // A V2 composite is a delta, so the manifest builder applies it onto
+            // a manifest. A new dataset has none yet: an empty seed at version 0
+            // stands in, and the built manifest is the table's first version.
+            // Ids come from the allocator's empty high-water marks, so field ids
+            // start at 0 and base ids at 1, as a legacy create assigns them.
+            let seed = create_seed_manifest(&build_config);
+            let (manifest, indices) = transaction.build_manifest(
+                Some(&seed),
+                vec![],
+                &transaction_file,
+                &build_config,
+            )?;
+            (manifest, indices)
         } else {
             let (manifest, indices) =
                 transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;

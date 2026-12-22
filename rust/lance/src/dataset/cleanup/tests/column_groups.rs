@@ -32,7 +32,9 @@ async fn write_grouped(uri: &str, base: Option<&str>) -> Dataset {
     let batch = grouped_batch();
     let params = WriteParams {
         column_groups: ColumnGroupMode::Fixed(1),
-        initial_bases: base.map(|path| vec![BasePath::new(7, path.to_string(), None, false)]),
+        // Grouped create mints base ids from the high-water mark (the first
+        // initial base is 1); the fixture refers to the minted id.
+        initial_bases: base.map(|path| vec![BasePath::new(1, path.to_string(), None, false)]),
         skip_auto_cleanup: true,
         ..Default::default()
     };
@@ -57,7 +59,7 @@ async fn write_grouped(uri: &str, base: Option<&str>) -> Dataset {
                     },
                     mode: ColumnGroupWriteMode::NewGeneration,
                     columns: vec!["base_only".to_string()],
-                    base_id: Some(7),
+                    base_id: Some(1),
                 },
             )
             .await
@@ -282,7 +284,7 @@ async fn explain_and_execute_agree_on_base_group_manifests() {
         .manifest()
         .column_groups
         .iter()
-        .filter(|definition| definition.base_id == Some(7))
+        .filter(|definition| definition.base_id == Some(1))
         .map(|definition| {
             dataset
                 .manifest()
@@ -373,7 +375,7 @@ async fn base_index_directories_follow_retained_references() {
     let batch = grouped_batch();
     let params = WriteParams {
         column_groups: ColumnGroupMode::Fixed(1),
-        initial_bases: Some(vec![BasePath::new(7, base.as_str().to_string(), None, false)]),
+        initial_bases: Some(vec![BasePath::new(1, base.as_str().to_string(), None, false)]),
         skip_auto_cleanup: true,
         ..Default::default()
     };
@@ -396,7 +398,7 @@ async fn base_index_directories_follow_retained_references() {
                 },
                 mode: ColumnGroupWriteMode::NewGeneration,
                 columns: vec!["base_only".to_string()],
-                base_id: Some(7),
+                base_id: Some(1),
             },
         )
         .await
@@ -408,7 +410,7 @@ async fn base_index_directories_follow_retained_references() {
             Some("base_only_idx".into()),
             &ScalarIndexParams::default(),
             true,
-            7,
+            1,
         )
         .await
         .unwrap();

@@ -8,6 +8,7 @@ mod dataset_aggregate;
 mod dataset_blob;
 mod dataset_clustering_metadata;
 mod column_group_add_v2;
+mod column_group_create_v2;
 mod column_group_guards;
 mod column_group_publish_restore;
 mod column_group_spill;

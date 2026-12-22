@@ -60,7 +60,7 @@ async fn write_base_grouped(uri: &str, base: &str) -> Dataset {
     let batch = grouped_batch();
     let params = WriteParams {
         column_groups: ColumnGroupMode::Fixed(1),
-        initial_bases: Some(vec![BasePath::new(7, base.to_string(), None, false)]),
+        initial_bases: Some(vec![BasePath::new(1, base.to_string(), None, false)]),
         skip_auto_cleanup: true,
         ..Default::default()
     };
@@ -83,7 +83,7 @@ async fn write_base_grouped(uri: &str, base: &str) -> Dataset {
                 },
                 mode: ColumnGroupWriteMode::NewGeneration,
                 columns: vec!["base_only".to_string()],
-                base_id: Some(7),
+                base_id: Some(1),
             },
         )
         .await
@@ -353,7 +353,7 @@ async fn orphan_group_artifacts_need_age_or_explicit_delete_unverified() {
         .manifest()
         .column_groups
         .iter()
-        .filter(|definition| definition.base_id == Some(7))
+        .filter(|definition| definition.base_id == Some(1))
         .filter_map(|definition| {
             dataset
                 .manifest()
@@ -459,7 +459,7 @@ async fn aggressive_cleanup_keeps_referenced_base_groups_indices_and_data() {
             Some("base_only_idx".into()),
             &ScalarIndexParams::default(),
             true,
-            7,
+            1,
         )
         .await
         .unwrap();
@@ -478,7 +478,7 @@ async fn aggressive_cleanup_keeps_referenced_base_groups_indices_and_data() {
             .find(|reference| reference.group_id == definition.group_id)
             .expect("every definition has a reference");
         let directory = match definition.base_id {
-            Some(7) => base_path.to_path_buf(),
+            Some(1) => base_path.to_path_buf(),
             None => root.to_path_buf(),
             other => panic!("unexpected group base {other:?}"),
         };
@@ -515,7 +515,7 @@ async fn aggressive_cleanup_keeps_referenced_base_groups_indices_and_data() {
     for fragment in dataset.manifest().fragments.iter() {
         for file in &fragment.files {
             let path = match file.base_id {
-                Some(7) => base_path.join(&file.path),
+                Some(1) => base_path.join(&file.path),
                 None => root.join("data").join(&file.path),
                 other => panic!("unexpected data base {other:?}"),
             };

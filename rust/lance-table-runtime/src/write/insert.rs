@@ -36,11 +36,16 @@ use super::schema::{
     resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
     validate_write_input_schema,
 };
+use super::create_groups::{
+    build_create_actions, create_operation, is_v2_create, plan_create_groups,
+};
 use super::{
     ColumnGroupMode, FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn,
     WriteSeedHook, WriteStats,
 };
-use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
+use super::{
+    resolve_initial_base_targets, validate_and_resolve_target_bases_with_primary, write_fragments,
+};
 
 /// Physical fragments and schema written by [`InsertBuilder`] without
 /// wrapping them in a [`Transaction`].
@@ -484,6 +489,11 @@ impl<'a> InsertBuilder<'a> {
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .with_pending_data_uploads(pending)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
+        if matches!(transaction.operation, Operation::CompositeOperation(_)) {
+            // Grouped creates (and the V2 write entries) commit an action set
+            // through the same internal path; the opt-in is not exposed here.
+            commit_builder = commit_builder.with_experimental_composite_operations(true);
+        }
 
         if context.dest.table().is_none()
             && context
@@ -524,6 +534,12 @@ impl<'a> InsertBuilder<'a> {
                 Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
                     fragments.clone()
                 }
+                // A V2 create's files live in its AddDataFile actions; the
+                // writer kept the fragments so a failed commit can reclaim them.
+                Operation::CompositeOperation(_) => context
+                    .written_fragments
+                    .clone()
+                    .unwrap_or_default(),
                 _ => Vec::new(),
             };
             let artifacts = CommitArtifacts::new()
@@ -647,6 +663,19 @@ impl<'a> InsertBuilder<'a> {
                 "a fixed data file name cannot be combined with target bases",
             ));
         }
+        // A grouped create writes each group directly to the base its spec
+        // names; open those bases' stores before writing any file.
+        let initial_base_targets = if is_v2_create(&context.params)
+            && context
+                .params
+                .column_group_specs
+                .iter()
+                .any(|spec| spec.base_id.is_some())
+        {
+            Some(resolve_initial_base_targets(&context.params).await?)
+        } else {
+            None
+        };
         // All partitions share one inventory for cleanup or transfer to the caller.
         let created_blob_payloads =
             if (!track_blob_payloads && staged) || self.preassigned_data_file_name.is_some() {
@@ -671,6 +700,7 @@ impl<'a> InsertBuilder<'a> {
                     created_blob_payloads: created_blob_payloads.clone(),
                     seed_hook: self.seed_hook.as_deref(),
                     pending_single_puts: pending_single_puts.clone(),
+                    initial_base_targets: initial_base_targets.clone(),
                     ..Default::default()
                 },
             ))
@@ -717,8 +747,22 @@ impl<'a> InsertBuilder<'a> {
             mode: context.params.mode,
         };
 
-        context.target_bases = target_base_info;
+        // A grouped create may write files onto its initial bases; a failed
+        // commit must reclaim them through their own stores.
+        context.target_bases = match (target_base_info, initial_base_targets) {
+            (Some(mut targets), Some(initial)) => {
+                for base in initial {
+                    if !targets.iter().any(|target| target.base_id == base.base_id) {
+                        targets.push(base);
+                    }
+                }
+                Some(targets)
+            }
+            (None, Some(initial)) => Some(initial),
+            (targets, None) => targets,
+        };
         context.created_blob_payloads = created_blob_payloads;
+        context.written_fragments = Some(written.fragments.clone());
 
         Ok((written, context))
     }
@@ -734,6 +778,16 @@ impl<'a> InsertBuilder<'a> {
             ..
         } = written;
         let operation = match mode {
+            WriteMode::Create if is_v2_create(&context.params) => {
+                // Grouped create: one atomic V2 composite carries the bases,
+                // fields, definitions and data files the writer produced.
+                // `initial_groups` and the tail `regroup_columns` are not used.
+                let plan = plan_create_groups(&context.params, &schema)?.ok_or_else(|| {
+                    Error::internal("a grouped create did not produce a column group plan")
+                })?;
+                let actions = build_create_actions(&schema, &fragments, &plan, &context.params)?;
+                create_operation(actions)
+            }
             WriteMode::Create => {
                 let mut upsert_values = HashMap::new();
                 if let Some(auto_cleanup_params) = context.params.auto_cleanup.as_ref() {
@@ -842,6 +896,45 @@ impl<'a> InsertBuilder<'a> {
             return Err(Error::invalid_input(
                 "column group pack size must be positive",
             ));
+        }
+
+        // Explicit create-time group specs apply to CREATE alone (overwrite
+        // with explicit specs is a separate entry that is not implemented yet).
+        if !matches!(context.params.mode, WriteMode::Create)
+            && !context.params.column_group_specs.is_empty()
+        {
+            return Err(Error::not_supported(
+                "column_group_specs are only supported when creating a dataset; overwrite with \
+                 explicit column-group specs is not implemented yet"
+                    .to_string(),
+            ));
+        }
+
+        if is_v2_create(&context.params) {
+            // A grouped create places each group's files on the group's base;
+            // the round-robin target-base rotation cannot express that and
+            // would put files on bases their definitions do not name.
+            if context.params.target_bases.is_some()
+                || context.params.target_base_names_or_paths.is_some()
+                || context.params.target_all_bases.is_some()
+            {
+                return Err(Error::invalid_input(
+                    "target_bases cannot be combined with create-time column groups; place a \
+                     group on a base with CreateColumnGroupSpec.base_id instead"
+                        .to_string(),
+                ));
+            }
+            // A fixed output name is only used by paths (MemWAL generations,
+            // uncommitted creates) that cannot express a grouped layout.
+            if self.preassigned_data_file_name.is_some() {
+                return Err(Error::not_supported(
+                    "creating a dataset with column groups requires a generated output file \
+                     name; a fixed data file name cannot be split into one file per group"
+                        .to_string(),
+                ));
+            }
+            // Validate the plan before any data file is written.
+            plan_create_groups(&context.params, data_schema)?;
         }
 
         // Validate schema
@@ -969,6 +1062,7 @@ impl<'a> InsertBuilder<'a> {
             storage_version,
             target_bases: None,
             created_blob_payloads: None,
+            written_fragments: None,
         })
     }
 }
@@ -985,6 +1079,9 @@ struct WriteContext<'a> {
     target_bases: Option<Vec<TargetBaseInfo>>,
     /// The `_blobs/` payloads this write created; no fragment lists them.
     created_blob_payloads: Option<BlobPayloadInventory>,
+    /// Fragments this write produced, so a failed V2 create commit can reclaim
+    /// the data files its composite references.
+    written_fragments: Option<Vec<Fragment>>,
 }
 
 /// A staged create returns a transaction, which cannot carry the

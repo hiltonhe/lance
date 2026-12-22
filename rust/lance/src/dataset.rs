@@ -186,9 +186,10 @@ pub use write::merge_insert::{
 pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
 #[allow(deprecated)]
 pub use write::{
-    AutoCleanupParams, ColumnGroupMode, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder,
-    DeleteResult, ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode,
-    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    AutoCleanupParams, ColumnGroupMode, CommitBuilder, CreateColumnGroupSpec,
+    DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult, ExternalBlobMode, InsertBuilder,
+    UncommittedDelete, WriteDestination, WriteMode, WriteParams, WriteProgressFn, WriteStats,
+    WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -920,17 +921,26 @@ impl Dataset {
             builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
         )
         .await?;
-        // Asking for column groups at creation also applies the width to the
-        // initial all-column files, so the table starts with real per-group
-        // files instead of one anchored group. The explicit
-        // `regroup_column_groups` flag still works on its own.
+        // A grouped create (a column-group mode or explicit group specs) is
+        // committed as one V2 composite whose files are already split by group,
+        // so it needs no tail regroup. The legacy path only regroups when
+        // `regroup_column_groups` is set or a non-grouped create asked for a
+        // width; `Disabled` with no specs stays an un-grouped create.
+        let v2_create = params.as_ref().is_some_and(|params| {
+            matches!(params.mode, WriteMode::Create)
+                && (!matches!(
+                    params.column_groups,
+                    crate::dataset::ColumnGroupMode::Disabled
+                ) || !params.column_group_specs.is_empty())
+        });
         let apply_column_groups = params.as_ref().is_some_and(|params| {
-            params.regroup_column_groups
-                || (matches!(params.mode, WriteMode::Create)
-                    && !matches!(
-                        params.column_groups,
-                        crate::dataset::ColumnGroupMode::Disabled
-                    ))
+            !v2_create
+                && (params.regroup_column_groups
+                    || (matches!(params.mode, WriteMode::Create)
+                        && !matches!(
+                            params.column_groups,
+                            crate::dataset::ColumnGroupMode::Disabled
+                        )))
         });
         if apply_column_groups {
             // Keep the compaction/repack state machine out of this future's

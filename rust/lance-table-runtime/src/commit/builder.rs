@@ -949,9 +949,14 @@ impl<'a> CommitBuilder<'a> {
             ));
         }
         // Read version 0 makes the commit substitute the handle's version, so an
-        // action set would be judged against a version it never read.
+        // action set on an existing dataset would be judged against a version it
+        // never read. For a new dataset (destination is a URI, not a table) read
+        // version 0 is the create: the action set is applied onto an empty seed
+        // manifest. The destination is resolved below; a URI that turns out to
+        // name an existing table is rejected there.
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && transaction.read_version == 0
+            && self.dest.table().is_some()
         {
             return Err(Error::invalid_input(
                 "an action set must name the version it read: a CompositeOperation \
@@ -1169,12 +1174,25 @@ impl<'a> CommitBuilder<'a> {
             ));
         }
 
-        if dest.table().is_none()
-            && !matches!(
-                transaction.operation,
-                Operation::Overwrite { .. } | Operation::Clone { .. }
-            )
+        if matches!(transaction.operation, Operation::CompositeOperation(_))
+            && transaction.read_version == 0
+            && dest.table().is_some()
         {
+            return Err(Error::invalid_input(
+                "an action set must name the version it read: a CompositeOperation \
+                 transaction cannot have read version 0",
+            ));
+        }
+
+        // A create may be expressed as a V2 action set (read version 0); every
+        // other action set, like every other operation besides Overwrite and
+        // Clone, needs an existing dataset.
+        let creates_dataset = matches!(
+            transaction.operation,
+            Operation::Overwrite { .. } | Operation::Clone { .. }
+        ) || (matches!(transaction.operation, Operation::CompositeOperation(_))
+            && transaction.read_version == 0);
+        if dest.table().is_none() && !creates_dataset {
             return Err(Error::dataset_not_found(
                 base_path.to_string(),
                 "The dataset must already exist unless the operation is Overwrite".into(),

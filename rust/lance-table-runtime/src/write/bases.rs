@@ -401,6 +401,43 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
     Ok(Some(bases_info))
 }
 
+/// Open the object stores of a create's `initial_bases`, keyed by their
+/// caller-assigned ids.
+///
+/// A grouped create writes each group's files straight to the group's base;
+/// `AddBase` mints the ids at apply, so the writer only needs the resolved
+/// stores here. Auto-assigned ids must already be assigned (the write resolves
+/// target bases before calling this).
+pub async fn resolve_initial_base_targets<S: AsRef<TableSession> + Clone>(
+    params: &WriteParamsWithSession<S>,
+) -> Result<Vec<TargetBaseInfo>> {
+    let initial_bases = params.initial_bases.as_deref().unwrap_or(&[]);
+    let store_registry = params.store_registry();
+    let mut targets = Vec::with_capacity(initial_bases.len());
+    for base_path in initial_bases {
+        if base_path.id == PRIMARY_BASE_ID {
+            return Err(Error::invalid_input(format!(
+                "initial base '{}' has no assigned id; resolve initial bases before opening them",
+                base_path.path
+            )));
+        }
+        let store_params = write_store_params_for_base(params, base_path);
+        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+            store_registry.clone(),
+            &base_path.path,
+            &store_params,
+        )
+        .await?;
+        targets.push(TargetBaseInfo {
+            base_id: base_path.id,
+            object_store,
+            base_dir,
+            is_dataset_root: base_path.is_dataset_root,
+        });
+    }
+    Ok(targets)
+}
+
 fn write_store_params_for_base<S>(
     params: &WriteParamsWithSession<S>,
     base_path: &BasePath,
