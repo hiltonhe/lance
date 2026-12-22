@@ -5981,25 +5981,64 @@ async fn append_with_regroup_option_keeps_group_files() {
 }
 
 #[tokio::test]
-async fn overwrite_with_regroup_option_keeps_groups() {
+async fn overwrite_with_explicit_specs_rebuilds_groups() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    build(uri, true).await;
+    let dataset = build(uri, true).await;
+    let old_definitions = dataset.manifest().column_groups.clone();
+    let old_high_water = dataset
+        .manifest()
+        .max_column_group_id
+        .expect("a grouped table has a high-water mark");
+    let old_version = dataset.version_id();
+    let old_refs: Vec<(u32, String)> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    assert!(!old_definitions.is_empty());
+    assert_eq!(old_refs.len(), old_definitions.len());
+    assert_eq!(old_high_water as usize + 1, old_definitions.len());
+    drop(dataset);
 
-    // Overwrite with the same widths so the schema/config stay comparable.
+    // Overwrite the full schema (8 base columns + 24 labels) with four explicit
+    // anonymous root groups of eight top-level columns each. The old layout and
+    // its regroup option are gone: the explicit specs are the whole new layout.
     let full = Dataset::open(uri).await.unwrap();
     let arrow_schema = Arc::new(ArrowSchema::from(full.schema()));
-    let columns = (0..arrow_schema.fields().len())
-        .map(|_| Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef)
+    let column_names: Vec<String> = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    assert_eq!(column_names.len(), 32);
+    let columns = (0..column_names.len())
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|row| (5000 + column * 10 + row) as i32),
+            )) as ArrayRef
+        })
         .collect::<Vec<_>>();
     let batch = RecordBatch::try_new(arrow_schema.clone(), columns).unwrap();
+    let specs = column_names
+        .chunks(8)
+        .map(|chunk| CreateColumnGroupSpec {
+            name: None,
+            version: None,
+            columns: chunk.to_vec(),
+            base_id: None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(specs.len(), 4);
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
     Dataset::write(
         reader,
         uri,
         Some(WriteParams {
             mode: WriteMode::Overwrite,
-            regroup_column_groups: true,
+            column_group_specs: specs,
+            skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
@@ -6007,24 +6046,104 @@ async fn overwrite_with_regroup_option_keeps_groups() {
     .unwrap();
 
     let reopened = Dataset::open(uri).await.unwrap();
-    println!(
-        "COLUMN_GROUP_OVERWRITE refs={} files={:?}",
-        reopened.manifest().column_manifests.len(),
-        reopened
-            .manifest()
-            .fragments
-            .iter()
-            .map(|fragment| fragment.files.len())
-            .collect::<Vec<_>>()
+    let manifest = reopened.manifest();
+    assert_eq!(manifest.column_groups.len(), 4);
+    let new_ids: Vec<u32> = manifest
+        .column_groups
+        .iter()
+        .map(|definition| definition.group_id)
+        .collect();
+    assert_eq!(
+        new_ids,
+        (old_high_water + 1..=old_high_water + 4).collect::<Vec<_>>(),
+        "new groups take ids above the retained high-water mark"
     );
-    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(manifest.max_column_group_id, Some(old_high_water + 4));
     assert!(
-        reopened
-            .manifest()
-            .fragments
+        new_ids
             .iter()
-            .all(|fragment| fragment.files.len() >= 4)
+            .all(|id| !old_definitions.iter().any(|old| old.group_id == *id)),
+        "an overwritten group must not reuse an old group id"
     );
+
+    // Members follow the specs: eight top-level columns per group, in order.
+    let new_field_ids: HashMap<&str, i32> = reopened
+        .schema()
+        .fields
+        .iter()
+        .map(|field| (field.name.as_str(), field.id))
+        .collect();
+    for (group, chunk) in manifest.column_groups.iter().zip(column_names.chunks(8)) {
+        let expected: Vec<i32> = chunk
+            .iter()
+            .map(|name| new_field_ids[name.as_str()])
+            .collect();
+        assert_eq!(group.field_ids, expected);
+        assert_eq!(group.base_id, None);
+    }
+    assert!(
+        new_field_ids.values().all(|id| *id > 31),
+        "the reset mints fresh field ids above the old high-water mark"
+    );
+
+    // New refs point at new group objects; old refs are gone.
+    assert_eq!(manifest.column_manifests.len(), 4);
+    for reference in &manifest.column_manifests {
+        assert!(!reference.manifest_path.is_empty());
+        assert!(reference.manifest_size.is_some());
+        assert!(new_ids.contains(&reference.group_id));
+    }
+    let old_paths: HashSet<&str> = old_refs.iter().map(|(_, path)| path.as_str()).collect();
+    assert!(manifest
+        .column_manifests
+        .iter()
+        .all(|reference| !old_paths.contains(reference.manifest_path.as_str())));
+    for group_id in &new_ids {
+        let object = read_group_object(&reopened, *group_id).await;
+        assert_eq!(object.group_id, *group_id);
+        assert_eq!(object.fragments.len(), 1);
+        assert!(!object.fragments[0].files.is_empty());
+    }
+
+    // One file per group per fragment; the data is the rewritten rows.
+    assert_eq!(manifest.fragments.len(), 1);
+    assert_eq!(manifest.fragments[0].files.len(), 4);
+    let expected_column = |name: &str| -> Vec<i32> {
+        let index = column_names
+            .iter()
+            .position(|column| column == name)
+            .unwrap();
+        (0..ROWS).map(|row| (5000 + index * 10 + row) as i32).collect()
+    };
+    assert_eq!(
+        single_column_values(&reopened, "col_1").await,
+        expected_column("col_1")
+    );
+    assert_eq!(
+        single_column_values(&reopened, "label_00").await,
+        expected_column("label_00")
+    );
+
+    // The old version keeps its own definitions, refs and data.
+    let historical = Dataset::open(uri)
+        .await
+        .unwrap()
+        .checkout_version(old_version)
+        .await
+        .unwrap();
+    assert_eq!(historical.manifest().column_groups, old_definitions);
+    assert_eq!(
+        historical.manifest().max_column_group_id,
+        Some(old_high_water)
+    );
+    let historical_refs: Vec<(u32, String)> = historical
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| (reference.group_id, reference.manifest_path.clone()))
+        .collect();
+    assert_eq!(historical_refs, old_refs);
+    assert_eq!(historical.manifest().fragments.len(), FRAGMENTS);
 }
 
 #[tokio::test]

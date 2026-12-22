@@ -39,7 +39,8 @@ use super::schema::{
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
 use super::create_groups::{
-    is_v2_create, plan_create_groups, plan_group_base_ids, plan_group_field_ids,
+    CreateGroupPlan, is_v2_create, is_v2_overwrite, plan_create_groups, plan_group_base_ids,
+    plan_group_field_ids, plan_overwrite_groups,
 };
 use super::{
     ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
@@ -64,8 +65,10 @@ pub struct FragmentWriteOptions<'a> {
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
     pub pending_single_puts: Option<PendingSinglePutCollector>,
-    /// Object stores for the `initial_bases` a grouped create registers, so
-    /// per-group files can be written straight to each group's base.
+    /// Object stores for the false bases a grouped write targets: the
+    /// `initial_bases` a grouped create registers, or the registered bases a
+    /// grouped overwrite places groups on. Also used to reclaim files on those
+    /// bases when the write fails.
     pub initial_base_targets: Option<Vec<TargetBaseInfo>>,
 }
 
@@ -111,9 +114,10 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 ///
 /// A grouped write emits one data file per group instead of one all-column
 /// file, so the commit can place every file in its group without a regrouping
-/// rewrite. Only new tables are handled for now: an existing table keeps its
-/// layout through `add_columns` and `regroup`, and enabling the grouped writer
-/// there needs the seed and lineage paths exercised first.
+/// rewrite. Two entries produce per-group files: a grouped create (the planned
+/// initial layout) and a grouped overwrite with explicit specs (the complete
+/// new layout). Other writes to an existing table keep their persisted layout
+/// through `add_columns` and `regroup`.
 ///
 /// Returns `None` when the write must use the single-file path: V1 files,
 /// a fixed output name, target bases, dictionary-typed columns, or fewer than
@@ -127,21 +131,20 @@ fn planned_write_groups(
     has_target_bases: bool,
 ) -> Result<Option<Vec<Vec<i32>>>> {
     let v2_create = dataset.is_none() && is_v2_create(params);
-    if v2_create {
+    let v2_overwrite = is_v2_overwrite(params, dataset);
+    if v2_create || v2_overwrite {
         // The write entry rejects a fixed output name and round-robin target
-        // bases for a grouped create before it gets here; keep the legacy
+        // bases for a grouped write before it gets here; keep the legacy
         // single-file fallback for callers that reach the planner directly.
         if has_preassigned_name || has_target_bases {
             return Ok(None);
         }
         if matches!(version, ConcreteFileVersion::V1) || schema.has_dictionary_types() {
             // V1 files and dictionary-typed schemas keep the single-file writer,
-            // which cannot be split per group. The write still creates the
+            // which cannot be split per group. The write still commits the
             // definitions, but every group must be a root group: a false-base
             // group would leave its data file on the wrong base.
-            let plan = plan_create_groups(params, schema)?.ok_or_else(|| {
-                Error::internal("a grouped create did not produce a column group plan")
-            })?;
+            let plan = plan_group_layout(dataset, params, schema)?;
             if plan.groups.iter().any(|group| group.base_id.is_some()) {
                 return Err(Error::not_supported(
                     "a group placed on a non-root base needs one data file per group, which a \
@@ -156,20 +159,19 @@ fn planned_write_groups(
         || has_target_bases
         || matches!(version, ConcreteFileVersion::V1)
         || schema.has_dictionary_types()
-        // Overwrite may change the schema, so it does not reuse the persisted
-        // groups and keeps the single-file path.
-        || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite))
+        // A plain overwrite may change the schema, so it does not reuse the
+        // persisted groups and keeps the single-file path. A grouped overwrite
+        // was handled above.
+        || (dataset.is_some() && matches!(params.mode, WriteMode::Overwrite) && !v2_overwrite)
     {
         return Ok(None);
     }
-    if v2_create {
-        let plan = plan_create_groups(params, schema)?.ok_or_else(|| {
-            Error::internal("a grouped create did not produce a column group plan")
-        })?;
+    if v2_create || v2_overwrite {
+        let plan = plan_group_layout(dataset, params, schema)?;
         let groups = plan_group_field_ids(schema, &plan)?;
         if groups.is_empty() {
             return Err(Error::invalid_input(
-                "creating a dataset with column groups needs at least one group",
+                "a column-group layout needs at least one group",
             ));
         }
         // A single root group stays on the single-file writer: one all-column
@@ -275,6 +277,21 @@ fn planned_write_groups(
     Ok(Some(groups))
 }
 
+/// Plan the explicit layout of a grouped create or grouped overwrite.
+fn plan_group_layout(
+    dataset: Option<&Table>,
+    params: &WriteParams,
+    schema: &Schema,
+) -> Result<CreateGroupPlan> {
+    if let Some(table) = dataset
+        && is_v2_overwrite(params, Some(table))
+    {
+        return plan_overwrite_groups(params, schema, &table.manifest.base_paths);
+    }
+    plan_create_groups(params, schema)?
+        .ok_or_else(|| Error::internal("a grouped write did not produce a column group plan"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     version: ConcreteFileVersion,
@@ -319,7 +336,21 @@ where
         created_blob_payloads: local_blob_payloads.clone(),
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
-    let cleanup_bases = target_bases_info.clone();
+    // A failed grouped write must reclaim the files it already finished on the
+    // false bases it targeted (a create's initial bases or an overwrite's
+    // registered group bases), not only on the primary store.
+    let mut cleanup_bases = target_bases_info.clone().unwrap_or_default();
+    if let Some(initial) = initial_base_targets.as_ref() {
+        for base in initial {
+            if !cleanup_bases
+                .iter()
+                .any(|existing| existing.base_id == base.base_id)
+            {
+                cleanup_bases.push(base.clone());
+            }
+        }
+    }
+    let cleanup_bases = (!cleanup_bases.is_empty()).then_some(cleanup_bases);
     let group_targets = if let Some(group_base_ids) = group_base_ids {
         let mut targets = Vec::with_capacity(group_base_ids.len());
         for base_id in group_base_ids {
@@ -1484,6 +1515,12 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     // group's output file on its owning base while the writer emits the
     // per-group files for this fragment.
     let group_base_ids = match (dataset, write_groups.as_ref()) {
+        (Some(dataset), Some(_groups)) if is_v2_overwrite(&params, Some(dataset)) => {
+            // An overwrite replaces the persisted layout: each group's file
+            // goes to the base its explicit spec names, not the old definition.
+            let plan = plan_group_layout(Some(dataset), &params, &schema)?;
+            Some(plan_group_base_ids(&plan))
+        }
         (Some(dataset), Some(groups)) => {
             // A group's base is authoritative in its definition; a group that
             // does not exist yet (new named group) stays on the root target and

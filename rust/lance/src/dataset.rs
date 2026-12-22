@@ -908,6 +908,12 @@ impl Dataset {
     /// Returns the newly created [`Dataset`].
     /// Or Returns [Error] if the dataset already exists.
     ///
+    /// Overwriting a dataset that carries column-group state (including one
+    /// whose groups were all dropped) requires explicit
+    /// [`WriteParams::column_group_specs`]: the commit resets the table and
+    /// rebuilds the fields, per-group files and definitions from the specs,
+    /// clearing the old groups and indices. Use `Disabled` without specs to
+    /// create or overwrite a plain (un-grouped) table.
     pub async fn write(
         batches: impl RecordBatchReader + Send + 'static,
         dest: impl Into<WriteDestination<'_>>,
@@ -921,20 +927,24 @@ impl Dataset {
             builder.execute_stream(Box::new(batches) as Box<dyn RecordBatchReader + Send>),
         )
         .await?;
-        // A grouped create (a column-group mode or explicit group specs) is
-        // committed as one V2 composite whose files are already split by group,
-        // so it needs no tail regroup. The legacy path only regroups when
-        // `regroup_column_groups` is set or a non-grouped create asked for a
-        // width; `Disabled` with no specs stays an un-grouped create.
-        let v2_create = params.as_ref().is_some_and(|params| {
-            matches!(params.mode, WriteMode::Create)
+        // A grouped write is committed as one V2 composite whose files are
+        // already split by group, so it needs no tail regroup. That covers a
+        // grouped create (a column-group mode or explicit specs) and a grouped
+        // overwrite (explicit specs on a B-layout table, including an
+        // overwrite that created a new grouped table). On a plain (L0)
+        // overwrite `regroup_column_groups` still runs the legacy tail regroup.
+        let v2_grouped_write = params.as_ref().is_some_and(|params| {
+            let v2_create = matches!(params.mode, WriteMode::Create)
                 && (!matches!(
                     params.column_groups,
                     crate::dataset::ColumnGroupMode::Disabled
-                ) || !params.column_group_specs.is_empty())
+                ) || !params.column_group_specs.is_empty());
+            let v2_overwrite = matches!(params.mode, WriteMode::Overwrite)
+                && !params.column_group_specs.is_empty();
+            v2_create || v2_overwrite
         });
         let apply_column_groups = params.as_ref().is_some_and(|params| {
-            !v2_create
+            !v2_grouped_write
                 && (params.regroup_column_groups
                     || (matches!(params.mode, WriteMode::Create)
                         && !matches!(

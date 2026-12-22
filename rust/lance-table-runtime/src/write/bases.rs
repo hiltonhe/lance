@@ -438,6 +438,55 @@ pub async fn resolve_initial_base_targets<S: AsRef<TableSession> + Clone>(
     Ok(targets)
 }
 
+/// Resolve the object stores and data directories of registered false bases a
+/// grouped overwrite writes to, keyed by base id.
+///
+/// A grouped overwrite places each group's files on the base its explicit spec
+/// names; those bases are already registered on the dataset, so they are
+/// resolved through the dataset's own storage bindings (the same bindings the
+/// writer uses). The returned targets carry the data directory as `base_dir`,
+/// matching `is_dataset_root = false`, so failed writes and commits reclaim
+/// their files through the right store.
+pub async fn resolve_registered_base_targets(
+    dataset: &Table,
+    base_ids: &[u32],
+) -> Result<Vec<TargetBaseInfo>> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for &base_id in base_ids {
+        if !seen.insert(base_id) {
+            continue;
+        }
+        let base = dataset
+            .manifest
+            .base_paths
+            .get(&base_id)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column-group write targets base id {base_id}, which is not registered in \
+                     the dataset's base_paths"
+                ))
+            })?;
+        if base.is_dataset_root {
+            return Err(Error::invalid_input(format!(
+                "base id {base_id} at '{}' is a dataset-root-layout (is_dataset_root=true) \
+                 base; column-group data may only live at the dataset root or on a data-only \
+                 (is_dataset_root=false) base",
+                base.path
+            )));
+        }
+        let object_store = dataset.object_store(Some(base_id)).await?;
+        let data_dir = dataset.view().data_file_dir_for_base(Some(base_id))?;
+        targets.push(TargetBaseInfo {
+            base_id,
+            object_store,
+            base_dir: data_dir,
+            is_dataset_root: false,
+        });
+    }
+    Ok(targets)
+}
+
 fn write_store_params_for_base<S>(
     params: &WriteParamsWithSession<S>,
     base_path: &BasePath,

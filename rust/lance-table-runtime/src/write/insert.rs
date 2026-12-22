@@ -36,8 +36,11 @@ use super::schema::{
     resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
     validate_write_input_schema,
 };
+use super::bases::resolve_registered_base_targets;
 use super::create_groups::{
-    build_create_actions, create_operation, is_v2_create, plan_create_groups,
+    build_create_actions, build_overwrite_actions, create_operation, is_v2_create,
+    is_v2_overwrite, overwrite_operation, plan_create_groups, plan_group_base_ids,
+    plan_overwrite_groups,
 };
 use super::{
     ColumnGroupMode, FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn,
@@ -663,8 +666,11 @@ impl<'a> InsertBuilder<'a> {
                 "a fixed data file name cannot be combined with target bases",
             ));
         }
-        // A grouped create writes each group directly to the base its spec
-        // names; open those bases' stores before writing any file.
+        // A grouped write places each group's files on the base its plan names.
+        // A create opens the initial bases it registers; a grouped overwrite
+        // resolves the registered false bases its specs name through the
+        // dataset. Both sets are also kept for failure cleanup, and the stores
+        // are opened before any file is written.
         let initial_base_targets = if is_v2_create(&context.params)
             && context
                 .params
@@ -673,6 +679,18 @@ impl<'a> InsertBuilder<'a> {
                 .any(|spec| spec.base_id.is_some())
         {
             Some(resolve_initial_base_targets(&context.params).await?)
+        } else if is_v2_overwrite(&context.params, context.dest.table()) {
+            let dataset = context.dest.table().ok_or_else(|| {
+                Error::internal("a grouped overwrite did not resolve its destination dataset")
+            })?;
+            let plan =
+                plan_overwrite_groups(&context.params, &schema, &dataset.manifest.base_paths)?;
+            let base_ids: Vec<u32> = plan_group_base_ids(&plan)
+                .into_iter()
+                .flatten()
+                .collect();
+            let targets = resolve_registered_base_targets(dataset, &base_ids).await?;
+            (!targets.is_empty()).then_some(targets)
         } else {
             None
         };
@@ -728,9 +746,23 @@ impl<'a> InsertBuilder<'a> {
                 match write_result {
                     Ok(written_schema) => (fragments, written_schema),
                     Err(error) => {
+                        let mut cleanup_targets =
+                            target_base_info.clone().unwrap_or_default();
+                        if let Some(initial) = initial_base_targets.as_ref() {
+                            for base in initial {
+                                if !cleanup_targets
+                                    .iter()
+                                    .any(|target| target.base_id == base.base_id)
+                                {
+                                    cleanup_targets.push(base.clone());
+                                }
+                            }
+                        }
                         CommitArtifacts::new()
                             .with_data_fragments(fragments)
-                            .with_target_bases(target_base_info)
+                            .with_target_bases(
+                                (!cleanup_targets.is_empty()).then_some(cleanup_targets),
+                            )
                             .with_blob_payloads(created_blob_payloads)
                             .reclaim(&context.object_store, &context.base_path)
                             .await;
@@ -747,8 +779,8 @@ impl<'a> InsertBuilder<'a> {
             mode: context.params.mode,
         };
 
-        // A grouped create may write files onto its initial bases; a failed
-        // commit must reclaim them through their own stores.
+        // A grouped write may write files onto false bases; a failed commit
+        // must reclaim them through their own stores.
         context.target_bases = match (target_base_info, initial_base_targets) {
             (Some(mut targets), Some(initial)) => {
                 for base in initial {
@@ -833,6 +865,23 @@ impl<'a> InsertBuilder<'a> {
                     initial_bases: context.params.initial_bases.clone(),
                 }
             }
+            WriteMode::Overwrite if is_v2_overwrite(&context.params, context.dest.table()) => {
+                // Grouped overwrite: one atomic V2 composite resets the table
+                // and rebuilds the schema, per-group files and definitions the
+                // explicit specs describe. Old group definitions, refs and
+                // indices are cleared by the reset, not migrated; the group-id
+                // high-water mark is kept so the new definitions get new ids.
+                let dataset = context.dest.table().ok_or_else(|| {
+                    Error::internal("a grouped overwrite did not resolve its destination dataset")
+                })?;
+                let plan = plan_overwrite_groups(
+                    &context.params,
+                    &schema,
+                    &dataset.manifest.base_paths,
+                )?;
+                let actions = build_overwrite_actions(&schema, &fragments, &plan)?;
+                overwrite_operation(actions)
+            }
             WriteMode::Overwrite => Operation::Overwrite {
                 schema,
                 fragments,
@@ -898,16 +947,90 @@ impl<'a> InsertBuilder<'a> {
             ));
         }
 
-        // Explicit create-time group specs apply to CREATE alone (overwrite
-        // with explicit specs is a separate entry that is not implemented yet).
-        if !matches!(context.params.mode, WriteMode::Create)
+        // Explicit group specs are valid for a create and for a grouped
+        // overwrite; an append never accepts them.
+        if matches!(context.params.mode, WriteMode::Append)
             && !context.params.column_group_specs.is_empty()
         {
             return Err(Error::not_supported(
-                "column_group_specs are only supported when creating a dataset; overwrite with \
-                 explicit column-group specs is not implemented yet"
+                "column_group_specs are only supported when creating a dataset or when \
+                 overwriting an existing column-group dataset"
                     .to_string(),
             ));
+        }
+
+        if let (WriteMode::Overwrite, CommitDestination::Table(dataset)) =
+            (&context.params.mode, &context.dest)
+        {
+            if dataset.manifest.has_column_groups() {
+                // A grouped overwrite rebuilds the whole layout from the specs:
+                // ResetTable clears the old definitions, refs, data and indices,
+                // so an empty spec list would silently drop the layout and
+                // leave root-only data.
+                if context.params.column_group_specs.is_empty() {
+                    return Err(Error::invalid_input(
+                        "overwriting a column-group dataset requires explicit \
+                         WriteParams.column_group_specs; groups are never cleared or re-created \
+                         implicitly. Pass one spec per group (the column_groups mode does not \
+                         apply to overwrite)"
+                            .to_string(),
+                    ));
+                }
+                if context.params.regroup_column_groups {
+                    return Err(Error::not_supported(
+                        "regroup_column_groups (automatic regrouping) is not supported when \
+                         overwriting a column-group dataset; pass the explicit \
+                         column_group_specs layout instead"
+                            .to_string(),
+                    ));
+                }
+                // An overwrite keeps the dataset's base_paths and cannot
+                // register new ones; groups live at the root or on registered
+                // false bases.
+                if context.params.initial_bases.is_some() {
+                    return Err(Error::invalid_input(
+                        "cannot register new bases while overwriting an existing column-group \
+                         dataset; place groups on the dataset root or a registered \
+                         is_dataset_root=false base_path"
+                            .to_string(),
+                    ));
+                }
+                // As for a grouped create, the round-robin target-base rotation
+                // cannot express per-group placement.
+                if context.params.target_bases.is_some()
+                    || context.params.target_base_names_or_paths.is_some()
+                    || context.params.target_all_bases.is_some()
+                {
+                    return Err(Error::invalid_input(
+                        "target_bases cannot be combined with column_group_specs; place a \
+                         group on a registered base with CreateColumnGroupSpec.base_id instead"
+                            .to_string(),
+                    ));
+                }
+                if self.preassigned_data_file_name.is_some() {
+                    return Err(Error::not_supported(
+                        "overwriting a column-group dataset with explicit column_group_specs \
+                         requires generated per-group output file names; a fixed data file name \
+                         cannot be split into one file per group"
+                            .to_string(),
+                    ));
+                }
+                // Validate the layout before any data file is written.
+                plan_overwrite_groups(
+                    &context.params,
+                    data_schema,
+                    &dataset.manifest.base_paths,
+                )?;
+            } else if !context.params.column_group_specs.is_empty() {
+                // A plain (L0) overwrite keeps the upstream path: specs would
+                // silently create a layout the table does not have, so they
+                // are refused rather than applied or ignored.
+                return Err(Error::not_supported(
+                    "column_group_specs on overwrite require an existing column-group dataset; \
+                     a plain dataset overwrites without groups"
+                        .to_string(),
+                ));
+            }
         }
 
         if is_v2_create(&context.params) {

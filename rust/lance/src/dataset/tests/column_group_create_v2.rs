@@ -965,10 +965,11 @@ async fn create_with_target_bases_and_groups_is_rejected() {
     assert!(error.to_string().contains("target_bases"), "{error}");
 }
 
-/// Explicit specs (and group placement) are for CREATE only: an overwrite with
-/// specs is refused instead of silently dropping the requested layout.
+/// Explicit specs are for a create and for a grouped overwrite. A plain (L0)
+/// table overwrites without groups, so specs on it are refused instead of
+/// silently dropping the requested layout.
 #[tokio::test]
-async fn overwrite_with_create_specs_is_rejected() {
+async fn overwrite_on_l0_with_specs_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let _dataset = create_flat(uri, 4, 1, grouped_params()).await;
