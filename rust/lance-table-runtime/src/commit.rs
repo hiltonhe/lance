@@ -20,7 +20,7 @@ pub mod conflict_resolver;
 #[doc(hidden)]
 pub mod retry;
 
-pub use artifacts::CommitArtifacts;
+pub use artifacts::{BaseArtifactPath, CommitArtifacts};
 pub(crate) use builder::validate_commit_handler_override;
 pub use builder::{
     BatchCommitResult, CommitBuilder, CommitDecision, CommitDestination, DEFAULT_COMMIT_TIMEOUT,

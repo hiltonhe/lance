@@ -595,6 +595,14 @@ struct CleanupInspection {
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
     latest_deleted_manifest_time: Option<DateTime<Utc>>,
+    /// Data-only base ids whose expired manifests referenced a column-group
+    /// object that is already missing. Unverified base index directories on
+    /// those bases are retained for the run: missing evidence is never treated
+    /// as "unreferenced" (A1 fail-safe).
+    group_index_evidence_incomplete_bases: HashSet<u32>,
+    /// Root equivalent: an expired root group's object is missing, so
+    /// unverified root `_indices/<uuid>/` directories are retained.
+    group_index_evidence_incomplete_root: bool,
 }
 
 impl CleanupInspection {

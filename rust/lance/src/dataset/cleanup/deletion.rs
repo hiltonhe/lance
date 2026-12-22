@@ -252,11 +252,9 @@ impl<'a> CleanupTask<'a> {
                     .is_some_and(|paths| paths.contains(&relative));
                 let maybe_in_progress =
                     !self.policy.delete_unverified && entry.last_modified >= verification_threshold;
-                let FileVerdict::Delete { unverified } = FileVerdict::decide(
-                    is_referenced,
-                    is_verified,
-                    maybe_in_progress,
-                ) else {
+                let FileVerdict::Delete { unverified } =
+                    FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
+                else {
                     continue;
                 };
                 let pinned = self
@@ -346,6 +344,19 @@ impl<'a> CleanupTask<'a> {
                 continue;
             }
             let base_id = *base_id;
+            // A missing group object of an expired manifest on this base means
+            // its index references could not be collected. Keep unknown
+            // directories (the unverified path) unless the caller explicitly
+            // opted into deleting unverified files.
+            let evidence_incomplete = inspection
+                .group_index_evidence_incomplete_bases
+                .contains(&base_id);
+            if evidence_incomplete && !self.policy.delete_unverified {
+                debug!(target: "lance::dataset::cleanup",
+                    base_id,
+                    "Retaining unverified index directories: an expired group object on this base is missing"
+                );
+            }
             let store = self.dataset.object_store(Some(base_id)).await?;
             let root = self.dataset.index_dir_for_base(Some(base_id))?;
             let entries = match store.read_dir(root.clone()).await {
@@ -372,6 +383,9 @@ impl<'a> CleanupTask<'a> {
                 }
                 let verified_index = is_known_index(&base_id, &name);
                 if !verified_index {
+                    if evidence_incomplete && !self.policy.delete_unverified {
+                        continue;
+                    }
                     // Without manifest evidence, require an index-only shape
                     // and the unverified-retention check so preassigned data
                     // file directories and Blob sidecars survive.
@@ -1698,14 +1712,23 @@ impl<'a> CleanupTask<'a> {
             _ => inspection.referenced_files.contains(&file.reference),
         };
         let is_verified = inspection.verified_files.contains(&file.reference);
+        // An expired root group object that is already missing leaves its
+        // `_indices/<uuid>/` directories without evidence. Keep unverified
+        // root index directories for this run unless the caller explicitly
+        // opted into deleting unverified files (A1 fail-safe).
+        let hold_unverified_index = !self.policy.delete_unverified
+            && inspection.group_index_evidence_incomplete_root
+            && !is_verified
+            && matches!(file.reference, FileReference::IndexUuid(_));
         let FileVerdict::Delete { unverified } = FileVerdict::decide(
             is_referenced,
             is_verified,
-            maybe_in_progress
-                && !matches!(
-                    file.reference,
-                    FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
-                ),
+            hold_unverified_index
+                || (maybe_in_progress
+                    && !matches!(
+                        file.reference,
+                        FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
+                    )),
         ) else {
             return Ok(None);
         };

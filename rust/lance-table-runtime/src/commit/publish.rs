@@ -38,6 +38,7 @@ use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 
+use super::artifacts::BaseArtifactPath;
 use crate::blob::thresholds::validate_blob_threshold_metadata;
 use crate::caches::{ColumnManifestKey, DSMetadataCache};
 use crate::frag_reuse::{
@@ -428,6 +429,7 @@ pub async fn write_manifest_file(
         None,
         hooks,
         None,
+        None,
     ))
     .await
 }
@@ -474,6 +476,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         group_manifest_cache,
         hooks,
         None,
+        None,
     ))
     .await
 }
@@ -498,6 +501,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
+    written_group_objects: &mut Vec<BaseArtifactPath>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     Box::pin(publish_manifest(
         object_store,
@@ -516,6 +520,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
         group_manifest_cache,
         hooks,
         durability_barrier,
+        Some(written_group_objects),
     ))
     .await
 }
@@ -961,6 +966,26 @@ fn validate_group_data_placement(
     Ok(())
 }
 
+/// Whether the content-addressed group object at `relative` already exists.
+///
+/// A pre-existing object may be referenced by retained/tagged versions or by a
+/// concurrent publisher, so an attempt that finds it must not claim or reclaim
+/// it. Any existence-check error is treated as "already exists": leaving an
+/// orphan for per-base GC is safer than reclaiming a referenced object.
+async fn group_object_existed(object_store: &ObjectStore, base: &Path, relative: &str) -> bool {
+    let full_path = resolve_column_manifest_path(base, relative);
+    match object_store.exists(&full_path).await {
+        Ok(exists) => exists,
+        Err(error) => {
+            log::warn!(
+                "Failed to check column-group manifest object '{full_path}' before writing it; \
+                 treating it as pre-existing so a failed attempt will not reclaim it: {error}"
+            );
+            true
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_manifest(
     object_store: &ObjectStore,
@@ -983,6 +1008,7 @@ async fn publish_manifest(
     group_manifest_cache: Option<&DSMetadataCache>,
     hooks: CommitHooks<'_>,
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
+    mut written_group_objects: Option<&mut Vec<BaseArtifactPath>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     // Materialize the storage bindings once: group manifests on registered
     // bases must be read and written through the same authorized binding as
@@ -1354,20 +1380,53 @@ async fn publish_manifest(
                         group.group_id
                     ))));
                 }
-                let (written, size) = match definition.base_id {
+                // Record only objects this attempt created. A pre-existing
+                // content-addressed object may be referenced by a retained
+                // version, a tag, or a concurrent publisher, so a failed
+                // attempt must leave it alone. An existence check that errors
+                // is treated as pre-existing for the same reason.
+                let (written, size, created) = match definition.base_id {
                     Some(base_id) => {
                         let (group_store, group_base) = storage
                             .group_base_location(&root.base_paths, base_id)
                             .await
                             .map_err(CommitError::OtherError)?;
-                        write_column_manifest(group_store.as_ref(), &group_base, group)
-                            .await
-                            .map_err(CommitError::OtherError)?
+                        let existed = group_object_existed(
+                            group_store.as_ref(),
+                            &group_base,
+                            path.as_ref(),
+                        )
+                        .await;
+                        let (written, size) =
+                            write_column_manifest(group_store.as_ref(), &group_base, group)
+                                .await
+                                .map_err(CommitError::OtherError)?;
+                        let full_path = resolve_column_manifest_path(&group_base, written.as_ref());
+                        (
+                            written,
+                            size,
+                            (!existed).then(|| BaseArtifactPath::on_base(base_id, full_path)),
+                        )
                     }
-                    None => write_column_manifest(object_store, base_path, group)
-                        .await
-                        .map_err(CommitError::OtherError)?,
+                    None => {
+                        let existed = group_object_existed(object_store, base_path, path.as_ref())
+                            .await;
+                        let (written, size) = write_column_manifest(object_store, base_path, group)
+                            .await
+                            .map_err(CommitError::OtherError)?;
+                        let full_path = resolve_column_manifest_path(base_path, written.as_ref());
+                        (
+                            written,
+                            size,
+                            (!existed).then(|| BaseArtifactPath::root(full_path)),
+                        )
+                    }
                 };
+                if let Some(artifact) = created
+                    && let Some(collector) = written_group_objects.as_deref_mut()
+                {
+                    collector.push(artifact);
+                }
                 if written != path {
                     return Err(CommitError::OtherError(Error::internal(format!(
                         "column-group manifest {} was written to '{written}', but its content \
