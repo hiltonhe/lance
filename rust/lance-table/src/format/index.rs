@@ -1156,6 +1156,41 @@ impl IndexMetadata {
         Cow::Owned(fields)
     }
 
+    /// Resolve the top-level schema fields an index depends on.
+    ///
+    /// The complete dependency set is `fields` ∪ `covering_fields`: writers
+    /// persist a plugin's additional dependencies in `fields`, so the union is
+    /// everything the segment was built from. Column-group membership is
+    /// decided on top-level fields, so every dependency is translated through
+    /// `owners` (see [`crate::format::top_level_owner_map`]) to the top-level
+    /// field that owns it; a nested column belongs to its top-level ancestor.
+    ///
+    /// Returns `(mapped, unmapped)` in declaration order, deduplicated by
+    /// dependency id: `mapped` pairs each dependency with its top-level owner,
+    /// while `unmapped` lists dependency ids that are not schema fields (for
+    /// example a reserved hidden column such as `_rowid`, or a dependency an
+    /// older writer did not persist). An index with an unmapped dependency has
+    /// no complete dependency set and cannot be attributed to a column group.
+    pub fn dependency_owners(
+        owners: &HashMap<i32, i32>,
+        fields: &[i32],
+        covering_fields: &[i32],
+    ) -> (Vec<(i32, i32)>, Vec<i32>) {
+        let mut mapped = Vec::with_capacity(fields.len() + covering_fields.len());
+        let mut unmapped = Vec::new();
+        let mut seen = HashSet::with_capacity(fields.len() + covering_fields.len());
+        for field_id in fields.iter().chain(covering_fields.iter()).copied() {
+            if !seen.insert(field_id) {
+                continue;
+            }
+            match owners.get(&field_id) {
+                Some(top_level) => mapped.push((field_id, *top_level)),
+                None => unmapped.push(field_id),
+            }
+        }
+        (mapped, unmapped)
+    }
+
     /// Check the rules a covering declaration obeys in either layout.
     ///
     /// No carried column may repeat, and a covered index must be keyed on at
@@ -2554,6 +2589,26 @@ mod tests {
 
         assert_eq!(dependency_fields.as_ref(), expected.as_slice());
         assert_eq!(matches!(dependency_fields, Cow::Borrowed(_)), borrows);
+    }
+
+    /// Dependencies resolve to their top-level owner, deduplicate, and report
+    /// ids that are not schema fields (such as a reserved hidden column)
+    /// separately so callers can refuse to attribute the index to a group.
+    #[test]
+    fn test_dependency_owners_resolves_top_level_and_unmapped_fields() {
+        let owners = HashMap::from([(1, 1), (21, 2), (31, 3), (32, 3)]);
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, &[1, 31, 21], &[32, 21]);
+        assert_eq!(mapped, vec![(1, 1), (31, 3), (21, 2), (32, 3)]);
+        assert!(unmapped.is_empty());
+
+        // A reserved hidden column (-3 is `_rowid`) has no top-level owner.
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, &[1, -3], &[]);
+        assert_eq!(mapped, vec![(1, 1)]);
+        assert_eq!(unmapped, vec![-3]);
+
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, &[], &[]);
+        assert!(mapped.is_empty());
+        assert!(unmapped.is_empty());
     }
 
     fn index_metadata_with(fields: Vec<i32>, covering_fields: Vec<i32>) -> IndexMetadata {

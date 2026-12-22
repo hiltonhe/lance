@@ -70,9 +70,11 @@ pub struct AddIndexSegmentParts {
     /// A `Committed` reference names a group visible at the read version and
     /// still live at apply; a `Local` reference names an earlier
     /// [`AddColumnGroup`](super::AddColumnGroup) in the same operation. The
-    /// owner is independent of `base`: a group-owned segment must live on its
-    /// group's data base, while root/global segments may sit on the dataset
-    /// root or a data-only base.
+    /// owner is independent of `base`: a group-owned segment may live on any
+    /// registered `is_dataset_root=false` base (its group's data base, or an
+    /// explicit fast base); a root group's segment may also stay at the
+    /// dataset root. Root/global segments may sit on the dataset root or a
+    /// data-only base.
     pub column_group: Option<Ref>,
     /// When the segment was built, or `None` when the writer did not record
     /// it. Carried rather than derived, because it describes a build that
@@ -247,8 +249,8 @@ impl AddIndexSegment {
         self.validate_group_ownership(state, column_group_id, base_id, &fields, &covering_fields)?;
         let (fields, covering_fields) =
             Self::lower_covering(&self.parts.name, fields, covering_fields)?;
-        let content_digest = self
-            .content_digest(column_group_id, state.is_column_group_layout())?;
+        let content_digest =
+            self.content_digest(column_group_id, state.is_column_group_layout())?;
 
         let metadata = IndexMetadata {
             uuid: self.parts.uuid,
@@ -288,15 +290,24 @@ impl AddIndexSegment {
         state.add_index_segment(metadata)
     }
 
-    /// Check the owner, base and dependency rules of a group-owned segment.
+    /// Check the owner, base and dependency rules of a column-group-owned
+    /// segment.
     ///
-    /// A group-owned segment must name its group's data base (the dataset root
-    /// for a root group; the group's registered `is_dataset_root=false` base
-    /// otherwise), and every field the segment depends on must belong to that
-    /// group: nested fields count through their top-level ancestor. Root/global
-    /// segments keep upstream behavior, except that the column-group layout does
-    /// not write new index files into a dataset-root-layout (`is_dataset_root =
-    /// true`) base.
+    /// Ownership and placement are independent. A group-owned segment may live
+    /// on any registered `is_dataset_root=false` base: the group's own data
+    /// base (a co-located index) or a different false base (an explicit fast
+    /// base), and it need not equal `Definition.base_id`. A non-root group
+    /// requires its segment to name such a base explicitly; a root group may
+    /// keep `base_id=None` (co-located at the dataset root) or use a false
+    /// base. A dataset-root-layout (`is_dataset_root = true`) base is never a
+    /// valid write target on the column-group layout.
+    ///
+    /// Every field the segment depends on must belong to the owning group:
+    /// nested fields count through their top-level ancestor, and a dependency
+    /// that is not a schema field (for example a reserved hidden column)
+    /// cannot be covered by any group. Root/global segments keep upstream
+    /// behavior, except that the column-group layout does not write new index
+    /// files into a true base.
     fn validate_group_ownership(
         &self,
         state: &WorkingManifest,
@@ -328,45 +339,44 @@ impl AddIndexSegment {
                  definitions"
             ))));
         };
-        if base_id != definition.base_id {
-            if self.parts.base.is_none() && definition.base_id.is_some() {
-                return Err(ApplyError::rejected(format!(
-                    "AddIndexSegment for index '{}' names column group {group_id}, which lives \
-                     on {}; a segment of a non-root group must name that base explicitly",
-                    self.parts.name,
-                    describe_base(definition.base_id)
-                )));
-            }
+        // Placement: `resolve_base` already proved an explicit base is
+        // registered, and the true-base guard above rejected a dataset-root
+        // layout base. A non-root group has no root placement, so its segment
+        // must name a base; an explicit fast base may differ from the group's
+        // data base.
+        if base_id.is_none()
+            && let Some(group_base) = definition.base_id
+        {
             return Err(ApplyError::rejected(format!(
-                "AddIndexSegment for index '{}' targets {} but column group {group_id} lives on \
-                 {}; a group-owned index must live on its group's base",
+                "AddIndexSegment for index '{}' names non-root column group {group_id}, which \
+                 lives on {}; a segment of a non-root group must name a registered \
+                 is_dataset_root=false base explicitly (its group's base or an explicit fast \
+                 base)",
                 self.parts.name,
-                describe_base(base_id),
-                describe_base(definition.base_id)
+                describe_base(Some(group_base))
             )));
         }
 
         let owners = top_level_owner_map(&state.schema().fields);
-        let mut checked = HashSet::with_capacity(fields.len() + covering_fields.len());
-        for field_id in fields.iter().chain(covering_fields.iter()).copied() {
-            if !checked.insert(field_id) {
-                continue;
-            }
-            let Some(top_level) = owners.get(&field_id).copied() else {
-                return Err(ApplyError::rejected(format!(
-                    "AddIndexSegment for index '{}' depends on field {field_id}, which is not a \
-                     schema field of the table; column group {group_id} cannot cover it",
-                    self.parts.name
-                )));
-            };
-            if !definition.field_ids.contains(&top_level) {
-                return Err(ApplyError::rejected(format!(
-                    "AddIndexSegment for index '{}' depends on field {field_id} (top-level field \
-                     {top_level}), which is not a member of column group {group_id} (members \
-                     {:?}); a group-owned index may only depend on its group's fields",
-                    self.parts.name, definition.field_ids
-                )));
-            }
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, fields, covering_fields);
+        if let Some(field_id) = unmapped.first().copied() {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' depends on field {field_id}, which is not a \
+                 schema field of the table; column group {group_id} cannot cover it",
+                self.parts.name
+            )));
+        }
+        if let Some((field_id, top_level)) = mapped
+            .iter()
+            .copied()
+            .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' depends on field {field_id} (top-level field \
+                 {top_level}), which is not a member of column group {group_id} (members \
+                 {:?}); a group-owned index may only depend on its group's fields",
+                self.parts.name, definition.field_ids
+            )));
         }
         Ok(())
     }
@@ -2338,15 +2348,20 @@ mod tests {
         assert_eq!(indices[0].content_digest, None);
     }
 
+    /// Placement is independent of ownership: a group-owned segment may live
+    /// on its group's data base or on any other registered false base (an
+    /// explicit fast base). A non-root group has no root placement; a root
+    /// group may keep the root or use a false base.
     #[test]
-    fn test_group_owned_segment_must_live_on_its_group_base() {
+    fn test_group_owned_segment_placement_allows_explicit_fast_bases() {
         let manifest = manifest_with_bases(&[
             (1, "s3://bucket/base1", false),
             (2, "s3://bucket/base2", false),
         ]);
         let files = vec![digest_file("index.idx", 0x31)];
 
-        // A non-root group requires the base to be named explicitly.
+        // A non-root group requires the base to be named explicitly: no root
+        // placement.
         let error = apply_with_indices(
             &manifest,
             vec![
@@ -2365,32 +2380,11 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("non-root group must name that base explicitly"),
+                .contains("non-root group must name a registered is_dataset_root=false base"),
             "{error}"
         );
 
-        // A different base is rejected.
-        let error = apply_with_indices(
-            &manifest,
-            vec![
-                group_on_base(0, vec![FieldRef::Committed(0)], Ref::Committed(1)),
-                Action::AddIndexSegment(owned_segment(
-                    "by_a",
-                    vec![FieldRef::Committed(0)],
-                    Some(Ref::Local(0)),
-                    Some(Ref::Committed(2)),
-                    files.clone(),
-                )),
-            ],
-            Vec::new(),
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("must live on its group's base"),
-            "{error}"
-        );
-
-        // Naming the group's base succeeds.
+        // Naming the group's base succeeds (co-located).
         let (_, indices) = apply_with_indices(
             &manifest,
             vec![
@@ -2409,8 +2403,28 @@ mod tests {
         assert_eq!(indices[0].column_group_id, Some(0));
         assert_eq!(indices[0].base_id, Some(1));
 
-        // A root group cannot place its segment on a data base.
-        let error = apply_with_indices(
+        // A different registered false base is an explicit fast base and is
+        // accepted: ownership and placement are independent.
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                group_on_base(0, vec![FieldRef::Committed(0)], Ref::Committed(1)),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    Some(Ref::Committed(2)),
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, Some(2));
+
+        // A root group may place its segment at the dataset root.
+        let (_, indices) = apply_with_indices(
             &manifest,
             vec![
                 rooted_group(0, vec![FieldRef::Committed(0)]),
@@ -2418,17 +2432,34 @@ mod tests {
                     "by_a",
                     vec![FieldRef::Committed(0)],
                     Some(Ref::Local(0)),
-                    Some(Ref::Committed(1)),
+                    None,
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, None);
+
+        // A root group may also use a registered false base (explicit fast).
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    Some(Ref::Committed(2)),
                     files,
                 )),
             ],
             Vec::new(),
         )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("must live on its group's base"),
-            "{error}"
-        );
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, Some(2));
     }
 
     #[test]

@@ -31,6 +31,7 @@ use crate::{
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
+use lance_index::is_system_index;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
@@ -42,8 +43,8 @@ use lance_index::{
 };
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{
-    IndexFile, IndexMetadata, content_digest_of, digest_index_files, file_digest,
-    list_index_files_with_sizes,
+    ColumnGroupDefinition, IndexFile, IndexMetadata, content_digest_of, digest_index_files,
+    file_digest, list_index_files_with_sizes, top_level_owner_map,
 };
 use lance_table_runtime::commit::BaseArtifactPath;
 use object_store::path::Path;
@@ -932,6 +933,22 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
     }
 }
 
+/// How a build decides the column group that owns the index it creates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum IndexOwnerRequest {
+    /// Infer ownership from the complete dependency set: a build pinned to a
+    /// base is owned by the single group whose members cover it, and a root
+    /// build stays root/global. This is the default and the
+    /// `create_index_on_base` rule.
+    #[default]
+    Auto,
+    /// Explicit root/global ownership, set by `column_group_id(None)`.
+    Global,
+    /// Explicit group ownership, set by `column_group_id(Some(g))` or
+    /// `Dataset::create_group_index`.
+    Group(u32),
+}
+
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
     options: IndexBuildOptions<'a>,
@@ -941,6 +958,8 @@ pub struct CreateIndexBuilder<'a> {
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     /// Target base for index files; metadata gets the same `base_id`.
     index_base: Option<u32>,
+    /// How the owning column group is decided.
+    owner_request: IndexOwnerRequest,
 }
 
 impl<'a> CreateIndexBuilder<'a> {
@@ -957,6 +976,7 @@ impl<'a> CreateIndexBuilder<'a> {
             replace: false,
             transaction_properties: None,
             index_base: None,
+            owner_request: IndexOwnerRequest::Auto,
         }
     }
 
@@ -977,12 +997,37 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
-    /// Store the index files on a registered base and stamp `base_id` into the
-    /// index metadata. The build routes its writers to that base and validates
-    /// that it matches the owning column group's base when the indexed fields
-    /// belong to a group.
+    /// Store the index files on a registered `is_dataset_root=false` base and
+    /// stamp `base_id` into the index metadata. The build routes its writers to
+    /// that base. Ownership is decided separately:
+    /// see [`Self::column_group_id`].
+    ///
+    /// `None` keeps the dataset root. A `true` (`is_dataset_root=true`) base is
+    /// rejected: the column-group layout never writes index files into one.
     pub fn base_id(mut self, base_id: Option<u32>) -> Self {
         self.index_base = base_id;
+        self
+    }
+
+    /// Set the owning column group explicitly.
+    ///
+    /// `Some(g)` requires group `g` to exist, the complete dependency set of
+    /// the built index (key, covering and plugin dependencies; nested fields
+    /// through their top-level ancestor) to belong to `g`, and the placement to
+    /// be legal: a non-root group's index must sit on a registered
+    /// `is_dataset_root=false` base (its group's base or an explicit fast
+    /// base), while a root group may stay at the dataset root or use a false
+    /// base. `None` forces root/global ownership, overriding the automatic
+    /// single-group inference of a base-pinned build.
+    ///
+    /// Not calling this keeps the automatic rule: a build pinned with
+    /// [`Self::base_id`] is owned by the single group covering its complete
+    /// dependency set, and a root build stays root/global.
+    pub fn column_group_id(mut self, group_id: Option<u32>) -> Self {
+        self.owner_request = match group_id {
+            Some(group_id) => IndexOwnerRequest::Group(group_id),
+            None => IndexOwnerRequest::Global,
+        };
         self
     }
 
@@ -1007,24 +1052,7 @@ impl<'a> CreateIndexBuilder<'a> {
                  build with a server-generated UUID or on the dataset root",
             ));
         }
-        if !self.dataset.manifest.base_paths.contains_key(&base_id) {
-            return Err(Error::invalid_input(format!(
-                "index base id {base_id} is not registered on this dataset"
-            )));
-        }
-        let field_ids = self
-            .options
-            .columns
-            .iter()
-            .map(|column| {
-                self.dataset
-                    .schema()
-                    .field(column.as_str())
-                    .map(|field| field.id)
-                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure_index_base_matches_group(self.dataset, &field_ids, base_id)?;
+        ensure_target_index_base(self.dataset, base_id)?;
         if self
             .dataset
             .index_write_target
@@ -1100,6 +1128,57 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
+    /// Validate what can be checked before the build writes any files: the
+    /// requested owner exists, the placement is legal for it, and the requested
+    /// columns belong to the group. Covering and plugin dependencies only become
+    /// known once the segment is built, so [`resolve_index_owner`] checks the
+    /// complete dependency set again before commit.
+    fn validate_owner_request_before_build(&self) -> Result<()> {
+        let IndexOwnerRequest::Group(group_id) = self.owner_request else {
+            return Ok(());
+        };
+        let definition = group_definition_for_index(self.dataset, group_id)?;
+        if !base_conforms_to_group(&definition, self.index_base) {
+            return Err(Error::invalid_input(format!(
+                "index target base is the dataset root, but column group {group_id} has data \
+                 base {}; a group-owned index of a non-root group must be placed on an explicit \
+                 registered is_dataset_root=false base (its group's base or an explicit fast \
+                 base)",
+                describe_index_base(definition.base_id)
+            )));
+        }
+        let owners = top_level_owner_map(&self.dataset.schema().fields);
+        let mut column_fields = Vec::with_capacity(self.options.columns.len());
+        for column in &self.options.columns {
+            let field = self
+                .dataset
+                .schema()
+                .field(column.as_str())
+                .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))?;
+            column_fields.push(field.id);
+        }
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, &column_fields, &[]);
+        if let Some(field_id) = unmapped.first() {
+            return Err(Error::invalid_input(format!(
+                "index column field {field_id} is not a schema field and cannot be covered by \
+                 column group {group_id}"
+            )));
+        }
+        if let Some((field_id, top_level)) = mapped
+            .iter()
+            .copied()
+            .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+        {
+            return Err(Error::invalid_input(format!(
+                "index column field {field_id} (top-level field {top_level}) is not a member of \
+                 column group {group_id} (members {:?}); an index explicitly owned by a group \
+                 may only depend on that group's fields",
+                definition.field_ids
+            )));
+        }
+        Ok(())
+    }
+
     /// Build an index without committing it. A successful result transfers its
     /// files to the caller. On a returned build error, Lance makes a best-effort
     /// attempt to remove directories whose UUIDs it generated for this call.
@@ -1114,6 +1193,7 @@ impl<'a> CreateIndexBuilder<'a> {
                  directly, or keep the table in the legacy layout.",
             ));
         }
+        self.validate_owner_request_before_build()?;
         let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
@@ -1233,11 +1313,17 @@ impl<'a> CreateIndexBuilder<'a> {
                 // segment's content identity before it is published.
                 index_metadata.content_digest = Some(content_digest_of(files)?);
             }
-            // Ownership is explicit: a build pinned to a base belongs to the
-            // single group whose members cover its columns. A root build keeps
-            // `None` (root/global) even when its columns belong to a group.
-            index_metadata.column_group_id =
-                owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
+            // Ownership is explicit and independent of placement: an explicit
+            // owner request is checked against the complete dependency set, an
+            // unowned base-pinned build belongs to the single group covering
+            // it, and a root build stays `None` (root/global) even when its
+            // columns belong to a group.
+            index_metadata.column_group_id = resolve_index_owner(
+                &*self.dataset,
+                &index_metadata,
+                self.owner_request,
+                self.index_base,
+            )?;
             // A generic scalar request only resolves to an implementation here.
             ensure_index_allowed_with_frag_reuse(
                 &self.dataset.manifest,
@@ -1252,6 +1338,7 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
         self.dataset.ensure_published()?;
+        self.validate_owner_request_before_build()?;
         let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
@@ -1508,8 +1595,12 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
             for index in &mut new_indices {
                 index.base_id = self.index_base;
-                index.column_group_id =
-                    owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
+                index.column_group_id = resolve_index_owner(
+                    &*self.dataset,
+                    index,
+                    self.owner_request,
+                    self.index_base,
+                )?;
             }
 
             // Collect all same-name indices for removal when replace is set
@@ -1610,7 +1701,7 @@ impl<'a> CreateIndexBuilder<'a> {
         for index in &mut new_indices {
             index.base_id = self.index_base;
             index.column_group_id =
-                owner_for_base_build(self.dataset, &self.options.columns, self.index_base)?;
+                resolve_index_owner(&*self.dataset, index, self.owner_request, self.index_base)?;
         }
         let built_indices = new_indices.clone();
 
@@ -1825,73 +1916,169 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
     }
 }
 
-/// Resolve the explicit column-group owner of an index pinned to `base_id`.
-///
-/// Placement alone never creates ownership: only an index explicitly pinned to
-/// a base (`create_index_on_base` or `CreateIndexBuilder::base_id`) whose
-/// requested columns all belong to exactly one column group is owned by that
-/// group. A root build (`base_id == None`) stays root/global even when its
-/// columns belong to a root group, and a set that spans groups or includes an
-/// ungrouped field stays root/global.
-fn owner_for_base_build(
-    dataset: &Dataset,
-    columns: &[String],
-    base_id: Option<u32>,
-) -> Result<Option<u32>> {
-    if base_id.is_none() {
-        return Ok(None);
+/// Describe an index placement base for diagnostics.
+fn describe_index_base(base_id: Option<u32>) -> String {
+    match base_id {
+        None => "the dataset root".to_string(),
+        Some(base_id) => format!("base {base_id}"),
     }
-    let mut field_ids = Vec::with_capacity(columns.len());
-    for column in columns {
-        let Some(field) = dataset.schema().field(column.as_str()) else {
-            return Ok(None);
-        };
-        field_ids.push(field.id);
-    }
-    if field_ids.is_empty() {
-        return Ok(None);
-    }
-    for definition in dataset.manifest.effective_column_groups()? {
-        if field_ids
-            .iter()
-            .all(|field| definition.field_ids.contains(field))
-        {
-            return Ok(Some(definition.group_id));
-        }
-    }
-    Ok(None)
 }
 
-fn ensure_index_base_matches_group(
-    dataset: &Dataset,
-    field_ids: &[i32],
-    target_base: u32,
-) -> Result<()> {
-    dataset.ensure_writable_group_base(target_base)?;
-    // Group membership and base come from the authoritative definitions; the
-    // references are pointers only. TODO(column-group B): WP6 replaces this
-    // field-subset inference with the explicit `column_group_id` owner on the
-    // index metadata.
-    for definition in dataset.manifest.effective_column_groups()? {
-        if field_ids
-            .iter()
-            .all(|field| definition.field_ids.contains(field))
-        {
-            if let Some(group_base) = definition.base_id
-                && group_base != target_base
-            {
-                return Err(Error::invalid_input(format!(
-                    "index target base {target_base} does not match column group {} base {group_base};                      a group-owned index must live on the group's base",
-                    definition.group_id
-                )));
-            }
-            if let Some(group_base) = definition.base_id {
-                dataset.ensure_writable_group_base(group_base)?;
-            }
-            return Ok(());
-        }
+/// Require the column-group layout before an operation names a group owner.
+fn ensure_column_group_layout(dataset: &Dataset, operation: &str) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Err(Error::invalid_input(format!(
+            "{operation} requires the column-group layout, but this dataset has no column \
+             groups; keep the table in the legacy layout or create column groups first"
+        )));
     }
     Ok(())
+}
+
+/// Look up the column-group definition that owns an explicitly requested index.
+fn group_definition_for_index(dataset: &Dataset, group_id: u32) -> Result<ColumnGroupDefinition> {
+    ensure_column_group_layout(dataset, "creating a group-owned index")?;
+    dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
+        Error::invalid_input(format!(
+            "column group {group_id} does not exist on this dataset; cannot create an index \
+             owned by it"
+        ))
+    })
+}
+
+/// Whether `base_id` is a legal placement for an index owned by `definition`.
+///
+/// Ownership and placement are independent: a group-owned index may sit on any
+/// registered `is_dataset_root=false` base (its group's data base, or an
+/// explicit fast base), which the target-base checks have already validated. A
+/// root group may also keep the index at the dataset root. A non-root group has
+/// no root placement: its index must name a false base explicitly.
+fn base_conforms_to_group(definition: &ColumnGroupDefinition, base_id: Option<u32>) -> bool {
+    definition.base_id.is_none() || base_id.is_some()
+}
+
+/// Resolve the owning column group of a freshly built index segment and
+/// validate it against the complete dependency set and placement rules.
+///
+/// The dependency set is `fields` ∪ `covering_fields`, with nested fields
+/// mapped to their top-level ancestor and plugin dependencies persisted in
+/// `fields` by the builders.
+///
+/// * `Global` forces root/global ownership.
+/// * `Group(g)` requires group `g` to exist, its members to cover the complete
+///   dependency set, and the placement to be legal.
+/// * `Auto` is the base-pinned inference: a build pinned to a base is owned by
+///   the single group whose members cover its complete dependency set
+///   (including a root group); a set spanning groups, containing an ungrouped
+///   or unresolved dependency, or a root build stays root/global.
+fn resolve_index_owner(
+    dataset: &Dataset,
+    metadata: &IndexMetadata,
+    request: IndexOwnerRequest,
+    base_id: Option<u32>,
+) -> Result<Option<u32>> {
+    if is_system_index(metadata) {
+        if let IndexOwnerRequest::Group(group_id) = request {
+            return Err(Error::invalid_input(format!(
+                "system index '{}' cannot be owned by column group {group_id}; system indices \
+                 stay root/global",
+                metadata.name
+            )));
+        }
+        return Ok(None);
+    }
+    if !dataset.manifest.has_column_groups() {
+        return match request {
+            IndexOwnerRequest::Group(group_id) => Err(Error::invalid_input(format!(
+                "cannot create an index owned by column group {group_id}: this dataset has no \
+                 column groups (legacy layout)"
+            ))),
+            IndexOwnerRequest::Auto | IndexOwnerRequest::Global => Ok(None),
+        };
+    }
+
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    let (mapped, unmapped) =
+        IndexMetadata::dependency_owners(&owners, &metadata.fields, &metadata.covering_fields);
+
+    match request {
+        IndexOwnerRequest::Global => Ok(None),
+        IndexOwnerRequest::Group(group_id) => {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.group_id == group_id)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "column group {group_id} does not exist on this dataset; cannot create \
+                         an index owned by it"
+                    ))
+                })?;
+            if let Some(field_id) = unmapped.first() {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' depends on field {field_id}, which is not a schema field (for \
+                     example a reserved hidden column); column group {group_id} cannot own an \
+                     index with an unresolved dependency",
+                    metadata.name
+                )));
+            }
+            if mapped.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' declares no field dependencies; column group {group_id} cannot \
+                     own an index that covers no field",
+                    metadata.name
+                )));
+            }
+            if let Some((field_id, top_level)) = mapped
+                .iter()
+                .copied()
+                .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+            {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' depends on field {field_id} (top-level field {top_level}), which \
+                     is not a member of column group {group_id} (members {:?}); an index \
+                     explicitly owned by a group may only depend on that group's fields",
+                    metadata.name, definition.field_ids
+                )));
+            }
+            if !base_conforms_to_group(definition, base_id) {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' cannot be owned by column group {group_id} at {}: the group's \
+                     data base is {}, and a non-root group's index must stay on a registered \
+                     is_dataset_root=false base (its group's base or an explicit fast base)",
+                    metadata.name,
+                    describe_index_base(base_id),
+                    describe_index_base(definition.base_id)
+                )));
+            }
+            Ok(Some(group_id))
+        }
+        IndexOwnerRequest::Auto => {
+            // A root build is root/global by default even when its fields
+            // belong to a root group; only a base-pinned build infers a group.
+            if base_id.is_none() || mapped.is_empty() || !unmapped.is_empty() {
+                return Ok(None);
+            }
+            let mut top_levels: Vec<i32> = Vec::with_capacity(mapped.len());
+            for (_, top_level) in mapped {
+                if !top_levels.contains(&top_level) {
+                    top_levels.push(top_level);
+                }
+            }
+            let mut matched = definitions.iter().filter(|definition| {
+                top_levels
+                    .iter()
+                    .all(|top_level| definition.field_ids.contains(top_level))
+            });
+            let Some(definition) = matched.next() else {
+                return Ok(None);
+            };
+            if matched.next().is_some() || !base_conforms_to_group(definition, base_id) {
+                return Ok(None);
+            }
+            Ok(Some(definition.group_id))
+        }
+    }
 }
 
 /// Validate a base that index files are relocated onto: it must be registered
@@ -1951,12 +2138,13 @@ async fn relocate_index_files(
         match stream.next().await {
             None => break,
             Some(Ok(meta)) => {
-                let relative = relative_object_path(target_dir, &meta.location).ok_or_else(|| {
-                    Error::internal(format!(
-                        "list of relocation target '{}' returned '{}' outside the directory",
-                        target_dir, meta.location
-                    ))
-                })?;
+                let relative =
+                    relative_object_path(target_dir, &meta.location).ok_or_else(|| {
+                        Error::internal(format!(
+                            "list of relocation target '{}' returned '{}' outside the directory",
+                            target_dir, meta.location
+                        ))
+                    })?;
                 if !expected.contains_key(relative.as_str()) {
                     return Err(Error::invalid_input(format!(
                         "relocation target directory '{}' for index '{}' (segment {}) already \
@@ -1974,13 +2162,16 @@ async fn relocate_index_files(
 
     for file in &files {
         let source_path = source_dir.clone().join(file.path.as_str());
-        let bytes = source_store.read_one_all(&source_path).await.map_err(|error| {
-            Error::io(format!(
-                "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
+        let bytes = source_store
+            .read_one_all(&source_path)
+            .await
+            .map_err(|error| {
+                Error::io(format!(
+                    "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
                  {error}",
-                source_path, index.name, index.uuid
-            ))
-        })?;
+                    source_path, index.name, index.uuid
+                ))
+            })?;
         let requested_digest = file
             .digest
             .as_deref()
@@ -2056,10 +2247,18 @@ async fn relocate_index_files(
 impl Dataset {
     /// Build an index directly on a registered base.
     ///
-    /// All index formats route their writers to the target base. When the
-    /// indexed fields belong to a co-located column group, the index metadata
-    /// is owned by that group's manifest; otherwise it remains a root/global
-    /// index with `IndexMetadata::base_id` set.
+    /// All index formats route their writers to the target base. Ownership is
+    /// explicit and independent of placement: by default the complete
+    /// dependency set decides it — an index whose key, covering and plugin
+    /// dependencies all belong to one column group (including a root group) is
+    /// owned by that group, while a set spanning groups or containing an
+    /// ungrouped or unresolved dependency stays root/global. Use
+    /// [`Self::create_group_index`] or [`CreateIndexBuilder::column_group_id`]
+    /// to require an owner; a group-owned index may be placed on any registered
+    /// `is_dataset_root=false` base, not only its group's data base (an
+    /// explicit fast base).
+    ///
+    /// A `true` (`is_dataset_root=true`) base is rejected.
     pub async fn create_index_on_base(
         &mut self,
         columns: &[&str],
@@ -2069,17 +2268,8 @@ impl Dataset {
         replace: bool,
         target_base: u32,
     ) -> Result<IndexMetadata> {
+        ensure_target_index_base(self, target_base)?;
         let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
-        let field_ids: Vec<i32> = columns
-            .iter()
-            .map(|column| {
-                self.schema()
-                    .field(column)
-                    .map(|field| field.id)
-                    .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure_index_base_matches_group(self, &field_ids, target_base)?;
         // Route all index writers through the target base. Scalar builds have
         // used this path directly; vector builds use the same LanceIndexStore
         // and no longer need a build-at-root-then-copy fallback.
@@ -2097,24 +2287,92 @@ impl Dataset {
         result
     }
 
+    /// Create an index explicitly owned by one column group.
+    ///
+    /// `group_id` names the owning group. The complete dependency set of the
+    /// built index — key, covering and plugin dependencies, with nested fields
+    /// counted through their top-level ancestor — must belong to that group, or
+    /// the build is rejected. `base` selects the placement: `None` uses the
+    /// group's data base (the dataset root for a root group), while
+    /// `Some(base_id)` places the index on that registered
+    /// `is_dataset_root=false` base. A non-root group's index may sit on its
+    /// data base (co-located) or on another false base (an explicit fast base);
+    /// a root group's index may use the root or a false base. A `true`
+    /// (`is_dataset_root=true`) base is rejected.
+    pub async fn create_group_index(
+        &mut self,
+        group_id: u32,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        replace: bool,
+        base: Option<u32>,
+    ) -> Result<IndexMetadata> {
+        let definition = group_definition_for_index(self, group_id)?;
+        let target_base = base.or(definition.base_id);
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
+        let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        CreateIndexBuilder::new(self, columns, index_type, params)
+            .name(index_name)
+            .replace(replace)
+            .base_id(target_base)
+            .column_group_id(Some(group_id))
+            .execute()
+            .await
+    }
+
     /// Copy an existing index's files to a registered base and update
     /// `IndexMetadata::base_id`. The old files stay for old versions and GC.
+    ///
+    /// Ownership is preserved: a root/global index stays root/global and a
+    /// group-owned index stays owned by its group. A group-owned index may move
+    /// between its group's data base and an explicit fast base, or between two
+    /// false bases; ownership never follows field membership. On the
+    /// column-group layout the move is a same-UUID, same-`content_digest`
+    /// relocation (digest-less legacy/imported segments fail closed). A `true`
+    /// (`is_dataset_root=true`) base is never a valid target.
     pub async fn move_index_to_base(&mut self, name: &str, target_base: u32) -> Result<()> {
         let names = [name.to_string()];
         self.move_indices_to_base(&names, target_base).await
     }
 
+    /// Copy an existing index's files to the dataset root and update
+    /// `IndexMetadata::base_id`.
+    ///
+    /// The root counterpart of [`Self::move_index_to_base`]: a root/global
+    /// index or a root group's co-located index may return to the root, while a
+    /// non-root group's index cannot live there and the move is rejected.
+    /// Ownership, UUID and `content_digest` are preserved.
+    pub async fn move_index_to_root(&mut self, name: &str) -> Result<()> {
+        let names = [name.to_string()];
+        self.move_indices_to_target(&names, None).await
+    }
+
     /// Copy the files of one or more logical indices to `target_base` and
     /// replace their metadata in a single commit.
     ///
-    /// This is the bulk form of [`Self::move_index_to_base`], used when a
-    /// column group and all of its co-located indices move together.
+    /// This is the bulk form of [`Self::move_index_to_base`].
     pub(crate) async fn move_indices_to_base(
         &mut self,
         names: &[String],
         target_base: u32,
     ) -> Result<()> {
-        ensure_target_index_base(self, target_base)?;
+        self.move_indices_to_target(names, Some(target_base)).await
+    }
+
+    /// Relocate the files of one or more logical indices to `target_base`
+    /// (`None` is the dataset root), preserving ownership, UUID and digests.
+    async fn move_indices_to_target(
+        &mut self,
+        names: &[String],
+        target_base: Option<u32>,
+    ) -> Result<()> {
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
         let mut indices = Vec::new();
         let mut seen = HashSet::new();
         for name in names {
@@ -2133,20 +2391,51 @@ impl Dataset {
         if indices.is_empty() {
             return Ok(());
         }
-        let field_ids: Vec<i32> = indices
-            .iter()
-            .flat_map(|index| index.fields.iter().copied())
-            .collect();
-        // TODO(column-group B / WP6-C4): replace the field-subset base inference
-        // with the explicit owner rule from design §10.2 (a group-owned index
-        // may move between co-located and explicit fast placement; ownership
-        // never follows field membership). Until that lands, the existing
-        // group-base guard keeps placement rules consistent with create for the
-        // explicit `move_index_to_base` API. Q4 relocation does not come through
-        // this guard; it selects segments by explicit owner and source base in
-        // `relocate_colocated_group_indices`.
-        ensure_index_base_matches_group(self, &field_ids, target_base)?;
-        self.relocate_indices_to_base(indices, target_base).await?;
+        self.ensure_move_target_allowed(&indices, target_base)?;
+        self.relocate_indices_to_target(indices, target_base)
+            .await?;
+        Ok(())
+    }
+
+    /// Check that every segment that would move may legally live on
+    /// `target_base`.
+    ///
+    /// A registered false base accepts any owner: root/global and group-owned
+    /// indices alike (the latter as an explicit fast base). The dataset root
+    /// accepts root/global and root-group indices; a non-root group's index has
+    /// no root placement, so moving it there is rejected. Segments already at
+    /// the target are no-ops and skip the check.
+    fn ensure_move_target_allowed(
+        &self,
+        indices: &[IndexMetadata],
+        target_base: Option<u32>,
+    ) -> Result<()> {
+        if target_base.is_some() {
+            return Ok(());
+        }
+        for index in indices.iter().filter(|index| index.base_id.is_some()) {
+            let Some(group_id) = index.column_group_id else {
+                continue;
+            };
+            let Some(definition) = self.manifest.group_by_id(group_id)? else {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' (segment {}) is owned by column group {group_id}, which has no \
+                     column-group definition; cannot move it to the dataset root",
+                    index.name, index.uuid
+                )));
+            };
+            if definition.base_id.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "cannot move index '{}' (segment {}) to the dataset root: it is owned by \
+                     non-root column group {group_id}, whose data base is {}; a non-root group's \
+                     index must stay on a registered is_dataset_root=false base (its group's \
+                     base or an explicit fast base)",
+                    index.name,
+                    index.uuid,
+                    describe_index_base(definition.base_id)
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -2185,33 +2474,36 @@ impl Dataset {
         if selected.is_empty() {
             return Ok(());
         }
-        self.relocate_indices_to_base(selected, target_base).await?;
+        self.relocate_indices_to_target(selected, Some(target_base))
+            .await?;
         Ok(())
     }
 
-    /// Relocate committed index segments onto `target_base` in one legacy
-    /// `CreateIndex` replacement commit.
+    /// Relocate committed index segments onto `target_base` (`None` is the
+    /// dataset root) in one legacy `CreateIndex` replacement commit.
     ///
     /// On the column-group layout this uses the same-UUID/same-digest
     /// relocation protocol (digest-less legacy/imported segments fail closed);
     /// the legacy layout keeps its plain file copy. Returns whether any segment
     /// moved: a list already on the target base commits nothing.
-    async fn relocate_indices_to_base(
+    async fn relocate_indices_to_target(
         &mut self,
         indices: Vec<IndexMetadata>,
-        target_base: u32,
+        target_base: Option<u32>,
     ) -> Result<bool> {
-        ensure_target_index_base(self, target_base)?;
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
         if indices.is_empty() {
             return Ok(false);
         }
         let column_group_layout = self.manifest.has_column_groups();
-        let target_root = self.index_dir_for_base(Some(target_base))?;
-        let target_store = self.object_store(Some(target_base)).await?;
+        let target_root = self.index_dir_for_base(target_base)?;
+        let target_store = self.object_store(target_base).await?;
         let mut updated = Vec::with_capacity(indices.len());
         let mut changed = false;
         for index in &indices {
-            if index.base_id == Some(target_base) {
+            if index.base_id == target_base {
                 updated.push(index.clone());
                 continue;
             }
@@ -2243,7 +2535,7 @@ impl Dataset {
                 files
             };
             let mut moved = index.clone();
-            moved.base_id = Some(target_base);
+            moved.base_id = target_base;
             moved.files = Some(files);
             updated.push(moved);
             changed = true;
@@ -2270,6 +2562,7 @@ mod tests {
     mod staged_publication;
     mod staged_tagged;
     mod standalone_segment;
+    mod wp6_owner;
 
     use super::*;
     use crate::dataset::{

@@ -2652,12 +2652,19 @@ async fn group_and_global_indices_coexist() {
     assert_eq!(names, vec!["tl_red_idx"]);
 }
 
+/// Ownership and placement are independent: a group-owned index may live on a
+/// false base other than its group's data base (an explicit fast base), and a
+/// root/global index may move between the dataset root and any registered
+/// false base. Ownership, UUID and content digest survive relocation; true and
+/// unregistered bases, a non-root group's return to the root, and an explicit
+/// owner that does not cover the index's fields are all refused.
 #[tokio::test]
-async fn index_base_must_match_group_base() {
+async fn index_base_may_differ_from_group_base_on_false_bases() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let base1 = tempfile::tempdir().unwrap();
     let base2 = tempfile::tempdir().unwrap();
+    let true_base = tempfile::tempdir().unwrap();
     let (schema, batches) = bench_batches(100, 2);
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     let mut dataset = Dataset::write(
@@ -2678,6 +2685,12 @@ async fn index_base_must_match_group_base() {
                     format!("file://{}", base2.path().display()),
                     Some("idx-b".into()),
                     false,
+                ),
+                BasePath::new(
+                    3,
+                    format!("file://{}", true_base.path().display()),
+                    Some("other-root".into()),
+                    true,
                 ),
             ]),
             skip_auto_cleanup: true,
@@ -2703,8 +2716,16 @@ async fn index_base_must_match_group_base() {
         )
         .await
         .unwrap();
+    let (traffic_group, _) = group_for_field(&dataset, "tl_red");
+    assert_eq!(traffic_group.base_id, Some(1));
+    // A root group (no data base) for the root-return case and as a wrong owner.
+    let (root_group, _) = group_for_field(&dataset, "col_1");
+    assert_eq!(root_group.base_id, None);
+    assert_ne!(root_group.group_id, traffic_group.group_id);
 
-    let error = dataset
+    // 1) Explicit fast base: the group's data base is 1, the index lives on 2
+    //    and stays owned by the group.
+    let fast = dataset
         .create_index_on_base(
             &["tl_red"],
             IndexType::BTree,
@@ -2714,26 +2735,199 @@ async fn index_base_must_match_group_base() {
             2,
         )
         .await
-        .err()
-        .expect("index files must not be placed on a different base");
-    assert!(error.to_string().contains("does not match"), "{error}");
+        .unwrap();
+    assert_eq!(fast.column_group_id, Some(traffic_group.group_id));
+    assert_eq!(fast.base_id, Some(2));
+    let fast_uuid = fast.uuid;
+    let fast_digest = fast
+        .content_digest
+        .clone()
+        .expect("a new B segment records a digest");
+    assert!(
+        base2.path().join(fast_uuid.to_string()).is_dir(),
+        "the explicit fast base must hold the index files"
+    );
+    assert!(
+        !base1.path().join(fast_uuid.to_string()).exists(),
+        "the fast placement must not also materialize the files on the group's data base"
+    );
 
-    dataset
+    let reopened = open_oss_authorized(uri).await.unwrap();
+    let (definition, _) = group_for_field(&reopened, "tl_red");
+    assert_eq!(definition.base_id, Some(1));
+    let group = read_group_object(&reopened, definition.group_id).await;
+    let recorded = group
+        .indices
+        .iter()
+        .find(|index| index.name == "tl_red_idx")
+        .expect("the group object records the fast-base index");
+    assert_eq!(recorded.column_group_id, Some(definition.group_id));
+    assert_eq!(recorded.base_id, Some(2));
+    assert_eq!(recorded.uuid, fast_uuid);
+    assert_eq!(recorded.content_digest, Some(fast_digest.clone()));
+    let root_indices = read_manifest_indexes(
+        reopened.table_state.object_store.as_ref(),
+        reopened.manifest_location(),
+        reopened.manifest(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        root_indices.iter().all(|index| index.name != "tl_red_idx"),
+        "a group-owned index must not be duplicated into the root index section"
+    );
+    assert!(filtered_rows(&reopened, "tl_red = 0").await > 0);
+
+    // 2) Relocation keeps the owner, UUID and content identity: move the
+    //    group-owned index back to its co-located base and out again.
+    let mut moved = open_oss_authorized(uri).await.unwrap();
+    moved.move_index_to_base("tl_red_idx", 1).await.unwrap();
+    let colocated = moved.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(colocated.len(), 1);
+    assert_eq!(colocated[0].column_group_id, Some(definition.group_id));
+    assert_eq!(colocated[0].base_id, Some(1));
+    assert_eq!(colocated[0].uuid, fast_uuid);
+    assert_eq!(colocated[0].content_digest, Some(fast_digest.clone()));
+    moved.move_index_to_base("tl_red_idx", 2).await.unwrap();
+    let fast_again = moved.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(fast_again[0].column_group_id, Some(definition.group_id));
+    assert_eq!(fast_again[0].base_id, Some(2));
+    assert_eq!(fast_again[0].uuid, fast_uuid);
+    assert_eq!(fast_again[0].content_digest, Some(fast_digest));
+    assert!(
+        base_index_dir_entries(&moved, 2)
+            .await
+            .contains(&fast_uuid.to_string()),
+        "the explicit fast base must still hold the relocated index directory"
+    );
+
+    // 3) A root/global index keeps owner `None` when moved to a false base and
+    //    back to the dataset root.
+    let global = moved
         .create_index(
             &["tl_red"],
             IndexType::BTree,
-            Some("tl_red_idx".to_string()),
+            Some("tl_red_global".to_string()),
             &ScalarIndexParams::default(),
             true,
         )
         .await
         .unwrap();
-    let error = dataset
-        .move_index_to_base("tl_red_idx", 2)
+    assert_eq!(global.column_group_id, None);
+    assert_eq!(global.base_id, None);
+    let global_uuid = global.uuid;
+    let global_digest = global.content_digest.clone().expect("digest");
+    moved.move_index_to_base("tl_red_global", 2).await.unwrap();
+    let global_on_base = moved.load_indices_by_name("tl_red_global").await.unwrap();
+    assert_eq!(global_on_base[0].column_group_id, None);
+    assert_eq!(global_on_base[0].base_id, Some(2));
+    assert_eq!(global_on_base[0].uuid, global_uuid);
+    assert_eq!(
+        global_on_base[0].content_digest,
+        Some(global_digest.clone())
+    );
+    moved.move_index_to_root("tl_red_global").await.unwrap();
+    let global_at_root = moved.load_indices_by_name("tl_red_global").await.unwrap();
+    assert_eq!(global_at_root[0].column_group_id, None);
+    assert_eq!(global_at_root[0].base_id, None);
+    assert_eq!(global_at_root[0].uuid, global_uuid);
+    assert_eq!(global_at_root[0].content_digest, Some(global_digest));
+
+    // 4) A root group may place its index on a false base and return it to the
+    //    dataset root while keeping its owner.
+    let root_owned = moved
+        .create_index_on_base(
+            &["col_1"],
+            IndexType::BTree,
+            Some("col_1_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            2,
+        )
         .await
-        .err()
-        .expect("moving a group-owned index to another base must fail");
-    assert!(error.to_string().contains("does not match"), "{error}");
+        .unwrap();
+    assert_eq!(root_owned.column_group_id, Some(root_group.group_id));
+    assert_eq!(root_owned.base_id, Some(2));
+    let root_uuid = root_owned.uuid;
+    let root_digest = root_owned.content_digest.clone().expect("digest");
+    moved.move_index_to_root("col_1_idx").await.unwrap();
+    let root_at_root = moved.load_indices_by_name("col_1_idx").await.unwrap();
+    assert_eq!(root_at_root[0].column_group_id, Some(root_group.group_id));
+    assert_eq!(root_at_root[0].base_id, None);
+    assert_eq!(root_at_root[0].uuid, root_uuid);
+    assert_eq!(root_at_root[0].content_digest, Some(root_digest));
+
+    // 5) Negatives: a non-root group's index cannot return to the root, true
+    //    and unregistered bases are refused, and an explicit owner that does
+    //    not cover the index's fields is rejected without committing.
+    let version_before = moved.version_id();
+    let error = moved.move_index_to_root("tl_red_idx").await.unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("non-root column group"),
+        "{error}"
+    );
+    let error = moved.move_index_to_base("tl_red_idx", 3).await.unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("is_dataset_root=true"),
+        "{error}"
+    );
+    let error = moved
+        .create_index_on_base(
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_true".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            3,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("is_dataset_root=true"),
+        "{error}"
+    );
+    let error = moved
+        .move_index_to_base("tl_red_idx", 99)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("not registered"), "{error}");
+    let error = moved
+        .create_group_index(
+            root_group.group_id,
+            &["tl_red"],
+            IndexType::BTree,
+            Some("tl_red_wrong_owner".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("is not a member of column group"),
+        "{error}"
+    );
+    assert_eq!(
+        moved.version_id(),
+        version_before,
+        "rejected moves and owner requests must not commit"
+    );
+    assert!(
+        std::fs::read_dir(true_base.path())
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "a true base must never receive index files"
+    );
+    let stayed = moved.load_indices_by_name("tl_red_idx").await.unwrap();
+    assert_eq!(stayed[0].column_group_id, Some(traffic_group.group_id));
+    assert_eq!(stayed[0].base_id, Some(2));
 }
 
 #[tokio::test]
