@@ -1841,6 +1841,19 @@ fn ensure_index_base_matches_group(
     Ok(())
 }
 
+/// Validate a base that index files are relocated onto: it must be registered
+/// in the read version and be a data-only (or dataset-root) base that does not
+/// point at another dataset's root. A same-operation `AddBase` is not accepted
+/// because relocation updates the committed index metadata in place.
+fn ensure_target_index_base(dataset: &Dataset, target_base: u32) -> Result<()> {
+    if !dataset.manifest.base_paths.contains_key(&target_base) {
+        return Err(Error::invalid_input(format!(
+            "index base id {target_base} is not registered on this dataset"
+        )));
+    }
+    dataset.ensure_writable_group_base(target_base)
+}
+
 /// The object key of `location` relative to the index directory `dir`.
 fn relative_object_path(dir: &Path, location: &Path) -> Option<String> {
     let dir = dir.as_ref().trim_end_matches('/');
@@ -2048,12 +2061,7 @@ impl Dataset {
         names: &[String],
         target_base: u32,
     ) -> Result<()> {
-        if !self.manifest.base_paths.contains_key(&target_base) {
-            return Err(Error::invalid_input(format!(
-                "index base id {target_base} is not registered on this dataset"
-            )));
-        }
-        self.ensure_writable_group_base(target_base)?;
+        ensure_target_index_base(self, target_base)?;
         let mut indices = Vec::new();
         let mut seen = HashSet::new();
         for name in names {
@@ -2076,13 +2084,75 @@ impl Dataset {
             .iter()
             .flat_map(|index| index.fields.iter().copied())
             .collect();
-        let column_group_layout = self.manifest.has_column_groups();
         // TODO(column-group B / WP6-C4): replace the field-subset base inference
         // with the explicit owner rule from design §10.2 (a group-owned index
         // may move between co-located and explicit fast placement; ownership
         // never follows field membership). Until that lands, the existing
-        // group-base guard keeps placement rules consistent with create.
+        // group-base guard keeps placement rules consistent with create for the
+        // explicit `move_index_to_base` API. Q4 relocation does not come through
+        // this guard; it selects segments by explicit owner and source base in
+        // `relocate_colocated_group_indices`.
         ensure_index_base_matches_group(self, &field_ids, target_base)?;
+        self.relocate_indices_to_base(indices, target_base).await?;
+        Ok(())
+    }
+
+    /// Q4's second commit: relocate every index segment whose explicit owner is
+    /// `group_id` and whose files still live on `source_base` onto
+    /// `target_base`, as one legacy `CreateIndex` replacement commit.
+    ///
+    /// Only explicit ownership selects segments. Root/global indices
+    /// (`column_group_id == None`) are never moved, and a group-owned index on
+    /// an explicit fast base (`base_id != source_base`) is left where it is.
+    /// Segments already on the target base are a no-op, so retrying a move
+    /// after the data commit (or after both commits) converges instead of
+    /// allocating a new version. UUID, owner, file list and `content_digest`
+    /// are preserved; only `base_id` and the files' location change, which is
+    /// the column-group layout's same-UUID/same-digest relocation rule.
+    pub(crate) async fn relocate_colocated_group_indices(
+        &mut self,
+        group_id: u32,
+        source_base: Option<u32>,
+        target_base: u32,
+    ) -> Result<()> {
+        ensure_target_index_base(self, target_base)?;
+        if source_base == Some(target_base) {
+            return Ok(());
+        }
+        let indices = load_all_indices(self).await?;
+        let selected: Vec<IndexMetadata> = indices
+            .iter()
+            .filter(|index| {
+                index.column_group_id == Some(group_id)
+                    && index.base_id == source_base
+                    && index.base_id != Some(target_base)
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        self.relocate_indices_to_base(selected, target_base).await?;
+        Ok(())
+    }
+
+    /// Relocate committed index segments onto `target_base` in one legacy
+    /// `CreateIndex` replacement commit.
+    ///
+    /// On the column-group layout this uses the same-UUID/same-digest
+    /// relocation protocol (digest-less legacy/imported segments fail closed);
+    /// the legacy layout keeps its plain file copy. Returns whether any segment
+    /// moved: a list already on the target base commits nothing.
+    async fn relocate_indices_to_base(
+        &mut self,
+        indices: Vec<IndexMetadata>,
+        target_base: u32,
+    ) -> Result<bool> {
+        ensure_target_index_base(self, target_base)?;
+        if indices.is_empty() {
+            return Ok(false);
+        }
+        let column_group_layout = self.manifest.has_column_groups();
         let target_root = self.index_dir_for_base(Some(target_base))?;
         let target_store = self.object_store(Some(target_base)).await?;
         let mut updated = Vec::with_capacity(indices.len());
@@ -2126,7 +2196,7 @@ impl Dataset {
             changed = true;
         }
         if !changed {
-            return Ok(());
+            return Ok(false);
         }
         let transaction = TransactionBuilder::new(
             self.manifest.version,
@@ -2138,7 +2208,7 @@ impl Dataset {
         .build();
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
