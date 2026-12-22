@@ -586,8 +586,8 @@ mod tests {
             vec![Action::UpdateColumnGroup(
                 UpdateColumnGroup::try_new(
                     Ref::Committed(0),
-                    None,
-                    None,
+                    Some("renamed".into()),
+                    Some("v2".into()),
                     vec![],
                     vec![],
                     None,
@@ -732,8 +732,8 @@ mod tests {
             vec![Action::UpdateColumnGroup(
                 UpdateColumnGroup::try_new(
                     Ref::Committed(0),
-                    None,
-                    None,
+                    Some("renamed".into()),
+                    Some("v2".into()),
                     vec![],
                     vec![],
                     None,
@@ -783,8 +783,8 @@ mod tests {
                 vec![Action::UpdateColumnGroup(
                     UpdateColumnGroup::try_new(
                         Ref::Local(9),
-                        None,
-                        None,
+                        Some("renamed".into()),
+                        Some("v2".into()),
                         vec![],
                         vec![],
                         None,

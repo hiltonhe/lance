@@ -1150,9 +1150,16 @@ pub(super) async fn name_column_group(
                 .to_string(),
         ));
     }
-    dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
-        Error::invalid_input(format!("column group id {group_id} does not exist"))
-    })?;
+    let current = dataset
+        .manifest
+        .group_by_id(group_id)?
+        .ok_or_else(|| Error::invalid_input(format!("column group id {group_id} does not exist")))?;
+    // Renaming to the key the group already has is a no-op: return before
+    // building an UpdateColumnGroup (which refuses unchanged definitions) so a
+    // retried rename commits nothing instead of creating an empty version.
+    if current.name == name && current.version == version {
+        return Ok(());
+    }
     let existing = dataset.manifest.effective_column_groups()?;
     for other in &existing {
         if other.group_id == group_id {

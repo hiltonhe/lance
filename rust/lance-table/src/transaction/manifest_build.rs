@@ -501,6 +501,11 @@ impl Transaction {
         }
         manifest.table_uuid = current_manifest.table_uuid;
         inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+        // A restore onto a pre-group snapshot of a B table publishes an empty
+        // B layout whose table_metadata comes from the target. If that target
+        // still carries the #12148 placement policy, the restored manifest would
+        // combine B state with the policy (two placement authorities); refuse it.
+        crate::format::column_manifest::validate_column_group_placement_policy(&manifest)?;
         Ok((manifest, indices))
     }
 
@@ -827,14 +832,11 @@ impl Transaction {
             &frag_reuse,
             config.migration_next_row_id(),
         )?;
-        // TODO(column-group B, WP4): activate the column-group write gate here
-        // once the public write entries move to V2 actions and the legacy
-        // entry tests are migrated:
-        //   crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
-        // It refuses Merge/MergeDelta/Project/Overwrite/Clone/Unknown on a
-        // B-layout table and admits Restore and legacy data/index operations.
-        // It is implemented and unit-tested in WP3b-3 but kept dormant so the
-        // existing 7A write-entry tests keep their current behavior.
+        // The column-group write gate runs after the tagged-table one: it
+        // refuses the legacy operations that cannot express group state on a
+        // B-layout table and admits the group-aware and data/index operations.
+        // It is pure, so the build chokepoint runs it again.
+        crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
         let mut prepared = current_indices.clone();
         if let Some(manifest) = current_manifest {
             let rewrites = Self::rewritten_physical_columns(
@@ -1083,10 +1085,9 @@ impl Transaction {
             prepared.frag_reuse_update(),
             config.migration_next_row_id(),
         )?;
-        // TODO(column-group B, WP4): activate the column-group write gate at
-        // this chokepoint as well:
-        //   crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
-        // Dormant in WP3b-3 for the same reason as in `prepare_indices`.
+        // The column-group write gate, run again at this chokepoint (it is
+        // pure) so a build cannot skip it whatever prepared the list.
+        crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
         let (original_indices, prepared_indices, frag_reuse) = prepared.into_parts();
         if let Operation::CompositeOperation(composite_operation) = &self.operation {
             let current_manifest = current_manifest.ok_or_else(|| {
@@ -1095,7 +1096,7 @@ impl Transaction {
                      it cannot create one",
                 )
             })?;
-            return Ok(self.build_manifest_from_actions(
+            let built = self.build_manifest_from_actions(
                 composite_operation,
                 current_manifest,
                 original_indices,
@@ -1103,7 +1104,19 @@ impl Transaction {
                 config,
                 read_version_state,
                 &frag_reuse,
-            ));
+            );
+            return match built {
+                Ok((manifest, indices)) => {
+                    // A ConfigUpdate action in the same set may have written the
+                    // #12148 placement policy into table_metadata; a B-layout
+                    // table may not publish with two placement authorities.
+                    crate::format::column_manifest::validate_column_group_placement_policy(
+                        &manifest,
+                    )?;
+                    Ok(Ok((manifest, indices)))
+                }
+                Err(error) => Ok(Err(error)),
+            };
         }
 
         if config.use_stable_row_ids()
@@ -2436,6 +2449,11 @@ impl Transaction {
         validate_clustering_of(&manifest, &changed_clustering_references)?;
 
         validate_non_reusable_field_id_flags(&manifest)?;
+        // The B layout keeps the definitions as its single placement authority.
+        // A legacy UpdateConfig that sets the #12148 placement policy on a B
+        // table, or leaves an already-present one in place, is refused here;
+        // removing the key is allowed, and an L0 table keeps #12148's semantics.
+        crate::format::column_manifest::validate_column_group_placement_policy(&manifest)?;
         Ok(Ok((manifest, final_indices)))
     }
 
@@ -9283,5 +9301,134 @@ mod tests {
         );
         assert_eq!(indices[0].name, "idx");
         assert_eq!(indices[1], fresh);
+    }
+
+    /// A legacy `UpdateConfig` on a B table may not set or keep the #12148
+    /// placement policy; removing it is the migration path and is allowed. On
+    /// the legacy layout the key stays #12148's own state.
+    #[test]
+    fn update_config_guards_the_12148_placement_policy() {
+        use crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        use crate::format::column_manifest::COLUMN_GROUP_PLACEMENT_POLICY_KEY;
+        use crate::format::{ColumnGroupDefinition, ColumnManifestRef};
+        use crate::transaction::UpdateMap;
+        use crate::transaction::update_map::UpdateMapEntry;
+
+        let mut grouped = sample_manifest();
+        grouped.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        grouped.column_manifests = vec![ColumnManifestRef {
+            group_id: 0,
+            manifest_path: "_column_manifests/00/x.manifest".into(),
+            manifest_size: Some(1),
+            has_indices: Some(false),
+        }];
+        grouped.max_column_group_id = Some(0);
+        grouped.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        grouped.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+
+        let build = |manifest: &Manifest, updates: UpdateMap| {
+            let transaction = Transaction::new(
+                manifest.version,
+                Operation::UpdateConfig {
+                    config_updates: None,
+                    table_metadata_updates: Some(updates),
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            );
+            transaction
+                .build_manifest(Some(manifest), vec![], "txn", &default_build_config())
+                .map(|(built, _)| built)
+        };
+        let policy_update = |value: Option<&str>| UpdateMap {
+            update_entries: vec![UpdateMapEntry {
+                key: COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(),
+                value: value.map(str::to_string),
+            }],
+            replace: false,
+        };
+        let unrelated_update = || UpdateMap {
+            update_entries: vec![UpdateMapEntry {
+                key: "unrelated".into(),
+                value: Some("1".into()),
+            }],
+            replace: false,
+        };
+
+        // Setting the policy on a B table is refused.
+        let error = build(&grouped, policy_update(Some("{}"))).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("only placement authority"),
+            "{error}"
+        );
+        // Unrelated metadata on a B table without the policy is allowed.
+        let built = build(&grouped, unrelated_update()).unwrap();
+        assert_eq!(
+            built.table_metadata.get("unrelated").map(String::as_str),
+            Some("1")
+        );
+
+        // A B table that already carries the policy (a legacy state) refuses an
+        // update that keeps it, and allows one that removes it.
+        let mut with_policy = grouped.clone();
+        with_policy
+            .table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        let error = build(&with_policy, unrelated_update()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            "{error}"
+        );
+        let built = build(&with_policy, policy_update(None)).unwrap();
+        assert!(
+            !built
+                .table_metadata
+                .contains_key(COLUMN_GROUP_PLACEMENT_POLICY_KEY)
+        );
+        // A full replacement without the key removes it as well.
+        let built = build(
+            &with_policy,
+            UpdateMap {
+                update_entries: vec![UpdateMapEntry {
+                    key: "other".into(),
+                    value: Some("v".into()),
+                }],
+                replace: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            !built
+                .table_metadata
+                .contains_key(COLUMN_GROUP_PLACEMENT_POLICY_KEY)
+        );
+        assert_eq!(
+            built.table_metadata.get("other").map(String::as_str),
+            Some("v")
+        );
+
+        // On the legacy layout the policy is #12148's own state: setting it is
+        // allowed and the table stays L0.
+        let l0 = sample_manifest();
+        let built = build(&l0, policy_update(Some("{}"))).unwrap();
+        assert_eq!(
+            built
+                .table_metadata
+                .get(COLUMN_GROUP_PLACEMENT_POLICY_KEY)
+                .map(String::as_str),
+            Some("{}")
+        );
+        assert!(!built.has_column_groups());
     }
 }

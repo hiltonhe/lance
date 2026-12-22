@@ -11,6 +11,7 @@ mod column_group_add_v2;
 mod column_group_create_v2;
 mod column_group_guards;
 mod column_group_m6b_guards;
+mod column_group_m8_guard;
 mod column_group_overwrite_v2;
 mod column_group_publish_restore;
 mod column_group_regroup_v2;

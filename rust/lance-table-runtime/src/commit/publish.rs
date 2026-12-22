@@ -904,6 +904,34 @@ fn validate_group_data_placement(
         }
         for file in &fragment.files {
             let Some(base_id) = file.base_id else {
+                // A root file may carry ungrouped fields and members of root
+                // groups (base_id=None). A member of a group placed on a false
+                // base must not stay at the root: its data belongs on the
+                // group's base, and a root copy would be a misplaced group
+                // file. Check every live schema field, including files that
+                // still carry tombstoned or hidden row-lineage slots. Legacy
+                // and imported layouts have no false-base group definitions, so
+                // their root cross-group files are unaffected.
+                for field in file.fields.iter() {
+                    let Some(top) = owners.get(field) else {
+                        continue;
+                    };
+                    let Some(group_id) = field_group.get(top) else {
+                        continue;
+                    };
+                    if let Some(group_base) = base_by_group.get(group_id).copied().flatten() {
+                        return Err(Error::invalid_input(format!(
+                            "data file '{}' at the dataset root carries field {top} of column \
+                             group {group_id}, whose data base is {}; a root file may carry only \
+                             ungrouped fields and fields of root groups. Move the group's data to \
+                             its base (for example with move_column_group or an explicit \
+                             RegroupColumnGroupsRequest) before committing, or regroup the data \
+                             into per-group files",
+                            file.path,
+                            describe_group_base(Some(group_base))
+                        )));
+                    }
+                }
                 continue;
             };
             let Some(base) = root.base_paths.get(&base_id) else {
@@ -1922,6 +1950,35 @@ mod tests {
         }]);
         let error = validate_group_data_placement(&root, &[], false).unwrap_err();
         assert!(error.to_string().contains("group data files must live on their group's base"), "{error}");
+
+        // A root file carrying a false-base group's field is refused: a root
+        // file may carry only ungrouped fields and members of root groups.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("b.lance", vec![1], None)],
+            ..Fragment::new(0)
+        }]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(
+            error.to_string().contains("at the dataset root carries field 1"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("move_column_group"), "{error}");
+        // The same holds when the root file still carries a tombstoned slot.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("bmix.lance", vec![1, -1], None)],
+            ..Fragment::new(0)
+        }]);
+        let error = validate_group_data_placement(&root, &[], false).unwrap_err();
+        assert!(
+            error.to_string().contains("at the dataset root carries field 1"),
+            "{error}"
+        );
+        // A root file carrying only a root group's field (0) is allowed.
+        root.fragments = Arc::new(vec![Fragment {
+            files: vec![file("a.lance", vec![0], None)],
+            ..Fragment::new(0)
+        }]);
+        validate_group_data_placement(&root, &[], false).unwrap();
 
         // An ungrouped field (c) on a false base is refused...
         root.fragments = Arc::new(vec![Fragment {

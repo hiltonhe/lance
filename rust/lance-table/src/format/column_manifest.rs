@@ -121,6 +121,16 @@ fn nearest_power_of_two(value: usize) -> usize {
 /// directory in the root. Only meaningful with column groups enabled.
 pub const COLUMN_GROUPS_SHARD_SCHEMA_KEY: &str = "lance.column_groups.shard_schema";
 
+/// `table_metadata` key of the upstream `#12148` column-group placement policy.
+///
+/// On the column-group layout (B layout) the
+/// [`ColumnGroupDefinition`]s are the single placement authority: each group's
+/// `base_id` places its data, group object and co-located indices. A B-layout
+/// table that also carries this policy would have two placement authorities
+/// that could disagree, so the key is refused on B-layout tables and left to
+/// `#12148` (not interpreted as definitions) on the legacy layout.
+pub const COLUMN_GROUP_PLACEMENT_POLICY_KEY: &str = "lance.column_groups.placement";
+
 /// Default packing when a dataset already has group refs but the config key is
 /// absent (for example a dataset written by a newer client that later removed
 /// the key).
@@ -1027,6 +1037,41 @@ pub fn validate_ref_pointers(refs: &[ColumnManifestRef]) -> Result<()> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Refuse `table_metadata` that carries the `#12148` placement policy when the
+/// table is in the column-group layout.
+///
+/// Callers decide when the table is (or is becoming) a B-layout table: a
+/// manifest carrying definitions, references, the high-water mark, a schema
+/// directory or the paired layout flag. On the legacy layout the key belongs
+/// to `#12148` and is not interpreted here.
+pub fn validate_no_column_group_placement_policy(
+    table_metadata: &HashMap<String, String>,
+) -> Result<()> {
+    if table_metadata.contains_key(COLUMN_GROUP_PLACEMENT_POLICY_KEY) {
+        return Err(Error::invalid_input(format!(
+            "table_metadata carries '{COLUMN_GROUP_PLACEMENT_POLICY_KEY}' (the #12148 \
+             column-group placement policy) on a table with column-group state: the group \
+             definitions are the only placement authority on the column-group layout, so two \
+             placement authorities must not coexist. Migrate the policy into column-group \
+             definitions and remove the key (for example with UpdateConfig) before switching \
+             the table to the column-group layout"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a manifest that is in the column-group layout and also carries the
+/// `#12148` placement policy in `table_metadata`.
+///
+/// A legacy (L0) manifest that carries the key is left alone: there the key is
+/// the placement authority `#12148` defines, not an ambiguity.
+pub fn validate_column_group_placement_policy(manifest: &Manifest) -> Result<()> {
+    if manifest.has_column_groups() {
+        validate_no_column_group_placement_policy(&manifest.table_metadata)?;
     }
     Ok(())
 }

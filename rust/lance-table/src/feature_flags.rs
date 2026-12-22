@@ -1140,6 +1140,11 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
 /// definitions, references and high-water mark are inconsistent, or whose refs
 /// do not name a committed group object.
 fn validate_column_group_manifest(manifest: &Manifest) -> Result<()> {
+    // The B layout uses the group definitions as its single placement
+    // authority; a manifest that also carries the #12148 placement policy would
+    // have two authorities that can disagree. A legacy (L0) manifest that
+    // carries the key is left to #12148 and not interpreted here.
+    crate::format::column_manifest::validate_column_group_placement_policy(manifest)?;
     let layout_reader = manifest.reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0;
     let layout_writer = manifest.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0;
     let has_definitions = !manifest.column_groups.is_empty();
@@ -2672,6 +2677,60 @@ mod tests {
         validate_column_group_manifest(&sharded).unwrap();
         ensure_can_read_manifest(&sharded).unwrap();
         ensure_can_write_manifest(&sharded).unwrap();
+    }
+
+    #[test]
+    fn column_group_layout_refuses_the_12148_placement_policy() {
+        use crate::format::ColumnGroupDefinition;
+        use crate::format::column_manifest::COLUMN_GROUP_PLACEMENT_POLICY_KEY;
+
+        // Legacy (L0) + policy: #12148's own semantics, not interpreted here.
+        let mut l0 = empty_manifest();
+        l0.table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        validate_column_group_manifest(&l0).unwrap();
+        ensure_can_read_manifest(&l0).unwrap();
+        ensure_can_write_manifest(&l0).unwrap();
+
+        // Grouped B layout + policy: two placement authorities.
+        let mut grouped = empty_manifest();
+        grouped.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        grouped.column_manifests = vec![column_group_ref(0, "_column_manifests/ab/x.manifest")];
+        grouped.max_column_group_id = Some(0);
+        grouped.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        grouped.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        grouped
+            .table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        for builder in [
+            validate_column_group_manifest as fn(&Manifest) -> Result<()>,
+            ensure_can_read_manifest,
+            ensure_can_write_manifest,
+        ] {
+            let error = builder(&grouped).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY));
+            assert!(
+                error.to_string().contains("only placement authority"),
+                "{error}"
+            );
+        }
+        // Removing the policy makes the B manifest valid again.
+        grouped.table_metadata.remove(COLUMN_GROUP_PLACEMENT_POLICY_KEY);
+        validate_column_group_manifest(&grouped).unwrap();
+
+        // An empty B layout (sticky flag + high-water mark) + policy is refused
+        // as well: it is still a B-layout table.
+        let mut empty_b = empty_manifest();
+        empty_b.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        empty_b.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        empty_b.max_column_group_id = Some(0);
+        empty_b
+            .table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        let error = validate_column_group_manifest(&empty_b).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY));
     }
 
     #[test]

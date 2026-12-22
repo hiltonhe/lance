@@ -13,11 +13,12 @@
 //! split enforce the rest).
 //!
 //! `classify` is a pure function of the operation and the manifest it builds
-//! on, so it can be unit-tested without a dataset. The commit entrances
-//! (`Transaction::prepare_indices` and the build chokepoint) are the planned
-//! activation points; they stay dormant until the public write entries have
-//! migrated to the V2 actions (WP4), because the legacy entry points still
-//! commit through those operations today.
+//! on, so it can be unit-tested without a dataset. It runs at both commit
+//! entrances (`Transaction::prepare_indices` and the
+//! `build_manifest_prepared_or_apply_error` chokepoint) after the tagged-table
+//! write gate; the public write entries that carry group state use the V2
+//! actions, so the legacy operations the gate refuses have no B-layout caller
+//! left.
 //!
 //! A table without column-group state (L0) is admitted unchanged: the gate is
 //! only about B-layout tables, and `None` (creating a table) is never gated

@@ -73,6 +73,21 @@ impl UpdateColumnGroup {
                  both",
             ));
         }
+        // An update with nothing to change would commit an empty version and
+        // claim the whole column-group state for nothing. Callers skip such an
+        // action instead (rename retries, Q4 re-entry, 3A identity plans).
+        if name.is_none()
+            && version.is_none()
+            && add_field_ids.is_empty()
+            && remove_field_ids.is_empty()
+            && base.is_none()
+            && !clear_base
+        {
+            return Err(Error::invalid_input(
+                "UpdateColumnGroup has no change: set a name, version, member change, or base \
+                 change, or skip the action",
+            ));
+        }
         check_field_list(&add_field_ids, "UpdateColumnGroup.add_field_ids")?;
         check_field_list(&remove_field_ids, "UpdateColumnGroup.remove_field_ids")?;
         for field in &add_field_ids {
@@ -191,7 +206,6 @@ impl UpdateColumnGroup {
             (None, false) => current.base_id,
             (Some(_), true) => unreachable!("rejected above"),
         };
-        state.check_group_placement(&field_ids, base_id, "UpdateColumnGroup")?;
 
         let definition = ColumnGroupDefinition {
             group_id,
@@ -201,6 +215,17 @@ impl UpdateColumnGroup {
             base_id,
         };
         definition.validate().map_err(ApplyError::rejection)?;
+        // The action's fields resolve to the definition the group already has
+        // (for example a base set to its current base or a rename to the same
+        // key): refuse it instead of publishing an unchanged definition.
+        if definition == current {
+            return Err(ApplyError::rejected(format!(
+                "UpdateColumnGroup leaves column group {group_id} unchanged: the resulting \
+                 definition has the same name, version, members and data base as the current \
+                 one. Skip the action instead of committing an empty update"
+            )));
+        }
+        state.check_group_placement(&definition.field_ids, definition.base_id, "UpdateColumnGroup")?;
         state.replace_group(definition)?;
         Ok(())
     }
@@ -519,18 +544,22 @@ mod tests {
             error.to_string().contains("already used by column group 1"),
             "{error}"
         );
-        // Keeping its own key is not a collision with itself.
+        // Keeping its own key while changing another facet (here adding a
+        // member) is not a collision with itself.
         apply(
             &read,
-            vec![update(
-                Ref::Committed(1),
-                Some("cost"),
-                Some("v2"),
-                vec![],
-                vec![],
-                None,
-                false,
-            )],
+            vec![
+                Action::AddField(AddField::new(0, added_field("c"))),
+                update(
+                    Ref::Committed(1),
+                    Some("cost"),
+                    Some("v2"),
+                    vec![FieldRef::Local(0)],
+                    vec![],
+                    None,
+                    false,
+                ),
+            ],
         )
         .unwrap();
     }
@@ -856,8 +885,8 @@ mod tests {
             &grouped_read(),
             vec![update(
                 Ref::Committed(7),
-                None,
-                None,
+                Some("renamed"),
+                Some("v2"),
                 vec![],
                 vec![],
                 None,
@@ -985,5 +1014,129 @@ mod tests {
             error.to_string().contains("not a top-level schema field"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_update_constructor_requires_a_change() {
+        let error = UpdateColumnGroup::try_new(
+            Ref::Committed(0),
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("UpdateColumnGroup has no change"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_update_resolving_to_the_current_definition_is_rejected() {
+        let read = grouped_read();
+        // Group 0 is already named `price`/`v1` at the root.
+        let error = apply(
+            &read,
+            vec![update(
+                Ref::Committed(0),
+                Some("price"),
+                Some("v1"),
+                vec![],
+                vec![],
+                None,
+                false,
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("leaves column group 0 unchanged"),
+            "{error}"
+        );
+        // Clearing the base of a group already at the root resolves to the same
+        // definition and is rejected as well.
+        let error = apply(
+            &read,
+            vec![update(
+                Ref::Committed(0),
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                true,
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("leaves column group 0 unchanged"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_group_actions_refuse_the_12148_placement_policy() {
+        use crate::format::column_manifest::COLUMN_GROUP_PLACEMENT_POLICY_KEY;
+
+        // The first group action on an L0 manifest (the create/first-group
+        // case) is refused while the policy is present.
+        let mut read = unbacked_manifest();
+        read.table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        let error = apply(
+            &read,
+            vec![
+                Action::AddField(AddField::new(0, added_field("a"))),
+                add_group(0, "price", "v1", vec![FieldRef::Local(0)]),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("only placement authority"),
+            "{error}"
+        );
+
+        // A group update on a B manifest that carries the policy is refused too.
+        let mut read = grouped_read();
+        read.table_metadata
+            .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
+        let error = apply(
+            &read,
+            vec![update(
+                Ref::Committed(0),
+                Some("new"),
+                Some("v9"),
+                vec![],
+                vec![],
+                None,
+                false,
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            "{error}"
+        );
+
+        // Without the policy the same first group action activates the B layout.
+        let next = apply(
+            &unbacked_manifest(),
+            vec![
+                Action::AddField(AddField::new(0, added_field("a"))),
+                add_group(0, "price", "v1", vec![FieldRef::Local(0)]),
+            ],
+        )
+        .unwrap();
+        assert!(next.has_column_groups());
     }
 }

@@ -20,7 +20,9 @@ use crate::format::column_group::{
     validate_column_group_high_water, validate_column_group_high_water_not_decreased,
     validate_definitions, validate_definitions_against_schema, validate_definitions_and_refs,
 };
-use crate::format::column_manifest::{field_contains_blob, top_level_owner_map};
+use crate::format::column_manifest::{
+    field_contains_blob, top_level_owner_map, validate_no_column_group_placement_policy,
+};
 use crate::format::{ColumnGroupDefinition, ColumnManifestRef, IndexMetadata, Manifest};
 
 /// A live data file that carries at least one member field of a candidate
@@ -595,6 +597,14 @@ pub(in crate::transaction::action) fn finalize_manifest_column_groups(
         || (manifest.reader_feature_flags | manifest.writer_feature_flags)
             & FLAG_COLUMN_GROUP_LAYOUT
             != 0;
+    // The B layout has one placement authority (the definitions). Switching a
+    // table that still carries the #12148 placement policy would leave two
+    // authorities that can disagree, so the first group action on such a
+    // manifest is refused until the policy is migrated and removed.
+    if is_b_layout {
+        validate_no_column_group_placement_policy(&manifest.table_metadata)
+            .map_err(ApplyError::rejection)?;
+    }
     validate_group_file_placement(manifest, &definitions, is_b_layout)?;
     manifest.column_groups = definitions;
     manifest.column_manifests = refs;
