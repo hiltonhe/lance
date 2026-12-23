@@ -19,6 +19,7 @@ mod column_group_spill;
 mod column_group_wp5b;
 mod column_group_wp6_c4;
 mod column_group_wp6_digest;
+mod column_group_wp9_gaps;
 mod dataset_column_groups;
 mod dataset_common;
 mod dataset_concurrency_store;
