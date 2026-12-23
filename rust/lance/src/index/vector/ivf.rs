@@ -875,11 +875,11 @@ pub(crate) async fn optimize_vector_indices(
     }
 
     let new_uuid = Uuid::new_v4();
-    let object_store = dataset.table_state.object_store.as_ref();
-    let index_file = dataset
-        .indices_dir()
-        .join(new_uuid.to_string())
-        .join(INDEX_FILE_NAME);
+    // The legacy IVF_PQ merge can run for a base-owned index through the
+    // distributed path or a direct call; route its output through the
+    // installed write target so it does not land in the root bucket.
+    let (object_store, segment_dir) = dataset.new_index_location(new_uuid);
+    let index_file = segment_dir.join(INDEX_FILE_NAME);
     let writer = object_store.create(&index_file).await?;
 
     let pq_index = first_idx
@@ -2705,12 +2705,9 @@ pub async fn write_ivf_pq_file_from_existing_index(
 ) -> Result<()> {
     super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
 
-    let obj_store = dataset.table_state.object_store.as_ref();
-    let path = dataset
-        .indices_dir()
-        .join(index_id.to_string())
-        .join("index.idx");
-    let mut writer = obj_store.create(&path).await?;
+    let (object_store, segment_dir) = dataset.new_index_location(index_id);
+    let path = segment_dir.join("index.idx");
+    let mut writer = object_store.create(&path).await?;
     write_pq_partitions(writer.as_mut(), &mut ivf, Some(streams), None).await?;
 
     let metadata = IvfPQIndexMetadata::new(
