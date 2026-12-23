@@ -2236,12 +2236,15 @@ pub async fn build_ivf_pq_index(
     let stream = scan_index_field_stream(dataset, column).await?;
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
+    // The legacy IVF_PQ writer is selected through `VectorIndexParams::version`
+    // and can be asked to build directly on a registered base; route its output
+    // through the installed index write target, like every current-format build.
+    let (object_store, index_dir) = dataset.new_index_location(uuid);
     let file = write_ivf_pq_file(
-        dataset.table_state.object_store.as_ref(),
-        dataset.indices_dir(),
+        object_store.as_ref(),
+        index_dir,
         column,
         index_name,
-        uuid,
         dataset.version().version,
         ivf_model,
         pq,
@@ -2630,10 +2633,9 @@ pub(crate) async fn remap_index_file(
 #[allow(clippy::too_many_arguments)]
 async fn write_ivf_pq_file(
     object_store: &ObjectStore,
-    index_dir: Path,
+    segment_dir: Path,
     column: &str,
     index_name: &str,
-    uuid: Uuid,
     dataset_version: u64,
     mut ivf: IvfModel,
     pq: ProductQuantizer,
@@ -2644,10 +2646,7 @@ async fn write_ivf_pq_file(
     shuffle_partition_concurrency: usize,
     precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
 ) -> Result<IndexFile> {
-    let path = index_dir
-        .clone()
-        .join(uuid.to_string())
-        .join(INDEX_FILE_NAME);
+    let path = segment_dir.join(INDEX_FILE_NAME);
     let mut writer = object_store.create(&path).await?;
 
     let start = std::time::Instant::now();

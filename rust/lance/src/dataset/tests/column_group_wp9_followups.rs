@@ -58,7 +58,7 @@ use crate::dataset::{
 };
 use crate::index::DatasetIndexExt;
 use crate::index::artifacts::{ArtifactWarningCode, ChangeKind};
-use crate::index::vector::VectorIndexParams;
+use crate::index::vector::{IndexFileVersion, VectorIndexParams};
 
 const ROWS: usize = 8;
 
@@ -1522,4 +1522,67 @@ async fn base_owned_vector_remap_writes_to_the_target_bucket() {
         .await
         .unwrap();
     assert_knn_recall(&reopened, &vector_values(), IndexType::IvfFlat).await;
+}
+
+/// The legacy `IndexFileVersion::Legacy` IVF_PQ writer is still publicly
+/// selectable through `VectorIndexParams::version`. It must follow the same
+/// base-local write target as the current format instead of writing the index
+/// directory into the root bucket.
+#[tokio::test]
+async fn base_local_legacy_ivf_pq_build_writes_to_the_target_bucket() {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    let group_id = group_info(&dataset, "embedding").group_id;
+    let mut params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50);
+    params.version(IndexFileVersion::Legacy);
+    let created = dataset
+        .create_group_index(
+            group_id,
+            &["vec"],
+            IndexType::IvfPq,
+            Some("legacy_vec_idx".to_string()),
+            &params,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.base_id, Some(1));
+    assert_eq!(created.column_group_id, Some(group_id));
+    let files = created
+        .files
+        .as_deref()
+        .expect("the legacy segment records its file list");
+    assert!(!files.is_empty());
+    let base_store = dataset.object_store(Some(1)).await.unwrap();
+    let base_dir = dataset
+        .index_dir_for_base(Some(1))
+        .unwrap()
+        .join(created.uuid.to_string());
+    let root_store = dataset.object_store(None).await.unwrap();
+    for file in files {
+        let path = base_dir.clone().join(file.path.as_str());
+        assert!(
+            base_store.exists(&path).await.unwrap(),
+            "legacy IVF_PQ file '{}' must live in base 1's bucket",
+            file.path
+        );
+        assert!(
+            !root_store.exists(&path).await.unwrap(),
+            "legacy IVF_PQ file '{}' must not be written into the root bucket",
+            file.path
+        );
+        assert!(
+            file.digest
+                .as_ref()
+                .is_some_and(|digest| digest.len() == 32),
+            "the legacy build still passes the target-base digest pass"
+        );
+    }
+    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+        .load()
+        .await
+        .unwrap();
+    assert_knn_recall(&reopened, &vector_values(), IndexType::IvfPq).await;
 }
