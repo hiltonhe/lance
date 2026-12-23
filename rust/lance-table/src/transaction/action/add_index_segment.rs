@@ -2665,10 +2665,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("records no files"), "{error}");
-        assert!(
-            error.to_string().contains("column-group layout"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("column-group layout"), "{error}");
 
         // A file without a digest: rejected.
         let error = apply_with_indices(
@@ -2705,10 +2702,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("records no files"), "{error}");
-        assert!(
-            error.to_string().contains("column-group layout"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("column-group layout"), "{error}");
 
         // Digest-bearing root/global files are accepted and pinned.
         let files = vec![digest_file("index.idx", 0x77)];

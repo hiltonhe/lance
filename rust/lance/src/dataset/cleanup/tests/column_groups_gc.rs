@@ -795,10 +795,7 @@ async fn failed_grouped_create_reclaims_group_objects_it_created() {
     .await
     .unwrap();
     assert_eq!(created.version_id(), 1);
-    assert_eq!(
-        created.scan().try_into_batch().await.unwrap().num_rows(),
-        3
-    );
+    assert_eq!(created.scan().try_into_batch().await.unwrap().num_rows(), 3);
     assert!(
         !files_under(&manifests_dir).is_empty(),
         "the retry must write the group objects"
@@ -857,7 +854,9 @@ async fn failed_detached_commit_reclaims_only_group_objects_it_created() {
             if operation.starts_with("put") && path.as_ref().contains("_column_manifests/") {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                 if attempt >= 1 {
-                    return Err(Error::io("injected detached column-group object write failure"));
+                    return Err(Error::io(
+                        "injected detached column-group object write failure",
+                    ));
                 }
             }
             Ok(())
@@ -939,11 +938,9 @@ async fn failed_grouped_create_reclaims_base_group_object_on_its_own_base() {
     std::fs::create_dir_all(base_sentinel.parent().unwrap()).unwrap();
     std::fs::write(&base_sentinel, b"keep").unwrap();
 
-    let batch = arrow_array::record_batch!(
-        ("col_0", Int32, [1, 2, 3]),
-        ("col_1", Int32, [10, 20, 30])
-    )
-    .unwrap();
+    let batch =
+        arrow_array::record_batch!(("col_0", Int32, [1, 2, 3]), ("col_1", Int32, [10, 20, 30]))
+            .unwrap();
     let base_store_params = HashMap::from([(base_uri.clone(), fixture.os_params())]);
     let params = WriteParams {
         column_groups: ColumnGroupMode::Fixed(1),
@@ -1033,10 +1030,7 @@ async fn failed_grouped_create_reclaims_base_group_object_on_its_own_base() {
     .await
     .unwrap();
     assert_eq!(created.version_id(), 1);
-    assert_eq!(
-        created.scan().try_into_batch().await.unwrap().num_rows(),
-        3
-    );
+    assert_eq!(created.scan().try_into_batch().await.unwrap().num_rows(), 3);
     assert!(
         created
             .manifest()
@@ -1078,7 +1072,12 @@ async fn detached_commit_reclaims_opted_in_base_index_directory() {
     let dataset = Arc::new(
         Arc::new(dataset)
             .add_bases(
-                vec![BasePath::new(0, format!("file://{}", base.as_str()), None, false)],
+                vec![BasePath::new(
+                    0,
+                    format!("file://{}", base.as_str()),
+                    None,
+                    false,
+                )],
                 None,
             )
             .await
@@ -1106,7 +1105,10 @@ async fn detached_commit_reclaims_opted_in_base_index_directory() {
         .await
         .unwrap();
     let index_dir = base_path.join(index.uuid.to_string());
-    assert!(index_dir.is_dir(), "the build must mint a base-local directory");
+    assert!(
+        index_dir.is_dir(),
+        "the build must mint a base-local directory"
+    );
     let replacement = arrow_array::record_batch!(("id", Int32, [5, 6])).unwrap();
     let latest = Dataset::write(
         RecordBatchIterator::new([Ok(replacement.clone())], replacement.schema()),
@@ -1173,7 +1175,9 @@ async fn detached_commit_reclaims_opted_in_base_index_directory() {
         .await
         .expect_err("stale coverage must also fail the non-opted-in commit");
     assert!(
-        error.to_string().contains("cannot publish unverified coverage"),
+        error
+            .to_string()
+            .contains("cannot publish unverified coverage"),
         "unexpected error: {error:?}"
     );
     assert!(
@@ -1234,17 +1238,15 @@ async fn detached_commit_reclaims_opted_in_base_index_directory() {
         .execute(transaction)
         .await
         .unwrap();
-    assert!(lance_table::format::is_detached_version(detached.version_id()));
+    assert!(lance_table::format::is_detached_version(
+        detached.version_id()
+    ));
     assert!(
         committed_dir.is_dir(),
         "a successful detached commit must keep its minted base index directory"
     );
     assert_eq!(
-        detached
-            .load_indices_by_name("id_idx")
-            .await
-            .unwrap()
-            .len(),
+        detached.load_indices_by_name("id_idx").await.unwrap().len(),
         1
     );
     assert_eq!(success.version_id(), 2);

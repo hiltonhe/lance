@@ -564,10 +564,7 @@ async fn load_latest_manifest_and_indices(
 /// is kept, as is every object when the reference set cannot be established.
 /// Objects are deleted through the store of the base they were written to, so a
 /// group object on an additional base is never looked up on the root.
-async fn cleanup_written_group_objects(
-    dataset: &Table,
-    candidates: &[BaseArtifactPath],
-) {
+async fn cleanup_written_group_objects(dataset: &Table, candidates: &[BaseArtifactPath]) {
     if candidates.is_empty() {
         return;
     }
@@ -935,12 +932,9 @@ async fn validate_commit_location(
         // Reassemble column groups: a grouped head must be validated against
         // its live data files, and the plain reader refuses grouped roots.
         let head_storage = dataset.state.to_storage();
-        let head = Table::load_manifest_with_storage(
-            &head_storage,
-            location,
-            &dataset.state.session,
-        )
-        .await?;
+        let head =
+            Table::load_manifest_with_storage(&head_storage, location, &dataset.state.session)
+                .await?;
         validate_manifest_location(dataset, location, &head)?;
         ensure_can_write_manifest(&head)?;
         ensure_same_table(dataset, &head)?;

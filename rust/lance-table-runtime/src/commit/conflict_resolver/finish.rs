@@ -50,7 +50,8 @@ impl<'a> TransactionRebase<'a> {
             Operation::Append { .. }
             | Operation::Overwrite { .. }
             | Operation::DataReplacement { .. }
-            | Operation::Merge { .. } | Operation::MergeDelta { .. }
+            | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::Restore { .. }
             | Operation::ReserveFragments { .. }
             | Operation::Project { .. }

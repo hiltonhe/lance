@@ -30,9 +30,7 @@ use lance_core::{Error, Result};
 use lance_table::format::column_manifest::{
     COLUMN_GROUPS_PACK_SIZE_KEY, default_column_group_pack_size, field_contains_blob,
 };
-use lance_table::format::{
-    BasePath, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT,
-};
+use lance_table::format::{BasePath, DataFile, Fragment, MAX_COLUMN_GROUP_FILES_PER_FRAGMENT};
 use lance_table::transaction::action::{
     Action, AddBase, AddColumnGroup, AddDataFile, AddField, AddFragment, AddFragmentParts,
     CompositeOperation, ConfigUpdate, FieldRef, Ref, ResetTable, UserStep,
@@ -40,8 +38,8 @@ use lance_table::transaction::action::{
 use lance_table::transaction::{Operation, UpdateMap};
 
 use super::params::{ColumnGroupMode, CreateColumnGroupSpec, WriteMode};
-use crate::write::WriteParams;
 use crate::Table;
+use crate::write::WriteParams;
 
 /// One initial group planned for a create.
 #[derive(Debug, Clone)]
@@ -321,10 +319,7 @@ fn plan_spec_groups(
                             "column group spec {:?} names base id {base_id}, which is not in \
                              initial_bases ({:?})",
                             (name, version),
-                            initial_bases
-                                .iter()
-                                .map(|base| base.id)
-                                .collect::<Vec<_>>()
+                            initial_bases.iter().map(|base| base.id).collect::<Vec<_>>()
                         ),
                         SpecBaseScope::RegisteredBases(registered_bases) => {
                             let mut ids: Vec<u32> = registered_bases.keys().copied().collect();
@@ -428,7 +423,10 @@ fn check_file_budget(schema: &Schema, plan: &CreateGroupPlan) -> Result<()> {
 }
 
 /// The top-level member field ids of each planned group, in plan order.
-pub(super) fn plan_group_field_ids(schema: &Schema, plan: &CreateGroupPlan) -> Result<Vec<Vec<i32>>> {
+pub(super) fn plan_group_field_ids(
+    schema: &Schema,
+    plan: &CreateGroupPlan,
+) -> Result<Vec<Vec<i32>>> {
     plan.groups
         .iter()
         .map(|group| {
@@ -436,15 +434,12 @@ pub(super) fn plan_group_field_ids(schema: &Schema, plan: &CreateGroupPlan) -> R
                 .columns
                 .iter()
                 .map(|column| {
-                    schema
-                        .field(column)
-                        .map(|field| field.id)
-                        .ok_or_else(|| {
-                            Error::internal(format!(
-                                "planned column group column '{column}' is missing from the \
+                    schema.field(column).map(|field| field.id).ok_or_else(|| {
+                        Error::internal(format!(
+                            "planned column group column '{column}' is missing from the \
                                  write schema"
-                            ))
-                        })
+                        ))
+                    })
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -789,7 +784,10 @@ fn data_file_action(
     let mut stripped = file.clone();
     stripped.fields = Arc::from([]);
     stripped.base_id = None;
-    let base = file.base_id.map(|base_id| base_ref(base_id, file)).transpose()?;
+    let base = file
+        .base_id
+        .map(|base_id| base_ref(base_id, file))
+        .transpose()?;
     AddDataFile::try_new_unchecked(*fragment, stripped, field_ids, base, true)
 }
 

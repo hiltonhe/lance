@@ -112,8 +112,7 @@ pub async fn group_manifest_location(
 ) -> Result<(Arc<ObjectStore>, Path)> {
     match manifest.group_base_id(reference.group_id)? {
         Some(base_id) => {
-            let (store, base_dir) =
-                group_base_location(&manifest.base_paths, base_id).await?;
+            let (store, base_dir) = group_base_location(&manifest.base_paths, base_id).await?;
             let manifest_path =
                 resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str());
             Ok((store, manifest_path))
@@ -179,8 +178,7 @@ pub async fn load_manifest_for_read(
     storage: &TableStorage,
     location: &ManifestLocation,
 ) -> Result<Manifest> {
-    let manifest =
-        read_manifest_root(&storage.object_store, &location.path, location.size).await?;
+    let manifest = read_manifest_root(&storage.object_store, &location.path, location.size).await?;
     reassemble_column_groups(storage, manifest).await
 }
 
@@ -198,7 +196,8 @@ pub async fn get_manifest_projected(
     // Read only the root here; `assemble_projected_manifest` loads just the
     // groups that intersect `columns`. Reassembling the full manifest first
     // would read every group and defeat projection-scoped open.
-    let manifest = load_root_manifest(&storage.object_store, location, &storage.uri, session).await?;
+    let manifest =
+        load_root_manifest(&storage.object_store, location, &storage.uri, session).await?;
     Ok(Arc::new(
         assemble_projected_manifest(storage, manifest, columns).await?,
     ))
@@ -235,7 +234,12 @@ async fn load_column_groups_for_fields(
     let selected: HashSet<u32> = manifest
         .effective_column_groups()?
         .into_iter()
-        .filter(|definition| definition.field_ids.iter().any(|field| wanted.contains(field)))
+        .filter(|definition| {
+            definition
+                .field_ids
+                .iter()
+                .any(|field| wanted.contains(field))
+        })
         .map(|definition| definition.group_id)
         .collect();
     let mut groups = Vec::new();
@@ -251,9 +255,7 @@ async fn load_column_groups_for_fields(
         let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let (store, path) = storage
-                .group_manifest_location(manifest, reference)
-                .await?;
+            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),

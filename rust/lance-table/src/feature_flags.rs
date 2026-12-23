@@ -2536,8 +2536,7 @@ mod tests {
             for with_refs in [false, true] {
                 let mut manifest = empty_manifest();
                 if with_refs {
-                    manifest.column_groups =
-                        vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+                    manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
                     manifest.column_manifests =
                         vec![column_group_ref(0, "_column_manifests/00/a.manifest")];
                     manifest.max_column_group_id = Some(0);
@@ -2561,8 +2560,7 @@ mod tests {
             for with_refs in [false, true] {
                 let mut manifest = empty_manifest();
                 if with_refs {
-                    manifest.column_groups =
-                        vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+                    manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
                     manifest.column_manifests =
                         vec![column_group_ref(0, "_column_manifests/00/a.manifest")];
                     manifest.max_column_group_id = Some(0);
@@ -2709,14 +2707,20 @@ mod tests {
         ] {
             let error = builder(&grouped).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-            assert!(error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY));
+            assert!(
+                error
+                    .to_string()
+                    .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY)
+            );
             assert!(
                 error.to_string().contains("only placement authority"),
                 "{error}"
             );
         }
         // Removing the policy makes the B manifest valid again.
-        grouped.table_metadata.remove(COLUMN_GROUP_PLACEMENT_POLICY_KEY);
+        grouped
+            .table_metadata
+            .remove(COLUMN_GROUP_PLACEMENT_POLICY_KEY);
         validate_column_group_manifest(&grouped).unwrap();
 
         // An empty B layout (sticky flag + high-water mark) + policy is refused
@@ -2730,7 +2734,11 @@ mod tests {
             .insert(COLUMN_GROUP_PLACEMENT_POLICY_KEY.into(), "{}".into());
         let error = validate_column_group_manifest(&empty_b).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-        assert!(error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY));
+        assert!(
+            error
+                .to_string()
+                .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY)
+        );
     }
 
     #[test]
@@ -2801,7 +2809,9 @@ mod tests {
         wrong_ref.column_manifests[0].group_id = 1;
         let error = ensure_can_read_manifest(&wrong_ref).unwrap_err();
         assert!(
-            error.to_string().contains("has no column-manifest reference"),
+            error
+                .to_string()
+                .contains("has no column-manifest reference"),
             "{error}"
         );
         // Duplicate reference ids are refused by the pointer validation.
@@ -2821,7 +2831,9 @@ mod tests {
         let error = ensure_can_read_manifest(&refs_only).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
 

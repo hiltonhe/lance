@@ -44,7 +44,10 @@ fn assert_copy_refused(error: lance_core::Error, operation: &str) {
         "unexpected error: {error}"
     );
     let message = error.to_string();
-    assert!(message.contains("column-group"), "unexpected error: {message}");
+    assert!(
+        message.contains("column-group"),
+        "unexpected error: {message}"
+    );
     assert!(message.contains(operation), "unexpected error: {message}");
 }
 

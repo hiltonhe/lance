@@ -2562,9 +2562,7 @@ pub(crate) async fn remap_index_file(
         .clone()
         .join(old_uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let new_path = index_dir
-        .join(new_uuid.to_string())
-        .join(INDEX_FILE_NAME);
+    let new_path = index_dir.join(new_uuid.to_string()).join(INDEX_FILE_NAME);
 
     let file_sizes = dataset
         .load_index(old_uuid)

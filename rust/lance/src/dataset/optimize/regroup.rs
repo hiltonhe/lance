@@ -30,10 +30,8 @@ use std::sync::Arc;
 
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_table::format::{
-    DataFile, Fragment, file_top_level_fields, top_level_owner_map,
-};
 use lance_table::format::column_manifest::field_contains_blob;
+use lance_table::format::{DataFile, Fragment, file_top_level_fields, top_level_owner_map};
 use lance_table::transaction::action::{
     Action, AddColumnGroup, AddDataFile, CompositeOperation, DropColumnGroup, FieldRef, Ref,
     TombstoneFieldData, UpdateColumnGroup, UserStep,
@@ -42,9 +40,8 @@ use lance_table::transaction::action::{
 use super::super::regroup_plan::{RegroupColumnGroupsRequest, RegroupPlan};
 use super::{
     CompactionOptions, RepackFileSpec, RepackFragmentRequest, RepackedPlanFiles,
-    cleanup_repacked_plan_files, execute_repack_plan_files,
-    execute_repack_plan_with_output_bases, plan_repack_columns_for_group_actions,
-    plan_repack_columns_with_output_bases,
+    cleanup_repacked_plan_files, execute_repack_plan_files, execute_repack_plan_with_output_bases,
+    plan_repack_columns_for_group_actions, plan_repack_columns_with_output_bases,
 };
 use crate::Dataset;
 use crate::dataset::transaction::{Operation, TransactionBuilder};
@@ -104,11 +101,8 @@ pub async fn regroup_column_groups(
         // The regroup composite carries the V2 group actions that own the new
         // layout, so this plan may place files on bases the current definitions
         // do not name yet.
-        let repack_plan = plan_repack_columns_for_group_actions(
-            dataset,
-            requests,
-            CompactionOptions::default(),
-        )?;
+        let repack_plan =
+            plan_repack_columns_for_group_actions(dataset, requests, CompactionOptions::default())?;
         repacked = execute_repack_plan_files(dataset, repack_plan).await?;
     }
 
@@ -166,15 +160,17 @@ fn build_regroup_actions(plan: &RegroupPlan, repacked: &RepackedPlanFiles) -> Re
 
     // 1. Tombstone the source-group data in each rewritten fragment.
     for rewrite in &plan.rewrites {
-        actions.push(Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
-            Ref::Committed(rewrite.fragment_id),
-            rewrite
-                .tombstone_fields
-                .iter()
-                .map(|field_id| FieldRef::Committed(*field_id))
-                .collect(),
-            false,
-        )));
+        actions.push(Action::TombstoneFieldData(
+            TombstoneFieldData::new_unchecked(
+                Ref::Committed(rewrite.fragment_id),
+                rewrite
+                    .tombstone_fields
+                    .iter()
+                    .map(|field_id| FieldRef::Committed(*field_id))
+                    .collect(),
+                false,
+            ),
+        ));
     }
 
     // 2. Remove departing members from retained groups.
@@ -217,14 +213,12 @@ fn build_regroup_actions(plan: &RegroupPlan, repacked: &RepackedPlanFiles) -> Re
 
     // 4. Bind the new data files.
     for rewrite in &plan.rewrites {
-        let files = files_by_fragment
-            .get(&rewrite.fragment_id)
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "fragment {} was planned for a regroup rewrite but no new files were written",
-                    rewrite.fragment_id
-                ))
-            })?;
+        let files = files_by_fragment.get(&rewrite.fragment_id).ok_or_else(|| {
+            Error::internal(format!(
+                "fragment {} was planned for a regroup rewrite but no new files were written",
+                rewrite.fragment_id
+            ))
+        })?;
         if files.len() != rewrite.files.len() {
             return Err(Error::internal(format!(
                 "fragment {} planned {} result-group files but the repack wrote {}",
@@ -665,7 +659,12 @@ mod tests {
         ArrowField::new(name, DataType::Int32, true)
     }
 
-    type FalseBaseFixture = (Schema, HashMap<i32, usize>, Vec<Option<u32>>, HashMap<i32, i32>);
+    type FalseBaseFixture = (
+        Schema,
+        HashMap<i32, usize>,
+        Vec<Option<u32>>,
+        HashMap<i32, i32>,
+    );
 
     /// One group on a false base, one root group and an ungrouped blob.
     fn false_base_fixture() -> FalseBaseFixture {

@@ -1187,11 +1187,12 @@ impl<'a> CommitBuilder<'a> {
         // A create may be expressed as a V2 action set (read version 0); every
         // other action set, like every other operation besides Overwrite and
         // Clone, needs an existing dataset.
-        let creates_dataset = matches!(
-            transaction.operation,
-            Operation::Overwrite { .. } | Operation::Clone { .. }
-        ) || (matches!(transaction.operation, Operation::CompositeOperation(_))
-            && transaction.read_version == 0);
+        let creates_dataset =
+            matches!(
+                transaction.operation,
+                Operation::Overwrite { .. } | Operation::Clone { .. }
+            ) || (matches!(transaction.operation, Operation::CompositeOperation(_))
+                && transaction.read_version == 0);
         if dest.table().is_none() && !creates_dataset {
             return Err(Error::dataset_not_found(
                 base_path.to_string(),

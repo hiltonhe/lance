@@ -936,9 +936,7 @@ impl Dataset {
                 ) || !params.column_group_specs.is_empty());
             let appends_to_grouped = matches!(params.mode, WriteMode::Append)
                 && match &dest {
-                    WriteDestination::Dataset(dataset) => {
-                        dataset.manifest.has_column_groups()
-                    }
+                    WriteDestination::Dataset(dataset) => dataset.manifest.has_column_groups(),
                     WriteDestination::Uri(uri) => Self::open(uri)
                         .await
                         .map(|dataset| dataset.manifest.has_column_groups())

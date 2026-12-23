@@ -30,6 +30,10 @@ use object_store::path::Path;
 use tracing::info;
 
 use super::bases::blob_base_resolver;
+use super::create_groups::{
+    CreateGroupPlan, is_groupable_top_level, is_v2_create, is_v2_overwrite, plan_create_groups,
+    plan_group_base_ids, plan_group_field_ids, plan_overwrite_groups,
+};
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
@@ -38,13 +42,7 @@ use super::schema::{
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
-use super::create_groups::{
-    CreateGroupPlan, is_v2_create, is_v2_overwrite, plan_create_groups, plan_group_base_ids,
-    plan_group_field_ids, plan_overwrite_groups, is_groupable_top_level,
-};
-use super::{
-    ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
-};
+use super::{ColumnGroupMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats};
 use crate::Table;
 use crate::blob::{
     BlobPayloadInventory, ExternalBaseResolver, SidecarRewrite, prepared_to_logical_blob_schema,
@@ -185,8 +183,9 @@ fn planned_write_groups(
         }
         _ => None,
     };
-    let has_persisted_groups =
-        persisted_definitions.as_ref().is_some_and(|definitions| !definitions.is_empty());
+    let has_persisted_groups = persisted_definitions
+        .as_ref()
+        .is_some_and(|definitions| !definitions.is_empty());
 
     if has_persisted_groups {
         // A single-file write cannot place each group's columns on the group's

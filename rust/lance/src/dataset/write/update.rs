@@ -1407,12 +1407,10 @@ impl UpdateJob {
         // Repairing keeps grouping from silently degrading for later versions.
         let mut new_dataset = new_dataset;
         if had_column_groups {
-            Box::pin(
-                crate::dataset::optimize::regroup_columns_preserving_groups(
-                    &mut new_dataset,
-                    &crate::dataset::optimize::CompactionOptions::default(),
-                ),
-            )
+            Box::pin(crate::dataset::optimize::regroup_columns_preserving_groups(
+                &mut new_dataset,
+                &crate::dataset::optimize::CompactionOptions::default(),
+            ))
             .await?;
         }
 

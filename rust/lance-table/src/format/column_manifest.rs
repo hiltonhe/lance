@@ -1703,8 +1703,7 @@ mod tests {
             "no group may reference the lineage file"
         );
         assert_eq!(
-            split.groups[0].fragments[0].files[0].path,
-            "col.lance",
+            split.groups[0].fragments[0].files[0].path, "col.lance",
             "the schema file still moves into its group"
         );
     }
@@ -1778,17 +1777,13 @@ mod tests {
                 "path {path} should be rejected"
             );
         }
-        assert!(
-            validate_ref_pointers(&[reference("_column_manifests/00/a.manifest")]).is_ok()
-        );
+        assert!(validate_ref_pointers(&[reference("_column_manifests/00/a.manifest")]).is_ok());
         // Duplicate group ids are pointer errors too.
         let mut duplicate = reference("_column_manifests/00/b.manifest");
         duplicate.group_id = 0;
-        let error = validate_ref_pointers(&[
-            reference("_column_manifests/00/a.manifest"),
-            duplicate,
-        ])
-        .unwrap_err();
+        let error =
+            validate_ref_pointers(&[reference("_column_manifests/00/a.manifest"), duplicate])
+                .unwrap_err();
         assert!(
             error.to_string().contains("duplicate column group id 0"),
             "{error}"
@@ -1905,7 +1900,10 @@ mod tests {
             .iter()
             .find(|definition| definition.field_ids == vec![0, 1])
             .expect("carried group");
-        assert_eq!(carried.group_id, 7, "carried id need not equal min(field_ids)");
+        assert_eq!(
+            carried.group_id, 7,
+            "carried id need not equal min(field_ids)"
+        );
         let ids: HashSet<u32> = split
             .root
             .column_groups
@@ -2380,7 +2378,9 @@ mod tests {
         let error = legacy.reassemble_column_groups(&split.groups).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
 
@@ -2536,11 +2536,11 @@ mod tests {
         let mut groups = split.groups;
         groups[1].field_ids = vec![2, 0];
         let wanted: HashSet<i32> = [2].into_iter().collect();
-        let error = split
-            .root
-            .assemble_projected(&groups, &wanted)
-            .unwrap_err();
-        assert!(error.to_string().contains("field ids do not match"), "{error}");
+        let error = split.root.assemble_projected(&groups, &wanted).unwrap_err();
+        assert!(
+            error.to_string().contains("field ids do not match"),
+            "{error}"
+        );
 
         groups[1].field_ids = vec![2];
         let partial = split.root.assemble_projected(&groups, &wanted).unwrap();
@@ -2666,10 +2666,7 @@ mod tests {
         let matching = grouped(
             manifest(
                 2,
-                vec![fragment(
-                    0,
-                    vec![file_on_base("a.lance", &[0], Some(7))],
-                )],
+                vec![fragment(0, vec![file_on_base("a.lance", &[0], Some(7))])],
             ),
             vec![
                 ColumnGroupDefinition {

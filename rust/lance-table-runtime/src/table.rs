@@ -20,8 +20,8 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
-use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::commit::{CommitHandler, ManifestLocation, VersionTagResolver};
+use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
 use prost::Message;
@@ -652,8 +652,7 @@ impl<'a> TableView<'a> {
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
         let storage = self.state.to_storage();
-        let manifest = Table::get_manifest(&storage, &location, &self.state.session)
-        .await?;
+        let manifest = Table::get_manifest(&storage, &location, &self.state.session).await?;
         self.ensure_branch_exists().await?;
         Ok((manifest, location))
     }
@@ -983,8 +982,7 @@ impl TableState {
                 return Ok(None);
             }
             let storage = self.to_storage();
-            match load_manifest_for_read(&storage, &location).await
-            {
+            match load_manifest_for_read(&storage, &location).await {
                 Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
                     Err(Error::corrupt_file(
                         location.path,

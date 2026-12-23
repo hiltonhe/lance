@@ -666,8 +666,8 @@ fn plan_q4_file_moves(
             }
             let mut target_file = file.clone();
             target_file.base_id = None;
-            let keeps_existing_mapping = file.column_indices.is_empty()
-                || file.column_indices.len() == file.fields.len();
+            let keeps_existing_mapping =
+                file.column_indices.is_empty() || file.column_indices.len() == file.fields.len();
             if full_file && keeps_existing_mapping {
                 // Keep the file's column mapping; the action's field list is
                 // the original field list.
@@ -747,9 +747,10 @@ async fn q4_source_base(
         return Ok(previous_base);
     }
     let indices = load_all_indices(dataset).await?;
-    if indices.iter().any(|index| {
-        index.column_group_id == Some(definition.group_id) && index.base_id.is_none()
-    }) {
+    if indices
+        .iter()
+        .any(|index| index.column_group_id == Some(definition.group_id) && index.base_id.is_none())
+    {
         return Ok(None);
     }
     Ok(definition.base_id)
@@ -862,24 +863,24 @@ pub(super) async fn move_column_group_with_limit(
                 .resolve_data_file_location(&file_move.source_file)
                 .await?;
             let bytes = source_store.read_one_all(&source_path).await?;
-            let target_path = target_dir
-                .clone()
-                .join(file_move.source_file.path.as_str());
+            let target_path = target_dir.clone().join(file_move.source_file.path.as_str());
             target_store.put(&target_path, &bytes).await?;
         }
 
         let mut actions = Vec::with_capacity(moves.len() * 2 + 1);
         for file_move in &moves {
-            actions.push(Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
-                Ref::Committed(file_move.fragment_id),
-                file_move
-                    .group_fields
-                    .iter()
-                    .copied()
-                    .map(FieldRef::Committed)
-                    .collect(),
-                false,
-            )));
+            actions.push(Action::TombstoneFieldData(
+                TombstoneFieldData::new_unchecked(
+                    Ref::Committed(file_move.fragment_id),
+                    file_move
+                        .group_fields
+                        .iter()
+                        .copied()
+                        .map(FieldRef::Committed)
+                        .collect(),
+                    false,
+                ),
+            ));
         }
         for file_move in &moves {
             actions.push(Action::AddDataFile(AddDataFile::try_new_unchecked(
@@ -916,11 +917,7 @@ pub(super) async fn move_column_group_with_limit(
 
     if source_base != target {
         dataset
-            .relocate_colocated_group_indices(
-                definition.group_id,
-                source_base,
-                target_base,
-            )
+            .relocate_colocated_group_indices(definition.group_id, source_base, target_base)
             .await?;
     }
     Ok(())
@@ -1153,10 +1150,9 @@ pub(super) async fn name_column_group(
                 .to_string(),
         ));
     }
-    let current = dataset
-        .manifest
-        .group_by_id(group_id)?
-        .ok_or_else(|| Error::invalid_input(format!("column group id {group_id} does not exist")))?;
+    let current = dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
+        Error::invalid_input(format!("column group id {group_id} does not exist"))
+    })?;
     // Renaming to the key the group already has is a no-op: return before
     // building an UpdateColumnGroup (which refuses unchanged definitions) so a
     // retried rename commits nothing instead of creating an empty version.
@@ -11450,9 +11446,7 @@ mod test {
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::scalar::ScalarIndexParams;
-        use lance_table::format::{
-            BasePath, ColumnManifest, IndexMetadata,
-        };
+        use lance_table::format::{BasePath, ColumnManifest, IndexMetadata};
         use lance_table::io::column_manifest::read_column_manifest_checked;
         use lance_table::io::manifest::read_manifest_indexes;
 
@@ -11483,9 +11477,7 @@ mod test {
                 .map(|fragment| {
                     let base = (fragment * 1000) as i32;
                     let columns = vec![
-                        Arc::new(Int32Array::from_iter_values(
-                            0..ROWS as i32,
-                        )) as ArrayRef,
+                        Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef,
                         Arc::new(Int32Array::from_iter_values(
                             (100 + base)..(100 + base + ROWS as i32),
                         )) as ArrayRef,
@@ -11688,14 +11680,7 @@ mod test {
             let dir = TempStrDir::default();
             let uri = dir.as_ref();
             let (mut dataset, bases) = write_q4_dataset(uri).await;
-            add_named_group(
-                &mut dataset,
-                NAMED,
-                "a",
-                &["tl_red"],
-                Some(bases.base1_id),
-            )
-            .await;
+            add_named_group(&mut dataset, NAMED, "a", &["tl_red"], Some(bases.base1_id)).await;
 
             let before = dataset.list_column_groups().unwrap();
             let moved_before = group_info(&dataset, "traffic_light");
@@ -11774,14 +11759,7 @@ mod test {
             let dir = TempStrDir::default();
             let uri = dir.as_ref();
             let (mut dataset, bases) = write_q4_dataset(uri).await;
-            add_named_group(
-                &mut dataset,
-                NAMED,
-                "a",
-                &["tl_red"],
-                Some(bases.base1_id),
-            )
-            .await;
+            add_named_group(&mut dataset, NAMED, "a", &["tl_red"], Some(bases.base1_id)).await;
             let group = group_info(&dataset, "traffic_light");
             dataset
                 .create_index_on_base(
@@ -11912,10 +11890,7 @@ mod test {
                 .index_dir_for_base(Some(bases.base2_id))
                 .unwrap()
                 .join(uuid.to_string());
-            let final_target_store = finished
-                .object_store(Some(bases.base2_id))
-                .await
-                .unwrap();
+            let final_target_store = finished.object_store(Some(bases.base2_id)).await.unwrap();
             for file in &files {
                 assert!(
                     final_target_store
@@ -12082,7 +12057,10 @@ mod test {
             );
             let old = reopened.checkout_version(version_before).await.unwrap();
             assert_eq!(group_info(&old, "root_group").base_id, None);
-            assert_eq!(index_by_name(&old, "fast_a").await.base_id, Some(bases.base2_id));
+            assert_eq!(
+                index_by_name(&old, "fast_a").await.base_id,
+                Some(bases.base2_id)
+            );
             assert_eq!(int_values(&old, "a").await, expected_a);
         }
 
@@ -12093,14 +12071,7 @@ mod test {
             let dir = TempStrDir::default();
             let uri = dir.as_ref();
             let (mut dataset, bases) = write_q4_dataset(uri).await;
-            add_named_group(
-                &mut dataset,
-                NAMED,
-                "a",
-                &["tl_red"],
-                Some(bases.base1_id),
-            )
-            .await;
+            add_named_group(&mut dataset, NAMED, "a", &["tl_red"], Some(bases.base1_id)).await;
             let version_before = dataset.version_id();
             let error = dataset
                 .move_column_group("traffic_light", "v1", 99)
@@ -12162,10 +12133,7 @@ mod test {
                 "{error}"
             );
             assert_eq!(dataset.version_id(), version_before);
-            assert_eq!(
-                group_info(&dataset, "traffic_light").base_id,
-                Some(data_id)
-            );
+            assert_eq!(group_info(&dataset, "traffic_light").base_id, Some(data_id));
             assert_eq!(
                 std::fs::read_dir(true_base.path()).unwrap().count(),
                 0,
@@ -12180,14 +12148,7 @@ mod test {
             let dir = TempStrDir::default();
             let uri = dir.as_ref();
             let (mut dataset, bases) = write_q4_dataset(uri).await;
-            add_named_group(
-                &mut dataset,
-                NAMED,
-                "a",
-                &["tl_red"],
-                Some(bases.base1_id),
-            )
-            .await;
+            add_named_group(&mut dataset, NAMED, "a", &["tl_red"], Some(bases.base1_id)).await;
             let group = group_info(&dataset, "traffic_light");
             let file_count: usize = group_object(&dataset, group.group_id)
                 .await
@@ -12210,8 +12171,7 @@ mod test {
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
             let message = error.to_string();
             assert!(
-                message.contains("Q4 data action limit")
-                    && message.contains("resource limit"),
+                message.contains("Q4 data action limit") && message.contains("resource limit"),
                 "{message}"
             );
             assert_eq!(

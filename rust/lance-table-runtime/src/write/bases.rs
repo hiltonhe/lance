@@ -457,16 +457,12 @@ pub async fn resolve_registered_base_targets(
         if !seen.insert(base_id) {
             continue;
         }
-        let base = dataset
-            .manifest
-            .base_paths
-            .get(&base_id)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "column-group write targets base id {base_id}, which is not registered in \
+        let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column-group write targets base id {base_id}, which is not registered in \
                      the dataset's base_paths"
-                ))
-            })?;
+            ))
+        })?;
         if base.is_dataset_root {
             return Err(Error::invalid_input(format!(
                 "base id {base_id} at '{}' is a dataset-root-layout (is_dataset_root=true) \

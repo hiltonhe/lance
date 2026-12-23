@@ -172,8 +172,7 @@ async fn distributed_cleanup_rejects_grouped_table_with_base_without_deleting() 
         "expected NotSupported, got {error:?}"
     );
     assert!(
-        error.to_string().contains("column groups")
-            || error.to_string().contains("data-only base"),
+        error.to_string().contains("column groups") || error.to_string().contains("data-only base"),
         "unexpected message: {error}"
     );
 
@@ -321,12 +320,11 @@ async fn explain_and_execute_agree_on_base_group_manifests() {
     let explanation = dataset.cleanup(policy.clone()).explain().await.unwrap();
     assert!(explanation.stats.column_manifests_removed >= 1);
     assert!(
-        explanation
-            .candidate_files
-            .iter()
-            .any(|candidate| candidate.path.ends_with("aged.manifest")
-                && candidate.kind == CleanupFileKind::GroupManifest
-                && candidate.unverified),
+        explanation.candidate_files.iter().any(|candidate| candidate
+            .path
+            .ends_with("aged.manifest")
+            && candidate.kind == CleanupFileKind::GroupManifest
+            && candidate.unverified),
         "Explain must list the aged base group manifest: {:?}",
         explanation.candidate_files
     );
@@ -375,7 +373,12 @@ async fn base_index_directories_follow_retained_references() {
     let batch = grouped_batch();
     let params = WriteParams {
         column_groups: ColumnGroupMode::Fixed(1),
-        initial_bases: Some(vec![BasePath::new(1, base.as_str().to_string(), None, false)]),
+        initial_bases: Some(vec![BasePath::new(
+            1,
+            base.as_str().to_string(),
+            None,
+            false,
+        )]),
         skip_auto_cleanup: true,
         ..Default::default()
     };
@@ -509,10 +512,7 @@ async fn base_sweep_preserves_uuid_named_sidecar_and_data_directories() {
         "empty preassigned UUID directory must survive base index sweep"
     );
     let _ = stats;
-    assert_eq!(
-        Dataset::open(uri).await.unwrap().version_id(),
-        current
-    );
+    assert_eq!(Dataset::open(uri).await.unwrap().version_id(), current);
 }
 
 /// P1-1/P2-2: an unreferenced index-only directory (no manifest names its
@@ -555,13 +555,14 @@ async fn unknown_orphan_index_directory_requires_age_or_delete_unverified() {
     // Once old enough, the index-only shape plus age makes it an unverified
     // candidate. Explain and Execute agree.
     set_mtime(&orphan_index, 86_400);
-    let explanation = dataset.cleanup(CleanupPolicy {
-        before_version: Some(current),
-        ..Default::default()
-    })
-    .explain()
-    .await
-    .unwrap();
+    let explanation = dataset
+        .cleanup(CleanupPolicy {
+            before_version: Some(current),
+            ..Default::default()
+        })
+        .explain()
+        .await
+        .unwrap();
     assert!(
         explanation.candidate_files.iter().any(|candidate| {
             candidate.path.ends_with("index.idx")
@@ -580,7 +581,10 @@ async fn unknown_orphan_index_directory_requires_age_or_delete_unverified() {
         .execute()
         .await
         .unwrap();
-    assert!(!orphan_dir.exists(), "aged index-only orphan should be reclaimed");
+    assert!(
+        !orphan_dir.exists(),
+        "aged index-only orphan should be reclaimed"
+    );
 }
 
 #[test]
@@ -594,8 +598,7 @@ fn base_relative_path_fails_closed_outside_base() {
         "_column_manifests/ab/hash.manifest"
     );
     let outside = Path::parse("tmp/other/_column_manifests/ab/hash.manifest").unwrap();
-    let error = crate::dataset::cleanup::deletion::base_relative_path(&base, &outside)
-        .unwrap_err();
+    let error = crate::dataset::cleanup::deletion::base_relative_path(&base, &outside).unwrap_err();
     assert!(
         error.to_string().contains("outside registered base"),
         "unexpected error: {error}"
@@ -787,7 +790,10 @@ async fn cleanup_protects_indexes_when_b_summary_lacks_content_identity() {
         .await
         .unwrap();
     assert_eq!(global.column_group_id, None);
-    dataset.move_index_to_base("root_label_idx", 1).await.unwrap();
+    dataset
+        .move_index_to_base("root_label_idx", 1)
+        .await
+        .unwrap();
     let root_global = dataset
         .create_index(
             &["value"],
@@ -934,33 +940,38 @@ async fn cleanup_protects_indexes_when_b_summary_lacks_content_identity() {
 
     // Cleanup protects the live index directories and files even though the
     // root summary (and the group object) carry no digest.
-    let protected = ["root_label_idx", "owned_base_idx", "root_group_idx", "root_global_idx"]
-        .map(|name| {
-            let index = live
-                .iter()
-                .find(|index| index.name == name)
-                .unwrap_or_else(|| panic!("missing live index {name}"));
-            // `index_dir_for_base` returns an object-store path (absolute local
-            // paths lose their leading slash), so build the local filesystem
-            // location from the recorded base root instead.
-            let base_root = match index.base_id {
-                Some(base_id) => dataset
-                    .manifest()
-                    .base_paths
-                    .get(&base_id)
-                    .unwrap_or_else(|| panic!("{name} lives on unregistered base {base_id}"))
-                    .path
-                    .clone(),
-                None => temp.as_str().to_string(),
-            };
-            let dir = match index.base_id {
-                Some(_) => StdPath::new(base_root.as_str()).join(index.uuid.to_string()),
-                None => StdPath::new(base_root.as_str())
-                    .join("_indices")
-                    .join(index.uuid.to_string()),
-            };
-            (name, dir)
-        });
+    let protected = [
+        "root_label_idx",
+        "owned_base_idx",
+        "root_group_idx",
+        "root_global_idx",
+    ]
+    .map(|name| {
+        let index = live
+            .iter()
+            .find(|index| index.name == name)
+            .unwrap_or_else(|| panic!("missing live index {name}"));
+        // `index_dir_for_base` returns an object-store path (absolute local
+        // paths lose their leading slash), so build the local filesystem
+        // location from the recorded base root instead.
+        let base_root = match index.base_id {
+            Some(base_id) => dataset
+                .manifest()
+                .base_paths
+                .get(&base_id)
+                .unwrap_or_else(|| panic!("{name} lives on unregistered base {base_id}"))
+                .path
+                .clone(),
+            None => temp.as_str().to_string(),
+        };
+        let dir = match index.base_id {
+            Some(_) => StdPath::new(base_root.as_str()).join(index.uuid.to_string()),
+            None => StdPath::new(base_root.as_str())
+                .join("_indices")
+                .join(index.uuid.to_string()),
+        };
+        (name, dir)
+    });
     for (name, dir) in &protected {
         assert!(
             dir.is_dir(),
@@ -1072,11 +1083,7 @@ async fn cleanup_allows_a_root_group_mirror_and_rejects_uuid_conflicts() {
 
     let opened = Dataset::open(uri).await.unwrap();
     let loaded = opened.load_indices().await.unwrap();
-    assert_eq!(
-        loaded.len(),
-        1,
-        "the mirror collapses to one segment entry"
-    );
+    assert_eq!(loaded.len(), 1, "the mirror collapses to one segment entry");
     assert_eq!(loaded[0].uuid, owned.uuid);
     assert_eq!(loaded[0].column_group_id, owned.column_group_id);
     assert_eq!(loaded[0].base_id, owned.base_id);
@@ -1136,7 +1143,10 @@ async fn cleanup_allows_a_root_group_mirror_and_rejects_uuid_conflicts() {
             .await
             .expect_err("a conflicting root copy must fail closed");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-        assert!(error.to_string().contains(&owned.uuid.to_string()), "{error}");
+        assert!(
+            error.to_string().contains(&owned.uuid.to_string()),
+            "{error}"
+        );
         assert!(
             error.to_string().contains("must name one logical index"),
             "{error}"
@@ -1151,7 +1161,10 @@ async fn cleanup_allows_a_root_group_mirror_and_rejects_uuid_conflicts() {
             .await
             .expect_err("cleanup must fail closed on a conflicting root copy");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-        assert!(error.to_string().contains(&owned.uuid.to_string()), "{error}");
+        assert!(
+            error.to_string().contains(&owned.uuid.to_string()),
+            "{error}"
+        );
         assert!(
             error.to_string().contains("must name one logical index"),
             "{error}"
@@ -1205,7 +1218,10 @@ async fn cleanup_rejects_a_duplicate_uuid_across_group_objects() {
         .await
         .expect_err("a duplicate UUID across group objects must fail closed");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains(&owned.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
     assert!(
         error.to_string().contains("must name one logical index")
             || error.to_string().contains("duplicate index segment UUID"),
@@ -1221,7 +1237,10 @@ async fn cleanup_rejects_a_duplicate_uuid_across_group_objects() {
         .await
         .expect_err("cleanup must fail closed on a duplicate UUID across group objects");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains(&owned.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
     assert!(
         error.to_string().contains("duplicate index segment UUID"),
         "{error}"
@@ -1273,12 +1292,18 @@ async fn cleanup_rejects_a_root_only_duplicate_uuid() {
         .await
         .expect_err("a duplicate root UUID must fail closed");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains(&index.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&index.uuid.to_string()),
+        "{error}"
+    );
     assert!(
         error.to_string().contains("duplicate index segment UUID"),
         "{error}"
     );
-    assert!(error.to_string().contains("the root index section"), "{error}");
+    assert!(
+        error.to_string().contains("the root index section"),
+        "{error}"
+    );
 
     let error = opened
         .cleanup(CleanupPolicy {
@@ -1289,10 +1314,16 @@ async fn cleanup_rejects_a_root_only_duplicate_uuid() {
         .await
         .expect_err("cleanup must fail closed on a root-only duplicate UUID");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains(&index.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&index.uuid.to_string()),
+        "{error}"
+    );
     assert!(
         error.to_string().contains("duplicate index segment UUID"),
         "{error}"
     );
-    assert!(error.to_string().contains("the root index section"), "{error}");
+    assert!(
+        error.to_string().contains("the root index section"),
+        "{error}"
+    );
 }

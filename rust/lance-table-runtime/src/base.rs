@@ -520,9 +520,7 @@ impl GroupManifestResolver for TableStorage {
         base_paths: &'a HashMap<u32, BasePath>,
         base_id: u32,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = Result<(Arc<ObjectStore>, Path)>> + Send + 'a>,
     > {
         Box::pin(self.group_base_location(base_paths, base_id))
     }

@@ -9273,11 +9273,13 @@ mod tests {
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"
         );
-        assert!(error.to_string().contains("the root index section"), "{error}");
+        assert!(
+            error.to_string().contains("the root index section"),
+            "{error}"
+        );
 
         let mut indices = vec![root.clone()];
-        let error =
-            merge_group_indices(&mut indices, vec![root.clone(), root], true).unwrap_err();
+        let error = merge_group_indices(&mut indices, vec![root.clone(), root], true).unwrap_err();
         assert!(
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"

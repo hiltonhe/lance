@@ -317,7 +317,10 @@ mod tests {
                 matches!(error, Error::NotSupported { .. }),
                 "{name}: {error}"
             );
-            assert!(error.to_string().contains("column-group"), "{name}: {error}");
+            assert!(
+                error.to_string().contains("column-group"),
+                "{name}: {error}"
+            );
         }
     }
 

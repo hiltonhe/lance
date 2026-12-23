@@ -78,12 +78,15 @@ pub(super) async fn append_group_indices(
         if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
             continue;
         }
-        let base_id = base_by_group.get(&reference.group_id).copied().ok_or_else(|| {
-            Error::invalid_input(format!(
-                "column group {} has no definition to resolve its data base",
-                reference.group_id
-            ))
-        })?;
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no definition to resolve its data base",
+                    reference.group_id
+                ))
+            })?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
             base_id,
@@ -96,9 +99,7 @@ pub(super) async fn append_group_indices(
         let group = if let Some(group) = cached {
             group
         } else {
-            let (store, path) = storage
-                .group_manifest_location(manifest, reference)
-                .await?;
+            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
             let group = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -832,8 +833,7 @@ async fn validate_column_group_commits(
         Operation::CreateIndex { new_indices, .. } => indices
             .iter()
             .filter(|index| {
-                !is_system_index(index)
-                    && new_indices.iter().any(|new| new.uuid == index.uuid)
+                !is_system_index(index) && new_indices.iter().any(|new| new.uuid == index.uuid)
             })
             .collect(),
         Operation::CompositeOperation(composite) => {
@@ -845,7 +845,9 @@ async fn validate_column_group_commits(
                 let uuid = segment.parts().uuid;
                 if let Some(metadata) = indices.iter().find(|index| index.uuid == uuid)
                     && !is_system_index(metadata)
-                    && !added.iter().any(|existing: &&IndexMetadata| existing.uuid == uuid)
+                    && !added
+                        .iter()
+                        .any(|existing: &&IndexMetadata| existing.uuid == uuid)
                 {
                     added.push(metadata);
                 }
@@ -862,9 +864,7 @@ async fn validate_column_group_commits(
     // must carry the full content identity.
     let previous = table.load_index_metadata().await?;
     for index in added {
-        let prior = previous
-            .iter()
-            .find(|existing| existing.uuid == index.uuid);
+        let prior = previous.iter().find(|existing| existing.uuid == index.uuid);
         index.validate_column_group_commit(prior)?;
     }
     Ok(())

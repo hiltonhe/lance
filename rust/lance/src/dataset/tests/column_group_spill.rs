@@ -145,7 +145,10 @@ async fn spilled_group_action_commits_decodes_and_is_rebased_over() {
     // The spilled action decodes with its group field and values intact.
     let decoded = committed.read_transaction().await.unwrap().unwrap();
     let Operation::CompositeOperation(operation) = &decoded.operation else {
-        panic!("expected a composite operation, got {:?}", decoded.operation);
+        panic!(
+            "expected a composite operation, got {:?}",
+            decoded.operation
+        );
     };
     let action = operation.iter_actions().next().expect("one action");
     let Action::UpdateColumnGroup(update) = action else {
@@ -182,7 +185,10 @@ async fn spilled_group_action_commits_decodes_and_is_rebased_over() {
         matches!(error, lance_core::Error::RetryableCommitConflict { .. }),
         "unexpected error: {error}"
     );
-    assert!(error.to_string().contains("column groups changed"), "{error}");
+    assert!(
+        error.to_string().contains("column groups changed"),
+        "{error}"
+    );
 
     // Retrying against the latest version lands on top of the spilled commit.
     let retried = CommitBuilder::new(WriteDestination::Dataset(Arc::new(committed.clone())))
@@ -231,7 +237,10 @@ async fn spilled_add_column_group_commits_decodes_and_rebases() {
     // The spilled AddColumnGroup decodes with its local field and group token.
     let decoded = committed.read_transaction().await.unwrap().unwrap();
     let Operation::CompositeOperation(operation) = &decoded.operation else {
-        panic!("expected a composite operation, got {:?}", decoded.operation);
+        panic!(
+            "expected a composite operation, got {:?}",
+            decoded.operation
+        );
     };
     let actions: Vec<&Action> = operation.iter_actions().collect();
     assert_eq!(actions.len(), 2);
@@ -356,7 +365,10 @@ async fn spilled_drop_column_group_commits_decodes_and_rebases() {
     );
     let decoded = dropped.read_transaction().await.unwrap().unwrap();
     let Operation::CompositeOperation(operation) = &decoded.operation else {
-        panic!("expected a composite operation, got {:?}", decoded.operation);
+        panic!(
+            "expected a composite operation, got {:?}",
+            decoded.operation
+        );
     };
     let action = operation.iter_actions().next().expect("one action");
     let Action::DropColumnGroup(drop) = action else {

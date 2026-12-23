@@ -182,9 +182,7 @@ async fn dataset_with_base_group(uri: &str) -> (Dataset, tempfile::TempDir) {
 }
 
 /// Like [`dataset_with_base_group`], with two registered false bases.
-async fn dataset_with_two_bases(
-    uri: &str,
-) -> (Dataset, tempfile::TempDir, tempfile::TempDir) {
+async fn dataset_with_two_bases(uri: &str) -> (Dataset, tempfile::TempDir, tempfile::TempDir) {
     let base1 = tempfile::tempdir().unwrap();
     let base2 = tempfile::tempdir().unwrap();
     let schema = ab_schema();
@@ -237,10 +235,7 @@ async fn publish_keeps_an_explicit_root_global_owner_on_a_group_base() {
         .unwrap();
     // The index starts at the root with no owner. Moving its files to the
     // group's base keeps that explicit `None` owner.
-    dataset
-        .move_index_to_base("tl_red_idx", 1)
-        .await
-        .unwrap();
+    dataset.move_index_to_base("tl_red_idx", 1).await.unwrap();
 
     let reopened = Dataset::open(uri).await.unwrap();
     let (definition, reference) = group_for_field(&reopened, "tl_red");
@@ -368,7 +363,10 @@ async fn publish_writes_the_group_object_on_the_new_base_and_keeps_the_old_one()
         "the old version's group object must stay for old versions"
     );
     let moved_path = base2.path().join(&reference.manifest_path);
-    assert!(moved_path.is_file(), "the new version's group object is on base 2");
+    assert!(
+        moved_path.is_file(),
+        "the new version's group object is on base 2"
+    );
 }
 
 /// Restoring a version written before a group moved to another base reads that
@@ -706,10 +704,7 @@ async fn restore_refuses_missing_and_tampered_group_objects() {
         )
         .unwrap();
         dataset
-            .append(
-                RecordBatchIterator::new(vec![Ok(batch)], schema),
-                None,
-            )
+            .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
             .await
             .unwrap();
         let latest = dataset.version_id();
@@ -772,7 +767,11 @@ async fn loader_reads_groups_from_their_base_and_never_falls_back_to_root() {
 
     // Projection-scoped and lazy opens resolve the group through its base.
     let projected = ProjectedDataset::open(uri, &["tl_red"]).await.unwrap();
-    assert!(column_values(projected.dataset(), "tl_red").await.contains(&0));
+    assert!(
+        column_values(projected.dataset(), "tl_red")
+            .await
+            .contains(&0)
+    );
     let lazy = Dataset::open_lazy(uri).await.unwrap();
     let batches = lazy
         .scan(&["tl_red"])
@@ -936,7 +935,10 @@ async fn direct_write_guards_group_object_references() {
         .unwrap();
     assert_eq!(location.version, base_version + 1);
     let reopened = Dataset::open(uri).await.unwrap();
-    assert_eq!(reopened.manifest().column_groups, dataset.manifest().column_groups);
+    assert_eq!(
+        reopened.manifest().column_groups,
+        dataset.manifest().column_groups
+    );
     assert_eq!(
         reopened.manifest().column_manifests.len(),
         dataset.manifest().column_manifests.len()
@@ -960,7 +962,8 @@ async fn direct_write_guards_group_object_references() {
             .manifest()
             .column_manifests
             .iter()
-            .all(|reference| !reference.manifest_path.is_empty() && reference.manifest_size.is_some()),
+            .all(|reference| !reference.manifest_path.is_empty()
+                && reference.manifest_size.is_some()),
         "publish must fill the content-addressed reference it wrote"
     );
     let (_, reference) = group_for_field(&opened, "tl_red");

@@ -450,11 +450,13 @@ impl Manifest {
     /// A reference that has no definition (or a manifest whose definitions and
     /// references disagree) is an error: a reference carries no membership.
     pub fn group_field_ids(&self, group_id: u32) -> Result<Vec<i32>> {
-        self.group_by_id(group_id)?.map(|definition| definition.field_ids).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "column group {group_id} is referenced without a column-group definition"
-            ))
-        })
+        self.group_by_id(group_id)?
+            .map(|definition| definition.field_ids)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {group_id} is referenced without a column-group definition"
+                ))
+            })
     }
 
     /// The data base of `group_id` from its effective definition.
@@ -463,11 +465,13 @@ impl Manifest {
     /// to the root would silently read or write a group object in the wrong
     /// place.
     pub fn group_base_id(&self, group_id: u32) -> Result<Option<u32>> {
-        self.group_by_id(group_id)?.map(|definition| definition.base_id).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "column group {group_id} is referenced without a column-group definition"
-            ))
-        })
+        self.group_by_id(group_id)?
+            .map(|definition| definition.base_id)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {group_id} is referenced without a column-group definition"
+                ))
+            })
     }
 }
 
@@ -1120,7 +1124,9 @@ mod tests {
         let error = validate_definitions_and_refs(&[], &refs).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
         validate_definitions_and_refs(&[], &[]).unwrap();
@@ -1142,20 +1148,28 @@ mod tests {
         let duplicated = vec![reference(0), reference(0)];
         let error = validate_definitions_and_refs(&definitions, &duplicated).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("duplicate column group id 0"),
+            error.to_string().contains("duplicate column group id 0"),
             "{error}"
         );
         // Unsafe and duplicate manifest paths are rejected as pointer errors.
         let mut unsafe_path = refs.clone();
         unsafe_path[0].manifest_path = "../escape.manifest".to_string();
         let error = validate_definitions_and_refs(&definitions, &unsafe_path).unwrap_err();
-        assert!(error.to_string().contains("invalid column-group manifest path"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid column-group manifest path"),
+            "{error}"
+        );
         let mut duplicate_path = refs.clone();
         duplicate_path[1].manifest_path = refs[0].manifest_path.clone();
         let error = validate_definitions_and_refs(&definitions, &duplicate_path).unwrap_err();
-        assert!(error.to_string().contains("duplicate column-group manifest path"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate column-group manifest path"),
+            "{error}"
+        );
         // A mismatched reference id (one definition is unserved).
         let swapped = vec![reference(0), reference(3)];
         let definitions_wrong = vec![
@@ -1164,7 +1178,9 @@ mod tests {
         ];
         let error = validate_definitions_and_refs(&definitions_wrong, &swapped).unwrap_err();
         assert!(
-            error.to_string().contains("has no column-manifest reference"),
+            error
+                .to_string()
+                .contains("has no column-manifest reference"),
             "{error}"
         );
     }
@@ -1314,7 +1330,12 @@ mod tests {
         assert_eq!(manifest.group_base_id(4).unwrap(), Some(2));
         assert!(manifest.group_by_id(9).unwrap().is_none());
         let missing = manifest.group_base_id(9).unwrap_err();
-        assert!(missing.to_string().contains("without a column-group definition"), "{missing}");
+        assert!(
+            missing
+                .to_string()
+                .contains("without a column-group definition"),
+            "{missing}"
+        );
         let missing_members = manifest.group_field_ids(9).unwrap_err();
         assert!(
             missing_members
@@ -1350,7 +1371,9 @@ mod tests {
         let error = refs_only.effective_column_groups().unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
         // Definitions without references are invalid, not an empty group set.
@@ -1370,7 +1393,9 @@ mod tests {
         let error = manifest.effective_column_groups().unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
         assert!(manifest.group_field_ids(3).is_err());

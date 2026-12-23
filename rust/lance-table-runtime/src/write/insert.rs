@@ -31,16 +31,15 @@ use crate::commit::{
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
+use super::bases::resolve_registered_base_targets;
+use super::create_groups::{
+    build_create_actions, build_overwrite_actions, create_operation, is_v2_create, is_v2_overwrite,
+    overwrite_operation, plan_create_groups, plan_group_base_ids, plan_overwrite_groups,
+};
 use super::schema::{
     check_write_schema_compatible, convert_stream_to_table_representation,
     resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
     validate_write_input_schema,
-};
-use super::bases::resolve_registered_base_targets;
-use super::create_groups::{
-    build_create_actions, build_overwrite_actions, create_operation, is_v2_create,
-    is_v2_overwrite, overwrite_operation, plan_create_groups, plan_group_base_ids,
-    plan_overwrite_groups,
 };
 use super::{
     ColumnGroupMode, FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn,
@@ -539,10 +538,9 @@ impl<'a> InsertBuilder<'a> {
                 }
                 // A V2 create's files live in its AddDataFile actions; the
                 // writer kept the fragments so a failed commit can reclaim them.
-                Operation::CompositeOperation(_) => context
-                    .written_fragments
-                    .clone()
-                    .unwrap_or_default(),
+                Operation::CompositeOperation(_) => {
+                    context.written_fragments.clone().unwrap_or_default()
+                }
                 _ => Vec::new(),
             };
             let artifacts = CommitArtifacts::new()
@@ -685,10 +683,7 @@ impl<'a> InsertBuilder<'a> {
             })?;
             let plan =
                 plan_overwrite_groups(&context.params, &schema, &dataset.manifest.base_paths)?;
-            let base_ids: Vec<u32> = plan_group_base_ids(&plan)
-                .into_iter()
-                .flatten()
-                .collect();
+            let base_ids: Vec<u32> = plan_group_base_ids(&plan).into_iter().flatten().collect();
             let targets = resolve_registered_base_targets(dataset, &base_ids).await?;
             (!targets.is_empty()).then_some(targets)
         } else {
@@ -746,8 +741,7 @@ impl<'a> InsertBuilder<'a> {
                 match write_result {
                     Ok(written_schema) => (fragments, written_schema),
                     Err(error) => {
-                        let mut cleanup_targets =
-                            target_base_info.clone().unwrap_or_default();
+                        let mut cleanup_targets = target_base_info.clone().unwrap_or_default();
                         if let Some(initial) = initial_base_targets.as_ref() {
                             for base in initial {
                                 if !cleanup_targets
@@ -875,11 +869,8 @@ impl<'a> InsertBuilder<'a> {
                 let dataset = context.dest.table().ok_or_else(|| {
                     Error::internal("a grouped overwrite did not resolve its destination dataset")
                 })?;
-                let plan = plan_overwrite_groups(
-                    &context.params,
-                    &schema,
-                    &dataset.manifest.base_paths,
-                )?;
+                let plan =
+                    plan_overwrite_groups(&context.params, &schema, &dataset.manifest.base_paths)?;
                 let actions = build_overwrite_actions(&schema, &fragments, &plan)?;
                 overwrite_operation(actions)
             }
@@ -1017,11 +1008,7 @@ impl<'a> InsertBuilder<'a> {
                     ));
                 }
                 // Validate the layout before any data file is written.
-                plan_overwrite_groups(
-                    &context.params,
-                    data_schema,
-                    &dataset.manifest.base_paths,
-                )?;
+                plan_overwrite_groups(&context.params, data_schema, &dataset.manifest.base_paths)?;
             } else if !context.params.column_group_specs.is_empty() {
                 // A plain (L0) overwrite keeps the upstream path: specs would
                 // silently create a layout the table does not have, so they

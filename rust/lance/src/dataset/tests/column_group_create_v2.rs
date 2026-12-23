@@ -13,9 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray,
-};
+use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use lance_core::Error;
 use lance_table::format::{BasePath, ColumnManifest};
@@ -193,7 +191,10 @@ async fn fixed_create_writes_groups_and_files_atomically() {
     // The create commit is the only version: no tail regroup ran.
     assert_eq!(dataset.versions().await.unwrap().len(), 1);
     assert_eq!(
-        dataset.manifest().config.get("lance.column_groups.pack_size"),
+        dataset
+            .manifest()
+            .config
+            .get("lance.column_groups.pack_size"),
         Some(&"4".to_string()),
         "the create persists the routing pack size"
     );
@@ -254,9 +255,16 @@ async fn auto_create_uses_the_default_pack_size() {
     // nearest power of two), giving 13 groups (12 * 8 + 4).
     let members = definition_members(&dataset);
     assert_eq!(members.len(), 13);
-    assert!(members.iter().all(|group| group.len() == 8 || group.len() == 4));
+    assert!(
+        members
+            .iter()
+            .all(|group| group.len() == 8 || group.len() == 4)
+    );
     assert_eq!(
-        dataset.manifest().config.get("lance.column_groups.pack_size"),
+        dataset
+            .manifest()
+            .config
+            .get("lance.column_groups.pack_size"),
         Some(&"8".to_string())
     );
     assert_eq!(dataset.manifest().max_column_group_id, Some(12));
@@ -389,19 +397,30 @@ async fn explicit_specs_place_groups_on_initial_bases() {
     }
     assert_eq!(on_base.get(&1), Some(&2));
     assert_eq!(on_base.get(&2), Some(&2));
-    assert!(!has_lance_file(&dir.path().join("data")), "no group data at root");
-    assert!(has_lance_file(base_a.path()), "group data written to base 1");
-    assert!(has_lance_file(base_b.path()), "group data written to base 2");
+    assert!(
+        !has_lance_file(&dir.path().join("data")),
+        "no group data at root"
+    );
+    assert!(
+        has_lance_file(base_a.path()),
+        "group data written to base 1"
+    );
+    assert!(
+        has_lance_file(base_b.path()),
+        "group data written to base 2"
+    );
 
     for group_id in 0..2 {
         let object = read_group_object(&dataset, group_id).await;
         assert_eq!(object.fragments.len(), 2);
-        assert!(object
-            .fragments
-            .iter()
-            .flat_map(|fragment| fragment.files.iter())
-            .all(|file| file.base_id
-                == dataset.manifest().column_groups[group_id as usize].base_id));
+        assert!(
+            object
+                .fragments
+                .iter()
+                .flat_map(|fragment| fragment.files.iter())
+                .all(|file| file.base_id
+                    == dataset.manifest().column_groups[group_id as usize].base_id)
+        );
     }
 
     let reopened = Dataset::open(uri).await.unwrap();
@@ -439,17 +458,21 @@ async fn initial_bases_register_without_being_used() {
             .collect::<Vec<_>>(),
         vec![1]
     );
-    assert!(dataset
-        .manifest()
-        .column_groups
-        .iter()
-        .all(|definition| definition.base_id.is_none()));
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.files.iter())
-        .all(|file| file.base_id.is_none()));
+    assert!(
+        dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .all(|definition| definition.base_id.is_none())
+    );
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id.is_none())
+    );
     assert!(!has_lance_file(base.path()));
 }
 
@@ -510,11 +533,8 @@ async fn all_null_columns_stay_in_their_group() {
     let id = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
     let nulls = Arc::new(Int32Array::from(vec![None; ROWS])) as ArrayRef;
     let value = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![id, nulls.clone(), nulls, value],
-    )
-    .unwrap();
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![id, nulls.clone(), nulls, value]).unwrap();
     let params = WriteParams {
         column_group_specs: vec![
             spec(None, None, &["id", "maybe_a", "maybe_b"], None),
@@ -689,12 +709,14 @@ async fn blob_columns_stay_at_the_root_and_are_rejected_in_specs() {
         "blob must keep every group at the dataset root: {:?}",
         dataset.manifest().column_groups
     );
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.files.iter())
-        .any(|file| { file.base_id.is_none() && file.fields.contains(&blob_id) }));
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .any(|file| { file.base_id.is_none() && file.fields.contains(&blob_id) })
+    );
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(
         reopened.count_rows(None).await.unwrap(),
@@ -727,12 +749,7 @@ async fn blob_columns_stay_at_the_root_and_are_rejected_in_specs() {
         reject_uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
-            column_group_specs: vec![spec(
-                None,
-                None,
-                &["col_0", "blob"],
-                None,
-            )],
+            column_group_specs: vec![spec(None, None, &["col_0", "blob"], None)],
             ..grouped_params()
         }),
     )
@@ -758,15 +775,19 @@ async fn disabled_create_stays_l0() {
     assert!(dataset.manifest().column_manifests.is_empty());
     assert_eq!(dataset.manifest().max_column_group_id, None);
     assert!(dataset.manifest().base_paths.is_empty());
-    assert!(!dataset
-        .manifest()
-        .config
-        .contains_key("lance.column_groups.pack_size"));
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .all(|fragment| fragment.files.len() == 1));
+    assert!(
+        !dataset
+            .manifest()
+            .config
+            .contains_key("lance.column_groups.pack_size")
+    );
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 1)
+    );
 
     // A plain add on the L0 table keeps the legacy path and creates no groups.
     let mut dataset = dataset;
@@ -846,14 +867,24 @@ async fn invalid_create_specs_are_rejected() {
     // Column listed twice in one spec.
     expect_reject(
         &next_uri(),
-        with_specs(vec![spec(None, None, &["col_0", "col_0", "col_1", "col_2", "col_3"], None)]),
+        with_specs(vec![spec(
+            None,
+            None,
+            &["col_0", "col_0", "col_1", "col_2", "col_3"],
+            None,
+        )]),
         "more than one column group",
     )
     .await;
     // Unknown column.
     expect_reject(
         &next_uri(),
-        with_specs(vec![spec(None, None, &["col_0", "col_1", "nope", "col_2", "col_3"], None)]),
+        with_specs(vec![spec(
+            None,
+            None,
+            &["col_0", "col_1", "nope", "col_2", "col_3"],
+            None,
+        )]),
         "not a top-level column",
     )
     .await;
@@ -867,7 +898,12 @@ async fn invalid_create_specs_are_rejected() {
     // Name without version.
     expect_reject(
         &next_uri(),
-        with_specs(vec![spec(Some("keyed"), None, &["col_0", "col_1", "col_2", "col_3"], None)]),
+        with_specs(vec![spec(
+            Some("keyed"),
+            None,
+            &["col_0", "col_1", "col_2", "col_3"],
+            None,
+        )]),
         "both name and version",
     )
     .await;
@@ -1082,11 +1118,17 @@ async fn create_with_stable_row_ids_and_auto_cleanup() {
         Some(&"5".to_string())
     );
     assert_eq!(
-        dataset.manifest().config.get("lance.auto_cleanup.older_than"),
+        dataset
+            .manifest()
+            .config
+            .get("lance.auto_cleanup.older_than"),
         Some(&"3days".to_string())
     );
     assert_eq!(
-        dataset.manifest().config.get("lance.column_groups.pack_size"),
+        dataset
+            .manifest()
+            .config
+            .get("lance.column_groups.pack_size"),
         Some(&"2".to_string())
     );
     assert_eq!(dataset.manifest().column_groups.len(), 2);
@@ -1132,10 +1174,16 @@ async fn sharded_create_roundtrips() {
         .iter()
         .map(|field| field.id)
         .collect();
-    assert_eq!(expected_fields, schema_fields, "sharding covers every field");
+    assert_eq!(
+        expected_fields, schema_fields,
+        "sharding covers every field"
+    );
     for group_id in 0..2 {
         let object = read_group_object(&reopened, group_id).await;
-        assert_eq!(object.field_ids, created_groups[group_id as usize].field_ids);
+        assert_eq!(
+            object.field_ids,
+            created_groups[group_id as usize].field_ids
+        );
         assert_eq!(object.fragments.len(), 2);
     }
     for column in 0..4 {

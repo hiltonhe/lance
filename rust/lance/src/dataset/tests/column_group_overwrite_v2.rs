@@ -56,9 +56,7 @@ fn flat_batches(
             let arrays = (0..columns)
                 .map(|column| {
                     Arc::new(Int32Array::from_iter_values(
-                        (0..ROWS).map(|row| {
-                            offset + (fragment * 100 + column * 10 + row) as i32
-                        }),
+                        (0..ROWS).map(|row| offset + (fragment * 100 + column * 10 + row) as i32),
                     )) as ArrayRef
                 })
                 .collect::<Vec<_>>();
@@ -108,12 +106,7 @@ fn overwrite_params(specs: Vec<CreateColumnGroupSpec>) -> WriteParams {
     }
 }
 
-async fn create_flat(
-    uri: &str,
-    columns: usize,
-    fragments: usize,
-    params: WriteParams,
-) -> Dataset {
+async fn create_flat(uri: &str, columns: usize, fragments: usize, params: WriteParams) -> Dataset {
     let schema = flat_schema(columns);
     let batches = flat_batches(&schema, columns, fragments, 0);
     Dataset::write(
@@ -266,7 +259,11 @@ async fn overwrite_of_a_grouped_table_without_specs_is_rejected() {
             definitions,
             "case {case}"
         );
-        assert_eq!(column_values(&reopened, "col_1").await, expected, "case {case}");
+        assert_eq!(
+            column_values(&reopened, "col_1").await,
+            expected,
+            "case {case}"
+        );
     }
 }
 
@@ -343,18 +340,25 @@ async fn overwrite_of_an_empty_b_layout_requires_specs_and_keeps_the_high_water(
             .collect::<Vec<_>>(),
         vec![high_water + 1, high_water + 2]
     );
-    assert_eq!(
-        dataset.manifest().max_column_group_id,
-        Some(high_water + 2)
-    );
-    let top: Vec<i32> = dataset.schema().fields.iter().map(|field| field.id).collect();
-    assert_eq!(definition_members(&dataset), vec![vec![top[0]], vec![top[1]]]);
-    assert!(dataset.manifest().column_manifests.len() == 2);
-    assert!(dataset
-        .manifest()
-        .column_manifests
+    assert_eq!(dataset.manifest().max_column_group_id, Some(high_water + 2));
+    let top: Vec<i32> = dataset
+        .schema()
+        .fields
         .iter()
-        .all(|reference| !reference.manifest_path.is_empty()));
+        .map(|field| field.id)
+        .collect();
+    assert_eq!(
+        definition_members(&dataset),
+        vec![vec![top[0]], vec![top[1]]]
+    );
+    assert!(dataset.manifest().column_manifests.len() == 2);
+    assert!(
+        dataset
+            .manifest()
+            .column_manifests
+            .iter()
+            .all(|reference| !reference.manifest_path.is_empty())
+    );
     assert_eq!(
         dataset.manifest().reader_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
         FLAG_COLUMN_GROUP_LAYOUT
@@ -378,10 +382,7 @@ async fn overwrite_of_an_empty_b_layout_requires_specs_and_keeps_the_high_water(
         .checkout_version(restored_version)
         .await
         .unwrap();
-    assert_eq!(
-        column_values(&historical, "col_0").await,
-        restored_values
-    );
+    assert_eq!(column_values(&historical, "col_0").await, restored_values);
 }
 
 /// An overwrite rebuilds named groups with new ids called from the retained
@@ -438,7 +439,12 @@ async fn overwrite_with_explicit_specs_rebuilds_groups_with_new_ids() {
     assert_eq!(definitions[0].name, "new_left");
     assert_eq!(definitions[0].version, "v2");
     assert!(definitions[1].name.is_empty() && definitions[1].version.is_empty());
-    let top: Vec<i32> = dataset.schema().fields.iter().map(|field| field.id).collect();
+    let top: Vec<i32> = dataset
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.id)
+        .collect();
     assert_eq!(
         definition_members(&dataset),
         vec![vec![top[0], top[1]], vec![top[2], top[3]]]
@@ -460,11 +466,13 @@ async fn overwrite_with_explicit_specs_rebuilds_groups_with_new_ids() {
         assert_ne!(old_refs.get(group_id), Some(&(path.clone(), *size)));
     }
     assert_eq!(dataset.manifest().fragments.len(), 2);
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .all(|fragment| fragment.files.len() == 2));
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 2)
+    );
     for group_id in group_ids(&dataset) {
         let object = read_group_object(&dataset, group_id).await;
         assert_eq!(object.group_id, group_id);
@@ -494,10 +502,7 @@ async fn overwrite_with_explicit_specs_rebuilds_groups_with_new_ids() {
         Some(old_high_water)
     );
     assert_eq!(refs_by_group(&historical), old_refs);
-    assert_eq!(
-        column_values(&historical, "col_1").await,
-        old_values
-    );
+    assert_eq!(column_values(&historical, "col_1").await, old_values);
     for old in &old_definitions {
         let object = read_group_object(&historical, old.group_id).await;
         assert_eq!(object.fragments.len(), 2);
@@ -551,7 +556,10 @@ async fn overwrite_clears_old_indices_and_places_groups_on_registered_bases() {
         )
         .await
         .unwrap();
-    assert_eq!(group_index.column_group_id, Some(old_definitions[0].group_id));
+    assert_eq!(
+        group_index.column_group_id,
+        Some(old_definitions[0].group_id)
+    );
     assert_eq!(group_index.base_id, Some(1));
     let root_index = dataset
         .create_index(
@@ -614,7 +622,12 @@ async fn overwrite_clears_old_indices_and_places_groups_on_registered_bases() {
         column_values(&reopened, "col_3").await,
         expected_values(5000, 2, 3)
     );
-    let top: Vec<i32> = reopened.schema().fields.iter().map(|field| field.id).collect();
+    let top: Vec<i32> = reopened
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.id)
+        .collect();
     assert_eq!(
         definition_members(&reopened),
         vec![vec![top[0], top[1]], vec![top[2], top[3]]]
@@ -633,18 +646,22 @@ async fn overwrite_clears_old_indices_and_places_groups_on_registered_bases() {
     assert_eq!(file_base_for(top[2]), HashSet::from([None]));
     let left_object = read_group_object(&reopened, definitions[0].group_id).await;
     assert_eq!(left_object.fragments.len(), 2);
-    assert!(left_object
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.files.iter())
-        .all(|file| file.base_id == Some(1)));
+    assert!(
+        left_object
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id == Some(1))
+    );
     let right_object = read_group_object(&reopened, definitions[1].group_id).await;
     assert_eq!(right_object.fragments.len(), 2);
-    assert!(right_object
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.files.iter())
-        .all(|file| file.base_id.is_none()));
+    assert!(
+        right_object
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.base_id.is_none())
+    );
 
     // The old version still reads its old definitions, data and both indices.
     let historical = Dataset::open(uri)
@@ -659,10 +676,7 @@ async fn overwrite_clears_old_indices_and_places_groups_on_registered_bases() {
         Some(old_high_water)
     );
     assert_eq!(historical.load_indices().await.unwrap().len(), 2);
-    assert_eq!(
-        column_values(&historical, "col_1").await,
-        old_values
-    );
+    assert_eq!(column_values(&historical, "col_1").await, old_values);
 }
 
 /// Invalid explicit specs are rejected before any data file or manifest is
@@ -749,7 +763,12 @@ async fn overwrite_validates_explicit_specs_before_writing() {
     // Unknown column.
     expect_invalid(
         uri,
-        overwrite_params(vec![spec(None, None, &["col_0", "col_1", "nope", "col_2", "col_3"], None)]),
+        overwrite_params(vec![spec(
+            None,
+            None,
+            &["col_0", "col_1", "nope", "col_2", "col_3"],
+            None,
+        )]),
         "not a top-level column",
     )
     .await;
@@ -767,7 +786,12 @@ async fn overwrite_validates_explicit_specs_before_writing() {
     // Name without version.
     expect_invalid(
         uri,
-        overwrite_params(vec![spec(Some("keyed"), None, &["col_0", "col_1", "col_2", "col_3"], None)]),
+        overwrite_params(vec![spec(
+            Some("keyed"),
+            None,
+            &["col_0", "col_1", "col_2", "col_3"],
+            None,
+        )]),
         "both name and version",
     )
     .await;
@@ -857,7 +881,10 @@ async fn overwrite_validates_explicit_specs_before_writing() {
         matches!(error, Error::NotSupported { .. }),
         "unexpected error: {error}"
     );
-    assert!(error.to_string().contains("automatic regrouping"), "{error}");
+    assert!(
+        error.to_string().contains("automatic regrouping"),
+        "{error}"
+    );
     expect_unchanged(uri, version, &definitions, &values).await;
 }
 
@@ -1139,7 +1166,9 @@ async fn overwrite_keeps_nested_columns_in_their_parents_group() {
             .downcast_ref::<Int32Array>()
             .unwrap()
             .values(),
-        &(0..ROWS as i32).map(|row| 100 + row * 3).collect::<Vec<_>>()[..]
+        &(0..ROWS as i32)
+            .map(|row| 100 + row * 3)
+            .collect::<Vec<_>>()[..]
     );
 }
 
@@ -1177,7 +1206,10 @@ async fn overwrite_roundtrips_on_a_sharded_grouped_table() {
     );
     // The sharding config survived the reset.
     assert_eq!(
-        dataset.manifest().config.get("lance.column_groups.shard_schema"),
+        dataset
+            .manifest()
+            .config
+            .get("lance.column_groups.shard_schema"),
         Some(&"true".to_string())
     );
 
@@ -1288,16 +1320,16 @@ async fn overwrite_with_stable_row_ids_continues_row_ids() {
     // The table still accepts writes after the overwrite.
     let mut dataset = Dataset::open(uri).await.unwrap();
     let schema = flat_schema(4);
-    let batch = flat_batches(&schema, 4, 1, 12000).into_iter().next().unwrap();
+    let batch = flat_batches(&schema, 4, 1, 12000)
+        .into_iter()
+        .next()
+        .unwrap();
     dataset
         .append(RecordBatchIterator::new([Ok(batch)], schema), None)
         .await
         .unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 2 * ROWS);
-    assert_eq!(
-        dataset.manifest().next_row_id,
-        3 * ROWS as u64
-    );
+    assert_eq!(dataset.manifest().next_row_id, 3 * ROWS as u64);
 }
 
 /// A plain (L0) overwrite keeps the upstream path: `ColumnGroupMode` is not
@@ -1321,10 +1353,12 @@ async fn l0_overwrite_keeps_the_upstream_path() {
     assert!(dataset.manifest().column_groups.is_empty());
     assert!(dataset.manifest().column_manifests.is_empty());
     assert!(dataset.manifest().max_column_group_id.is_none());
-    assert!(!dataset
-        .manifest()
-        .config
-        .contains_key("lance.column_groups.pack_size"));
+    assert!(
+        !dataset
+            .manifest()
+            .config
+            .contains_key("lance.column_groups.pack_size")
+    );
     assert!(!dataset.manifest().fragments.is_empty());
     assert_eq!(
         column_values(&dataset, "col_1").await,
@@ -1338,10 +1372,7 @@ async fn l0_overwrite_keeps_the_upstream_path() {
         .checkout_version(1)
         .await
         .unwrap();
-    assert_eq!(
-        column_values(&historical, "col_1").await,
-        old_values
-    );
+    assert_eq!(column_values(&historical, "col_1").await, old_values);
 }
 
 /// A plain (L0) overwrite keeps the upstream path and ignores the legacy
@@ -1393,8 +1424,8 @@ async fn overwrite_advances_the_high_water_for_later_add_columns() {
             spec(None, None, &["col_2", "col_3"], None),
         ],
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     let after_overwrite = dataset.manifest().max_column_group_id.unwrap();
     assert_eq!(after_overwrite, old_high_water + 2);
     dataset

@@ -48,9 +48,8 @@ pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
     AutoCleanupParams, ColumnGroupMode, CreateColumnGroupSpec, DeletionArtifacts,
-    DeletionWriteOptions, ExternalBlobMode,
-    FragmentDeletion, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile,
-    WriteMode, WrittenFragments,
+    DeletionWriteOptions, ExternalBlobMode, FragmentDeletion, GenericWriter, PRIMARY_BASE_ID,
+    TargetBaseInfo, UpdatedDeletionFile, WriteMode, WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,

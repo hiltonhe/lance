@@ -753,9 +753,8 @@ impl TableBuilder {
         if !self.base_store_params.is_empty() {
             storage = storage.with_base_store_params(self.base_store_params.clone());
         }
-        storage = storage.with_allow_external_blob_outside_bases(
-            self.allow_external_blob_outside_bases,
-        );
+        storage =
+            storage.with_allow_external_blob_outside_bases(self.allow_external_blob_outside_bases);
         let mut target = refs.tags().get(name).await;
         let load = async |base: &BranchLocation, version: u64| {
             let mut location = commit_handler
@@ -767,9 +766,8 @@ impl TableBuilder {
             let mut tag_storage = storage.clone();
             tag_storage.base = base.path.clone();
             tag_storage.uri = base.uri.clone();
-            tag_storage = tag_storage.with_metadata_cache(Arc::new(
-                session.metadata_cache().for_dataset(&base.uri),
-            ));
+            tag_storage = tag_storage
+                .with_metadata_cache(Arc::new(session.metadata_cache().for_dataset(&base.uri)));
             let (manifest, transaction) = if base.branch.is_some() {
                 Table::load_tagged_manifest(&tag_storage, &mut location, &session).await?
             } else {
@@ -1089,13 +1087,12 @@ impl TableBuilder {
 
             // Group manifests on registered bases must be read through this
             // table's authorized storage bindings, not a bare URI store.
-            let mut storage = TableStorage::simple(
-                object_store.clone(),
-                base_path.clone(),
-                table_uri.clone(),
-            )
-            .with_store_registry(session.store_registry())
-            .with_metadata_cache(Arc::new(session.metadata_cache().for_dataset(&table_uri)));
+            let mut storage =
+                TableStorage::simple(object_store.clone(), base_path.clone(), table_uri.clone())
+                    .with_store_registry(session.store_registry())
+                    .with_metadata_cache(Arc::new(
+                        session.metadata_cache().for_dataset(&table_uri),
+                    ));
             if let Some(params) = &store_params {
                 storage = storage.with_store_params(params.clone());
             }
@@ -1104,9 +1101,8 @@ impl TableBuilder {
             {
                 storage = storage.with_base_store_params(params.clone());
             }
-            storage = storage.with_allow_external_blob_outside_bases(
-                allow_external_blob_outside_bases,
-            );
+            storage =
+                storage.with_allow_external_blob_outside_bases(allow_external_blob_outside_bases);
 
             let (manifest, prefetched_indices) = if defer_column_groups {
                 (
@@ -1123,8 +1119,13 @@ impl TableBuilder {
                 )
             } else if let Some(columns) = column_projection {
                 (
-                    get_manifest_projected(&storage, &manifest_location, session.as_ref(), &columns)
-                        .await?,
+                    get_manifest_projected(
+                        &storage,
+                        &manifest_location,
+                        session.as_ref(),
+                        &columns,
+                    )
+                    .await?,
                     None,
                 )
             } else {

@@ -3201,7 +3201,8 @@ mod tests {
         let read = activated_manifest();
         let mut staged_schema = read.schema.clone();
         let mut new_field =
-            LanceCoreField::try_from(&ArrowField::new("new_column", DataType::Int32, true)).unwrap();
+            LanceCoreField::try_from(&ArrowField::new("new_column", DataType::Int32, true))
+                .unwrap();
         new_field.id = 1;
         staged_schema.fields.push(new_field);
 

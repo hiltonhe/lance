@@ -147,10 +147,7 @@ pub(super) fn group_state_summary(manifest: &Manifest) -> GroupStateSummary {
 
 /// The definition of group `group_id`, or `None` when the manifest has no such
 /// group.
-pub(super) fn definition_summary(
-    manifest: &Manifest,
-    group_id: u32,
-) -> Option<DefinitionSummary> {
+pub(super) fn definition_summary(manifest: &Manifest, group_id: u32) -> Option<DefinitionSummary> {
     manifest
         .column_groups
         .iter()
@@ -180,7 +177,9 @@ pub(super) fn group_data_summary(manifest: &Manifest, group_id: u32) -> GroupDat
         return GroupDataSummary::default();
     };
     let members: HashSet<i32> = definition.field_ids.iter().copied().collect();
-    let root_files = root_files(manifest, |tops| tops.iter().any(|top| members.contains(top)));
+    let root_files = root_files(manifest, |tops| {
+        tops.iter().any(|top| members.contains(top))
+    });
     GroupDataSummary {
         definition: Some(DefinitionSummary::of(definition)),
         reference: manifest
@@ -220,10 +219,7 @@ pub(super) fn group_field_data_summary(manifest: &Manifest, field: i32) -> Field
 }
 
 /// The root files whose top-level fields satisfy `wanted`, sorted and deduped.
-fn root_files(
-    manifest: &Manifest,
-    wanted: impl Fn(&[i32]) -> bool,
-) -> Vec<RootFileSummary> {
+fn root_files(manifest: &Manifest, wanted: impl Fn(&[i32]) -> bool) -> Vec<RootFileSummary> {
     let owners: HashMap<i32, i32> = top_level_owner_map(&manifest.schema.fields);
     let mut files = Vec::new();
     for fragment in manifest.fragments.iter() {

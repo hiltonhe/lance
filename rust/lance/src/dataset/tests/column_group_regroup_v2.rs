@@ -51,9 +51,7 @@ fn flat_batches(
             let arrays = (0..columns)
                 .map(|column| {
                     Arc::new(Int32Array::from_iter_values(
-                        (0..ROWS).map(|row| {
-                            offset + (fragment * 100 + column * 10 + row) as i32
-                        }),
+                        (0..ROWS).map(|row| offset + (fragment * 100 + column * 10 + row) as i32),
                     )) as ArrayRef
                 })
                 .collect::<Vec<_>>();
@@ -317,7 +315,10 @@ async fn regroup_renames_and_anonymizes_without_rewriting_files() {
         .iter()
         .find(|definition| definition.group_id == left_id)
         .unwrap();
-    assert_eq!((left.name.as_str(), left.version.as_str()), ("renamed", "v2"));
+    assert_eq!(
+        (left.name.as_str(), left.version.as_str()),
+        ("renamed", "v2")
+    );
     let right = definitions
         .iter()
         .find(|definition| definition.group_id == right_id)
@@ -388,7 +389,11 @@ async fn regroup_splits_and_reuses_the_high_water_allocator() {
             RegroupGroup::new(["col_4", "col_5"]).with_key("tail", "v1"),
         ],
     };
-    let metrics = dataset.regroup_column_groups(request).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(request)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
     assert_eq!(metrics.files_added, 6, "three result files per fragment");
     assert_eq!(metrics.files_removed, 2, "one all-column file per fragment");
@@ -537,7 +542,11 @@ async fn regroup_splits_and_reuses_the_high_water_allocator() {
         dataset.version_id() <= version_before_compact + 2,
         "at most the rewrite and a per-group repair/repack commit"
     );
-    assert_eq!(dataset.manifest().fragments.len(), 1, "compaction merges both fragments");
+    assert_eq!(
+        dataset.manifest().fragments.len(),
+        1,
+        "compaction merges both fragments"
+    );
     assert_eq!(
         group_ids(&dataset),
         vec![all_id, anon_id, tail_id],
@@ -558,13 +567,13 @@ async fn regroup_splits_and_reuses_the_high_water_allocator() {
     // mark, never reusing the dropped ids.
     let collapse = RegroupColumnGroupsRequest {
         source_groups: vec![all_id, anon_id, tail_id],
-        groups: vec![RegroupGroup::retain(
-            all_id,
-            [
-                "col_0", "col_1", "col_2", "col_3", "col_4", "col_5",
-            ],
-        )
-        .clearing_base()],
+        groups: vec![
+            RegroupGroup::retain(
+                all_id,
+                ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"],
+            )
+            .clearing_base(),
+        ],
     };
     let metrics = dataset
         .regroup_column_groups(collapse)
@@ -600,7 +609,10 @@ async fn regroup_splits_and_reuses_the_high_water_allocator() {
         old_high_water + 3,
         "a dropped id is never reused; the next group id continues the high-water mark"
     );
-    assert_eq!(dataset.manifest().max_column_group_id, Some(old_high_water + 3));
+    assert_eq!(
+        dataset.manifest().max_column_group_id,
+        Some(old_high_water + 3)
+    );
     assert!(![anon_id, tail_id].contains(&fresh));
 }
 
@@ -643,32 +655,50 @@ async fn regroup_merges_across_false_bases_and_moves_groups() {
     let b_id = group_by_name(&dataset, "b").unwrap();
     let c_id = group_by_name(&dataset, "c").unwrap();
     assert_eq!(
-        dataset.manifest().column_groups.iter().find(|d| d.group_id == a_id).unwrap().base_id,
+        dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .find(|d| d.group_id == a_id)
+            .unwrap()
+            .base_id,
         Some(1)
     );
     assert_eq!(
-        dataset.manifest().column_groups.iter().find(|d| d.group_id == b_id).unwrap().base_id,
+        dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .find(|d| d.group_id == b_id)
+            .unwrap()
+            .base_id,
         None
     );
     assert_eq!(
-        dataset.manifest().column_groups.iter().find(|d| d.group_id == c_id).unwrap().base_id,
+        dataset
+            .manifest()
+            .column_groups
+            .iter()
+            .find(|d| d.group_id == c_id)
+            .unwrap()
+            .base_id,
         Some(2)
     );
     let v1 = dataset.version_id();
-    let expected: Vec<Vec<i32>> = (0..6)
-        .map(|column| expected_values(0, 2, column))
-        .collect();
+    let expected: Vec<Vec<i32>> = (0..6).map(|column| expected_values(0, 2, column)).collect();
 
     // Merge the root group `b` into `a` on base 1 (explicit base because the
     // result merges two sources). `b` is dropped after its root files are
     // tombstoned and its fields re-bound into `a`'s base-1 file.
     let merge_b = RegroupColumnGroupsRequest {
         source_groups: vec![a_id, b_id],
-        groups: vec![
-            RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3"]).with_base(1),
-        ],
+        groups: vec![RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3"]).with_base(1)],
     };
-    let metrics = dataset.regroup_column_groups(merge_b).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(merge_b)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
     assert_eq!(dataset.version_id(), v1 + 1);
     assert_eq!(group_ids(&dataset), vec![a_id, c_id]);
@@ -704,14 +734,15 @@ async fn regroup_merges_across_false_bases_and_moves_groups() {
     let merge_c = RegroupColumnGroupsRequest {
         source_groups: vec![a_id, c_id],
         groups: vec![
-            RegroupGroup::retain(
-                a_id,
-                ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"],
-            )
-            .with_base(1),
+            RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"])
+                .with_base(1),
         ],
     };
-    let metrics = dataset.regroup_column_groups(merge_c).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(merge_c)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
     assert_eq!(dataset.version_id(), v1 + 2);
     assert_eq!(group_ids(&dataset), vec![a_id]);
@@ -744,39 +775,49 @@ async fn regroup_merges_across_false_bases_and_moves_groups() {
     // Move the retained group from base 1 back to the root (`clear_base`).
     let to_root = RegroupColumnGroupsRequest {
         source_groups: vec![a_id],
-        groups: vec![RegroupGroup::retain(
-            a_id,
-            ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"],
-        )
-        .clearing_base()],
+        groups: vec![
+            RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"])
+                .clearing_base(),
+        ],
     };
-    let metrics = dataset.regroup_column_groups(to_root).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(to_root)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
     assert_eq!(dataset.manifest().column_groups[0].base_id, None);
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id.is_none()));
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id.is_none())
+    );
     assert_eq!(column_values(&dataset, "col_0").await, expected[0]);
 
     // Move it from the root to base 2.
     let to_base2 = RegroupColumnGroupsRequest {
         source_groups: vec![a_id],
-        groups: vec![RegroupGroup::retain(
-            a_id,
-            ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"],
-        )
-        .with_base(2)],
+        groups: vec![
+            RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3", "col_4", "col_5"])
+                .with_base(2),
+        ],
     };
-    let metrics = dataset.regroup_column_groups(to_base2).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(to_base2)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
     assert_eq!(dataset.manifest().column_groups[0].base_id, Some(2));
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id == Some(2)));
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id == Some(2))
+    );
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(column_values(&reopened, "col_5").await, expected[5]);
 }
@@ -849,10 +890,7 @@ async fn regroup_preserves_or_refuses_group_owned_indices() {
     // Dropping the owner group is refused.
     let drop_owner = RegroupColumnGroupsRequest {
         source_groups: vec![a_id],
-        groups: vec![
-            RegroupGroup::new(["col_0"]),
-            RegroupGroup::new(["col_1"]),
-        ],
+        groups: vec![RegroupGroup::new(["col_0"]), RegroupGroup::new(["col_1"])],
     };
     expect_regroup_error(&mut dataset, drop_owner, "drops the group").await;
 
@@ -906,19 +944,27 @@ async fn regroup_preserves_or_refuses_group_owned_indices() {
     // the committed false-base group b after moving its data.
     let merge_b = RegroupColumnGroupsRequest {
         source_groups: vec![a_id, b_id],
-        groups: vec![
-            RegroupGroup::retain(a_id, ["col_0", "col_2", "col_3"]).with_base(1),
-        ],
+        groups: vec![RegroupGroup::retain(a_id, ["col_0", "col_2", "col_3"]).with_base(1)],
     };
-    let metrics = dataset.regroup_column_groups(merge_b).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(merge_b)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics.fragments, 2);
-    assert_eq!(group_ids(&dataset), vec![a_id, group_by_column(&dataset, "col_1")]);
+    assert_eq!(
+        group_ids(&dataset),
+        vec![a_id, group_by_column(&dataset, "col_1")]
+    );
     let loaded = dataset.load_indices_by_name("a_idx").await.unwrap();
     assert_eq!(loaded[0].uuid, index_uuid);
     assert_eq!(loaded[0].column_group_id, Some(a_id));
     assert_eq!(loaded[0].base_id, Some(1));
     let mut reopened = Dataset::open(uri).await.unwrap();
-    assert_eq!(column_values(&reopened, "col_3").await, expected_values(0, 2, 3));
+    assert_eq!(
+        column_values(&reopened, "col_3").await,
+        expected_values(0, 2, 3)
+    );
 
     // A root/global index is not touched by a regroup: split the merged group
     // while moving its non-dependency columns to a new group on base 1.
@@ -957,7 +1003,10 @@ async fn regroup_preserves_or_refuses_group_owned_indices() {
     assert_eq!(global.len(), 1);
     assert_eq!(global[0].column_group_id, None);
     let reopened = Dataset::open(uri).await.unwrap();
-    assert_eq!(column_values(&reopened, "col_2").await, expected_values(0, 2, 2));
+    assert_eq!(
+        column_values(&reopened, "col_2").await,
+        expected_values(0, 2, 2)
+    );
     let filtered = reopened
         .scan()
         .filter("col_0 = 0")
@@ -1185,9 +1234,7 @@ async fn regroup_rejects_invalid_plans_without_writing() {
         &mut dataset,
         RegroupColumnGroupsRequest {
             source_groups: vec![a_id],
-            groups: vec![
-                RegroupGroup::retain(a_id, ["col_0", "col_1"]).with_key("b", "v1"),
-            ],
+            groups: vec![RegroupGroup::retain(a_id, ["col_0", "col_1"]).with_key("b", "v1")],
         },
         "unique",
     )
@@ -1198,7 +1245,10 @@ async fn regroup_rejects_invalid_plans_without_writing() {
         &mut dataset,
         RegroupColumnGroupsRequest {
             source_groups: vec![a_id, b_id],
-            groups: vec![RegroupGroup::retain(a_id, ["col_0", "col_1", "col_2", "col_3"])],
+            groups: vec![RegroupGroup::retain(
+                a_id,
+                ["col_0", "col_1", "col_2", "col_3"],
+            )],
         },
         "does not state a base",
     )
@@ -1255,7 +1305,10 @@ async fn regroup_rejects_invalid_plans_without_writing() {
 
     // A rejected plan leaves every existing group and its data intact.
     assert_eq!(group_ids(&dataset), vec![a_id, b_id, c_id]);
-    assert_eq!(column_values(&dataset, "col_5").await, expected_values(0, 1, 5));
+    assert_eq!(
+        column_values(&dataset, "col_5").await,
+        expected_values(0, 1, 5)
+    );
 }
 
 /// A file mixing source-group fields with fields outside the source groups is
@@ -1297,13 +1350,9 @@ async fn regroup_refuses_mixed_group_files() {
         source_groups: vec![a_id],
         groups: vec![RegroupGroup::retain(a_id, ["col_0", "col_1"])],
     };
-    let error = crate::dataset::regroup_plan::plan_regroup(
-        &manifest,
-        dataset.schema(),
-        &[],
-        &request,
-    )
-    .expect_err("a mixed group file must be refused");
+    let error =
+        crate::dataset::regroup_plan::plan_regroup(&manifest, dataset.schema(), &[], &request)
+            .expect_err("a mixed group file must be refused");
     assert!(error.to_string().contains("mixes fields"), "{error}");
     assert!(error.to_string().contains("data/mixed.lance"), "{error}");
 }
@@ -1324,11 +1373,11 @@ async fn regroup_rejects_blob_column_on_a_false_base() {
             spec(Some("b"), Some("v1"), &["col_1"], None),
         ],
         Some(vec![BasePath::new(
-                5,
-                format!("file://{}", base_dir.path().display()),
-                Some("blob_base".into()),
-                false,
-            )]),
+            5,
+            format!("file://{}", base_dir.path().display()),
+            Some("blob_base".into()),
+            false,
+        )]),
     )
     .await;
     let b_id = group_by_name(&dataset, "b").unwrap();
@@ -1430,7 +1479,11 @@ async fn regroup_refuses_to_rewrite_legacy_v1_files() {
             RegroupGroup::retain(v1_group.group_id, ["col_0", "col_1"]).with_key("legacy", "v1"),
         ],
     };
-    dataset.regroup_column_groups(rename).await.unwrap().unwrap();
+    dataset
+        .regroup_column_groups(rename)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(group_by_name(&dataset, "legacy"), Some(v1_group.group_id));
     assert_eq!(
         column_values(&dataset, "col_1").await,
@@ -1461,7 +1514,12 @@ async fn regroup_renames_empty_groups_and_drops_an_empty_false_base_group() {
     )
     .await;
     assert_eq!(
-        dataset.manifest().base_paths.keys().copied().collect::<Vec<_>>(),
+        dataset
+            .manifest()
+            .base_paths
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
         vec![1]
     );
 
@@ -1514,7 +1572,11 @@ async fn regroup_renames_empty_groups_and_drops_an_empty_false_base_group() {
             RegroupGroup::retain(b_id, ["col_1"]).with_key("", ""),
         ],
     };
-    let metrics = dataset.regroup_column_groups(rename).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(rename)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(metrics, RegroupMetrics::default());
     assert_eq!(dataset.version_id(), version + 1);
     assert_eq!(group_ids(&dataset), vec![a_id, b_id]);
@@ -1567,12 +1629,17 @@ async fn regroup_renames_empty_groups_and_drops_an_empty_false_base_group() {
         .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
         .await
         .unwrap();
-    assert_eq!(column_values(&dataset, "col_1").await, expected_values(500, 1, 1));
-    assert!(dataset
-        .manifest()
-        .fragments
-        .iter()
-        .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id.is_none()));
+    assert_eq!(
+        column_values(&dataset, "col_1").await,
+        expected_values(500, 1, 1)
+    );
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.len() == 1 && fragment.files[0].base_id.is_none())
+    );
 }
 
 /// A group rename/regroup conflict is rejected atomically (no partial group

@@ -7852,7 +7852,9 @@ mod tests {
         let root_dir = std::path::Path::new(uri).join("_indices");
         std::fs::create_dir_all(root_dir.join(existing_root_uuid.to_string())).unwrap();
         std::fs::write(
-            root_dir.join(existing_root_uuid.to_string()).join("index.idx"),
+            root_dir
+                .join(existing_root_uuid.to_string())
+                .join("index.idx"),
             b"keep",
         )
         .unwrap();
@@ -7865,7 +7867,11 @@ mod tests {
             completed: AtomicUsize::new(0),
         });
         let error = dataset
-            .create_index_builder(&["base_text"], IndexType::BTree, &ScalarIndexParams::default())
+            .create_index_builder(
+                &["base_text"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
             .base_id(Some(base_id))
             .name("base_text_idx".into())
             .progress(progress)
@@ -7873,7 +7879,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(
-            error.to_string().contains("injected failure after index write"),
+            error
+                .to_string()
+                .contains("injected failure after index write"),
             "{error}"
         );
         assert_eq!(
@@ -7892,7 +7900,11 @@ mod tests {
 
         // A retry lands the index on the group's base, owned by the group.
         let index = dataset
-            .create_index_builder(&["base_text"], IndexType::BTree, &ScalarIndexParams::default())
+            .create_index_builder(
+                &["base_text"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
             .base_id(Some(base_id))
             .name("base_text_idx".into())
             .await
@@ -7900,7 +7912,10 @@ mod tests {
         assert_eq!(index.base_id, Some(base_id));
         assert_eq!(index.column_group_id, Some(base_group));
         let owned_dir = base_path.join(index.uuid.to_string());
-        assert!(owned_dir.is_dir(), "the committed index files live on the base");
+        assert!(
+            owned_dir.is_dir(),
+            "the committed index files live on the base"
+        );
         assert!(uuid_dirs(base_path).contains(&index.uuid.to_string()));
     }
 
@@ -7945,7 +7960,9 @@ mod tests {
         let error = builder.execute_uncommitted().await.unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(
-            error.to_string().contains("injected failure after index write"),
+            error
+                .to_string()
+                .contains("injected failure after index write"),
             "{error}"
         );
         assert!(
@@ -8006,7 +8023,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(
-            error.to_string().contains("injected failure after index write"),
+            error
+                .to_string()
+                .contains("injected failure after index write"),
             "{error}"
         );
         assert!(
@@ -8051,7 +8070,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(
-            error.to_string().contains("injected failure after index write"),
+            error
+                .to_string()
+                .contains("injected failure after index write"),
             "{error}"
         );
         assert_eq!(
@@ -8197,10 +8218,7 @@ mod tests {
             dirs_before,
             "the rejected base-local CreateIndex must reclaim its minted directory and keep the winner's"
         );
-        let committed = winner
-            .load_indices_by_name("base_text_idx")
-            .await
-            .unwrap();
+        let committed = winner.load_indices_by_name("base_text_idx").await.unwrap();
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].uuid, first.uuid);
         assert_eq!(committed[0].base_id, Some(base_id));
@@ -8226,12 +8244,16 @@ mod tests {
         let minted = mint_fresh_index_uuid(&dataset).await.unwrap();
         assert_ne!(minted, existing.uuid);
         let (store, minted_dir) = dataset.new_index_location(minted);
-        assert!(!index_dir_has_objects(store.as_ref(), &minted_dir)
-            .await
-            .unwrap());
+        assert!(
+            !index_dir_has_objects(store.as_ref(), &minted_dir)
+                .await
+                .unwrap()
+        );
         let (store, existing_dir) = dataset.new_index_location(existing.uuid);
-        assert!(index_dir_has_objects(store.as_ref(), &existing_dir)
-            .await
-            .unwrap());
+        assert!(
+            index_dir_has_objects(store.as_ref(), &existing_dir)
+                .await
+                .unwrap()
+        );
     }
 }

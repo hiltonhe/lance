@@ -225,7 +225,11 @@ impl UpdateColumnGroup {
                  one. Skip the action instead of committing an empty update"
             )));
         }
-        state.check_group_placement(&definition.field_ids, definition.base_id, "UpdateColumnGroup")?;
+        state.check_group_placement(
+            &definition.field_ids,
+            definition.base_id,
+            "UpdateColumnGroup",
+        )?;
         state.replace_group(definition)?;
         Ok(())
     }
@@ -265,9 +269,7 @@ impl UpdateColumnGroup {
             || !self.remove_field_ids.is_empty()
             || self.base.is_some()
             || self.clear_base;
-        if changes_members_or_base
-            && let Some(group_id) = committed_group
-        {
+        if changes_members_or_base && let Some(group_id) = committed_group {
             footprint.touch_column_group_data(group_id);
         }
         for field in self.add_field_ids.iter().chain(&self.remove_field_ids) {
@@ -1018,18 +1020,13 @@ mod tests {
 
     #[test]
     fn test_update_constructor_requires_a_change() {
-        let error = UpdateColumnGroup::try_new(
-            Ref::Committed(0),
-            None,
-            None,
-            vec![],
-            vec![],
-            None,
-            false,
-        )
-        .unwrap_err();
+        let error =
+            UpdateColumnGroup::try_new(Ref::Committed(0), None, None, vec![], vec![], None, false)
+                .unwrap_err();
         assert!(
-            error.to_string().contains("UpdateColumnGroup has no change"),
+            error
+                .to_string()
+                .contains("UpdateColumnGroup has no change"),
             "{error}"
         );
     }
@@ -1098,7 +1095,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            error
+                .to_string()
+                .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
             "{error}"
         );
         assert!(
@@ -1124,7 +1123,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            error.to_string().contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
+            error
+                .to_string()
+                .contains(COLUMN_GROUP_PLACEMENT_POLICY_KEY),
             "{error}"
         );
 

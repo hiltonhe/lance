@@ -256,7 +256,8 @@ impl CommitArtifacts {
                 .collect(),
             ..self
         };
-        root_only.reclaim_with_base_targets(object_store, base_path, &ArtifactBaseTargets::new())
+        root_only
+            .reclaim_with_base_targets(object_store, base_path, &ArtifactBaseTargets::new())
             .await;
     }
 
@@ -515,7 +516,11 @@ mod tests {
             .with_written_group_objects(vec![BaseArtifactPath::on_base(9, object.clone())]);
         // Base 9 is not registered in the targets.
         artifacts
-            .reclaim_with_base_targets(&root_store, &Path::from("dataset"), &ArtifactBaseTargets::new())
+            .reclaim_with_base_targets(
+                &root_store,
+                &Path::from("dataset"),
+                &ArtifactBaseTargets::new(),
+            )
             .await;
         assert!(
             exists(&base_store, &object).await,
@@ -527,7 +532,8 @@ mod tests {
     fn extend_merges_per_base_artifacts_without_duplicates() {
         let a = BaseArtifactPath::on_base(7, Path::from("fast/_column_manifests/ab/a.manifest"));
         let b = BaseArtifactPath::on_base(7, Path::from("fast/_column_manifests/ab/b.manifest"));
-        let dir = BaseArtifactPath::on_base(7, Path::from("fast/00000000-0000-0000-0000-000000000001"));
+        let dir =
+            BaseArtifactPath::on_base(7, Path::from("fast/00000000-0000-0000-0000-000000000001"));
         let mut left = CommitArtifacts::new()
             .with_written_group_objects(vec![a.clone()])
             .with_base_minted_index_dirs(vec![dir.clone()]);

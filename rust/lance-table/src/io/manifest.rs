@@ -35,9 +35,7 @@ use crate::format::{
     IndexMetadata, MAGIC, Manifest, Transaction, pb, pb_manifest_without_fragments,
 };
 
-use super::column_manifest::{
-    read_column_manifest_checked, resolve_column_manifest_path,
-};
+use super::column_manifest::{read_column_manifest_checked, resolve_column_manifest_path};
 use super::commit::ManifestLocation;
 
 /// Read the raw Manifest protobuf from a URI.
@@ -633,9 +631,7 @@ async fn resolve_group_manifest_location(
     // definition is refused rather than read from the root.
     match manifest.group_base_id(reference.group_id)? {
         Some(base_id) => {
-            let (store, base_dir) = resolver
-                .resolve_base(&manifest.base_paths, base_id)
-                .await?;
+            let (store, base_dir) = resolver.resolve_base(&manifest.base_paths, base_id).await?;
             Ok((
                 store,
                 resolve_column_manifest_path(&base_dir, reference.manifest_path.as_str()),
@@ -672,14 +668,9 @@ pub async fn read_manifest_with_groups_on_bases(
     }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let (store, group_path) = resolve_group_manifest_location(
-            object_store,
-            base,
-            &manifest,
-            reference,
-            resolver,
-        )
-        .await?;
+        let (store, group_path) =
+            resolve_group_manifest_location(object_store, base, &manifest, reference, resolver)
+                .await?;
         groups.push(
             read_column_manifest_checked(
                 store.as_ref(),
@@ -740,8 +731,7 @@ pub async fn read_manifest_with_groups(
     }
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let group_path =
-            resolve_column_manifest_path(base, reference.manifest_path.as_str());
+        let group_path = resolve_column_manifest_path(base, reference.manifest_path.as_str());
         groups.push(
             read_column_manifest_checked(
                 object_store,
@@ -1652,16 +1642,25 @@ mod test {
         assert_eq!(summary.base_id, Some(7));
         assert_eq!(summary.column_group_id, Some(3));
         assert_eq!(summary.content_digest, Some(content_digest.clone()));
-        let summary_files = summary.files.as_ref().expect("files carried by the summary");
+        let summary_files = summary
+            .files
+            .as_ref()
+            .expect("files carried by the summary");
         assert_eq!(summary_files.len(), 2);
         assert_eq!(summary_files[0].path, "index.idx");
         assert_eq!(summary_files[0].size_bytes, 128);
         assert_eq!(summary_files[0].file_metadata_size_bytes, NonZero::new(16));
-        assert_eq!(summary_files[0].digest, Some(vec![0x11; CONTENT_DIGEST_LEN]));
+        assert_eq!(
+            summary_files[0].digest,
+            Some(vec![0x11; CONTENT_DIGEST_LEN])
+        );
         assert_eq!(summary_files[1].path, "auxiliary.idx");
         assert_eq!(summary_files[1].size_bytes, 64);
         assert_eq!(summary_files[1].file_metadata_size_bytes, None);
-        assert_eq!(summary_files[1].digest, Some(vec![0x22; CONTENT_DIGEST_LEN]));
+        assert_eq!(
+            summary_files[1].digest,
+            Some(vec![0x22; CONTENT_DIGEST_LEN])
+        );
         assert!(summary.has_content_identity());
         assert!(
             read[0].metadata.is_none(),
@@ -1749,20 +1748,16 @@ mod test {
                 "{} must be incomplete",
                 entry.summary.name
             );
-            let metadata = entry
-                .metadata
-                .as_ref()
-                .unwrap_or_else(|| panic!("{} must fall back to full metadata", entry.summary.name));
+            let metadata = entry.metadata.as_ref().unwrap_or_else(|| {
+                panic!("{} must fall back to full metadata", entry.summary.name)
+            });
             assert_eq!(metadata.uuid, entry.summary.uuid);
             assert_eq!(metadata.column_group_id, entry.summary.column_group_id);
             assert_eq!(metadata.base_id, entry.summary.base_id);
         }
         let fallback = read[2].metadata.as_ref().unwrap();
         assert_eq!(fallback.content_digest, None);
-        assert_eq!(
-            fallback.files.as_ref().unwrap()[0].digest,
-            Some(digest)
-        );
+        assert_eq!(fallback.files.as_ref().unwrap()[0].digest, Some(digest));
     }
 
     fn segment_index(
@@ -1818,8 +1813,8 @@ mod test {
         let uuid = Uuid::new_v4();
         let first = segment_index("idx", uuid, Some(4), Some(7));
         let mut listing = Vec::new();
-        let error =
-            merge_group_index_listing(&mut listing, 0, &[first.clone(), first.clone()]).unwrap_err();
+        let error = merge_group_index_listing(&mut listing, 0, &[first.clone(), first.clone()])
+            .unwrap_err();
         assert!(
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"
@@ -1884,15 +1879,20 @@ mod test {
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"
         );
-        assert!(error.to_string().contains("the root index section"), "{error}");
+        assert!(
+            error.to_string().contains("the root index section"),
+            "{error}"
+        );
 
-        let error =
-            validate_root_and_group_index_listing([], &[root.clone(), root]).unwrap_err();
+        let error = validate_root_and_group_index_listing([], &[root.clone(), root]).unwrap_err();
         assert!(
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"
         );
-        assert!(error.to_string().contains("column-group manifests"), "{error}");
+        assert!(
+            error.to_string().contains("column-group manifests"),
+            "{error}"
+        );
     }
 
     /// Two group objects carrying the same segment UUID are rejected by the
@@ -1986,7 +1986,10 @@ mod test {
                 error.to_string().contains("duplicate index segment UUID"),
                 "{error}"
             );
-            assert!(error.to_string().contains(&duplicate.to_string()), "{error}");
+            assert!(
+                error.to_string().contains(&duplicate.to_string()),
+                "{error}"
+            );
         }
     }
 
@@ -2395,8 +2398,7 @@ mod test {
         ]))
         .unwrap();
         let a_file = crate::format::DataFile::new_legacy_from_fields("a.lance", vec![0], None);
-        let mut b_file =
-            crate::format::DataFile::new_legacy_from_fields("b.lance", vec![1], None);
+        let mut b_file = crate::format::DataFile::new_legacy_from_fields("b.lance", vec![1], None);
         b_file.base_id = Some(7);
         let mut fragment = Fragment::new(0);
         fragment.files = vec![a_file, b_file];
@@ -2508,7 +2510,11 @@ mod test {
             split.root.writer_feature_flags & crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT,
             0
         );
-        let expected = split.root.clone().reassemble_column_groups(&groups).unwrap();
+        let expected = split
+            .root
+            .clone()
+            .reassemble_column_groups(&groups)
+            .unwrap();
         let root_path = Path::from("dataset/_versions/1.manifest");
         write_manifest_file(&store, &root_path, &mut split.root).await;
 
@@ -2517,15 +2523,10 @@ mod test {
             base_dir: external_base,
             expected_base_id: 7,
         };
-        let read = read_manifest_with_groups_on_bases(
-            &store,
-            &root_path,
-            &dataset_base,
-            None,
-            &resolver,
-        )
-        .await
-        .unwrap();
+        let read =
+            read_manifest_with_groups_on_bases(&store, &root_path, &dataset_base, None, &resolver)
+                .await
+                .unwrap();
         assert_eq!(read.manifest.schema, expected.schema);
         assert_eq!(read.manifest.fragments, expected.fragments);
         assert_eq!(read.groups.len(), 2);
@@ -2558,7 +2559,9 @@ mod test {
         .expect("a refs-only root must be rejected");
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("without column-group definitions"),
+            error
+                .to_string()
+                .contains("without column-group definitions"),
             "{error}"
         );
     }

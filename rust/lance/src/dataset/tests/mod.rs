@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-mod concurrent_read_write;
-mod data_file_part;
-#[cfg(feature = "substrait")]
-mod dataset_aggregate;
-mod dataset_blob;
-mod dataset_clustering_metadata;
 mod column_group_add_v2;
 mod column_group_create_v2;
 mod column_group_guards;
@@ -20,6 +14,12 @@ mod column_group_wp5b;
 mod column_group_wp6_c4;
 mod column_group_wp6_digest;
 mod column_group_wp9_gaps;
+mod concurrent_read_write;
+mod data_file_part;
+#[cfg(feature = "substrait")]
+mod dataset_aggregate;
+mod dataset_blob;
+mod dataset_clustering_metadata;
 mod dataset_column_groups;
 mod dataset_common;
 mod dataset_concurrency_store;

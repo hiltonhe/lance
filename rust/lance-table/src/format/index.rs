@@ -3101,11 +3101,17 @@ mod tests {
         let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let dir = Path::from("_indices/01234567");
         store
-            .put(&dir.clone().join("index.idx"), &bytes::Bytes::from_static(b"hello"))
+            .put(
+                &dir.clone().join("index.idx"),
+                &bytes::Bytes::from_static(b"hello"),
+            )
             .await
             .unwrap();
         store
-            .put(&dir.clone().join("aux.idx"), &bytes::Bytes::from_static(b"world!"))
+            .put(
+                &dir.clone().join("aux.idx"),
+                &bytes::Bytes::from_static(b"world!"),
+            )
             .await
             .unwrap();
         let mut files = vec![
@@ -3143,7 +3149,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
-        assert!(err.to_string().contains("changed while it was being written"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("changed while it was being written"),
+            "{err}"
+        );
 
         // Missing files fail with an IO error.
         let mut missing = vec![IndexFile {
@@ -3152,9 +3162,11 @@ mod tests {
             file_metadata_size_bytes: None,
             digest: None,
         }];
-        assert!(digest_index_files(store.as_ref(), &dir, &mut missing)
-            .await
-            .is_err());
+        assert!(
+            digest_index_files(store.as_ref(), &dir, &mut missing)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -3184,18 +3196,26 @@ mod tests {
         }]);
         no_digest.content_digest = None;
         let err = no_digest.validate_new_segment_digests().unwrap_err();
-        assert!(err.to_string().contains("digest-less new segments"), "{err}");
+        assert!(
+            err.to_string().contains("digest-less new segments"),
+            "{err}"
+        );
         assert!(err.to_string().contains("index.idx"), "{err}");
 
         // The segment digest must be present and match its files.
         let mut no_content_digest = good.clone();
         no_content_digest.content_digest = None;
-        let err = no_content_digest.validate_new_segment_digests().unwrap_err();
+        let err = no_content_digest
+            .validate_new_segment_digests()
+            .unwrap_err();
         assert!(err.to_string().contains("content_digest"), "{err}");
         let mut mismatched = good.clone();
         mismatched.content_digest = Some(vec![0x22; CONTENT_DIGEST_LEN]);
         let err = mismatched.validate_new_segment_digests().unwrap_err();
-        assert!(err.to_string().contains("does not match its files"), "{err}");
+        assert!(
+            err.to_string().contains("does not match its files"),
+            "{err}"
+        );
 
         // An empty file list is legal only with the canonical empty digest.
         let mut empty = good;
@@ -3233,7 +3253,9 @@ mod tests {
         // A relocated segment (only base changed) is the one allowed reuse.
         let mut relocated = previous.clone();
         relocated.base_id = Some(2);
-        relocated.validate_column_group_commit(Some(&previous)).unwrap();
+        relocated
+            .validate_column_group_commit(Some(&previous))
+            .unwrap();
 
         // Same UUID with new content must use a new UUID instead.
         let mut rebuilt = relocated;
@@ -3242,9 +3264,15 @@ mod tests {
             size_bytes: 32,
             ..files[0].clone()
         }]);
-        rebuilt.content_digest = Some(content_digest_of(rebuilt.files.as_deref().unwrap()).unwrap());
-        let err = rebuilt.validate_column_group_commit(Some(&previous)).unwrap_err();
-        assert!(err.to_string().contains("does not allow replacing"), "{err}");
+        rebuilt.content_digest =
+            Some(content_digest_of(rebuilt.files.as_deref().unwrap()).unwrap());
+        let err = rebuilt
+            .validate_column_group_commit(Some(&previous))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not allow replacing"),
+            "{err}"
+        );
         assert!(err.to_string().contains("content_digest changed"), "{err}");
 
         // Digest-less legacy/imported segments cannot relocate.
@@ -3256,7 +3284,9 @@ mod tests {
         }]);
         let mut moved_legacy = legacy.clone();
         moved_legacy.base_id = Some(2);
-        let err = moved_legacy.validate_column_group_commit(Some(&legacy)).unwrap_err();
+        let err = moved_legacy
+            .validate_column_group_commit(Some(&legacy))
+            .unwrap_err();
         assert!(err.to_string().contains("cannot relocate"), "{err}");
 
         // A brand-new UUID must carry the full content identity.
@@ -3282,7 +3312,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains(&first.uuid.to_string()), "{err}");
-        assert!(err.to_string().contains("duplicate index segment UUID"), "{err}");
+        assert!(
+            err.to_string().contains("duplicate index segment UUID"),
+            "{err}"
+        );
         assert!(err.to_string().contains("other_idx"), "{err}");
         ensure_unique_index_uuids(
             &[first, index_metadata_with(vec![1], vec![])],

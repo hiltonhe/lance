@@ -100,10 +100,7 @@ fn spec(
     }
 }
 
-fn grouped_params(
-    specs: Vec<CreateColumnGroupSpec>,
-    bases: Option<Vec<BasePath>>,
-) -> WriteParams {
+fn grouped_params(specs: Vec<CreateColumnGroupSpec>, bases: Option<Vec<BasePath>>) -> WriteParams {
     WriteParams {
         max_rows_per_file: ROWS,
         column_group_specs: specs,
@@ -187,8 +184,7 @@ fn composite_transaction(read_version: u64, actions: Vec<Action>) -> Transaction
     Transaction::new(
         read_version,
         Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
-            "m8 guard",
-            actions,
+            "m8 guard", actions,
         )])),
         None,
     )
@@ -482,10 +478,7 @@ async fn write_gate_admits_data_config_index_and_restore_operations() {
     );
 
     // Restore of an earlier grouped version.
-    let mut old = dataset
-        .checkout_version(appended_version)
-        .await
-        .unwrap();
+    let mut old = dataset.checkout_version(appended_version).await.unwrap();
     old.restore().await.unwrap();
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(reopened.manifest().column_groups, definitions);
@@ -555,10 +548,7 @@ async fn placement_policy_stays_legacy_on_l0_and_blocks_a_layout_switch() {
         )
         .await
         .unwrap();
-    dataset
-        .update_metadata([("m8.other", "v")])
-        .await
-        .unwrap();
+    dataset.update_metadata([("m8.other", "v")]).await.unwrap();
     assert!(!dataset.manifest().has_column_groups());
 
     // Switching to B while the policy is present is refused before any version.
@@ -613,7 +603,10 @@ async fn placement_policy_stays_legacy_on_l0_and_blocks_a_layout_switch() {
         .unwrap();
     assert!(committed.manifest().has_column_groups());
     assert_eq!(committed.manifest().column_groups.len(), 1);
-    assert_eq!(committed.manifest().column_groups[0].field_ids, vec![a_id, b_id]);
+    assert_eq!(
+        committed.manifest().column_groups[0].field_ids,
+        vec![a_id, b_id]
+    );
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(column_values(&reopened, "a").await.len(), 2 * ROWS);
 }
@@ -655,10 +648,7 @@ async fn b_layout_update_metadata_guards_the_placement_policy() {
     );
 
     // Metadata updates that do not introduce the policy are admitted.
-    dataset
-        .update_metadata([("m8.note", "ok")])
-        .await
-        .unwrap();
+    dataset.update_metadata([("m8.note", "ok")]).await.unwrap();
     assert_eq!(
         dataset.manifest().table_metadata.get("m8.note"),
         Some(&"ok".to_string())
@@ -850,12 +840,7 @@ async fn root_file_carrying_false_base_group_fields_is_refused() {
             spec(Some("fast_group"), Some("v1"), &["b"], Some(1)),
         ],
         1,
-        Some(vec![BasePath::new(
-            1,
-            base_uri,
-            Some("fast".into()),
-            false,
-        )]),
+        Some(vec![BasePath::new(1, base_uri, Some("fast".into()), false)]),
     )
     .await;
     let version = dataset.version_id();
@@ -946,19 +931,14 @@ async fn root_file_carrying_false_base_group_fields_is_refused() {
 #[tokio::test]
 async fn update_column_group_noop_and_same_key_rename_are_refused_or_skipped() {
     // Constructor: all defaults / empty lists have no change.
-    let error = UpdateColumnGroup::try_new(
-        Ref::Committed(0),
-        None,
-        None,
-        vec![],
-        vec![],
-        None,
-        false,
-    )
-    .unwrap_err();
+    let error =
+        UpdateColumnGroup::try_new(Ref::Committed(0), None, None, vec![], vec![], None, false)
+            .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
-        error.to_string().contains("UpdateColumnGroup has no change"),
+        error
+            .to_string()
+            .contains("UpdateColumnGroup has no change"),
         "{error}"
     );
 
@@ -1064,12 +1044,7 @@ async fn update_column_group_noop_and_same_key_rename_are_refused_or_skipped() {
         &["a", "b"],
         vec![spec(Some("move_me"), Some("v1"), &["a", "b"], None)],
         1,
-        Some(vec![BasePath::new(
-            1,
-            base_uri,
-            Some("fast".into()),
-            false,
-        )]),
+        Some(vec![BasePath::new(1, base_uri, Some("fast".into()), false)]),
     )
     .await;
     let moved_version = dataset.version_id() + 1;
@@ -1278,12 +1253,7 @@ async fn drop_column_group_guards_empty_data_index_and_tombstoned_groups() {
                 spec(Some("empty_root"), Some("v1"), &["a"], None),
                 spec(Some("empty_base"), Some("v1"), &["b"], Some(1)),
             ],
-            initial_bases: Some(vec![BasePath::new(
-                1,
-                base_uri,
-                Some("fast".into()),
-                false,
-            )]),
+            initial_bases: Some(vec![BasePath::new(1, base_uri, Some("fast".into()), false)]),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
@@ -1361,7 +1331,10 @@ async fn drop_column_group_guards_empty_data_index_and_tombstoned_groups() {
     .await
     .expect_err("a group that still has data must refuse to drop");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains("still has data files"), "{error}");
+    assert!(
+        error.to_string().contains("still has data files"),
+        "{error}"
+    );
     assert_eq!(dataset.version_id(), version);
 
     let expected_a = column_values(&dataset, "a").await;
@@ -1620,7 +1593,10 @@ async fn create_index_ownership_and_wire_guards_on_a_b_layout() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-    assert!(error.to_string().contains("is_dataset_root=true"), "{error}");
+    assert!(
+        error.to_string().contains("is_dataset_root=true"),
+        "{error}"
+    );
 
     // Wire-level legacy `CreateIndex` negatives (bypassing the builders).
     let version = dataset.version_id();

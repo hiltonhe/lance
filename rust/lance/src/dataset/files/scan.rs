@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
-use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::format::ensure_unique_index_uuids;
+use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::{
     ManifestWithGroups, merge_group_index_listing, read_manifest_indexes,

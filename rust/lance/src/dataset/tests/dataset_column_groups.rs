@@ -555,7 +555,10 @@ async fn empty_table_groups_its_first_write() {
         .await
         .unwrap();
         assert_eq!(object.field_ids, definition.field_ids);
-        assert!(object.fragments.is_empty(), "empty group is persisted as S2");
+        assert!(
+            object.fragments.is_empty(),
+            "empty group is persisted as S2"
+        );
     }
 
     let (_, batches) = bench_batches(64, 1);
@@ -706,7 +709,12 @@ async fn regroup_rejects_more_groups_than_the_writer_limit() {
     for group in dataset.list_column_groups().unwrap() {
         request.source_groups.push(group.group_id);
         for (position, field_id) in group.field_ids.iter().enumerate() {
-            let name = dataset.schema().field_by_id(*field_id).unwrap().name.clone();
+            let name = dataset
+                .schema()
+                .field_by_id(*field_id)
+                .unwrap()
+                .name
+                .clone();
             if position == 0 {
                 request
                     .groups
@@ -5004,8 +5012,14 @@ async fn append_and_compaction_write_grouped_fragments() {
         }
     }
 
-    let previous = dataset.checkout_version(version_before_compact).await.unwrap();
-    assert_eq!(previous.count_rows(None).await.unwrap(), (FRAGMENTS + 1) * ROWS);
+    let previous = dataset
+        .checkout_version(version_before_compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        previous.count_rows(None).await.unwrap(),
+        (FRAGMENTS + 1) * ROWS
+    );
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(
         reopened.count_rows(None).await.unwrap(),
@@ -5451,12 +5465,14 @@ async fn regroup_splits_oversized_base_group() {
             RegroupGroup::new(right).with_key("split_base", "v1"),
         ],
     };
-    let metrics = dataset.regroup_column_groups(request).await.unwrap().unwrap();
+    let metrics = dataset
+        .regroup_column_groups(request)
+        .await
+        .unwrap()
+        .unwrap();
     println!(
         "COLUMN_GROUP_REGROUP fragments={} added={} removed={}",
-        metrics.fragments,
-        metrics.files_added,
-        metrics.files_removed,
+        metrics.fragments, metrics.files_added, metrics.files_removed,
     );
     assert_eq!(metrics.fragments, FRAGMENTS);
     assert!(metrics.files_added > 0);
@@ -5468,8 +5484,7 @@ async fn regroup_splits_oversized_base_group() {
         .find(|group| group.group_id == base_id)
         .expect("the retained half keeps the source group id");
     assert_eq!(
-        retained.field_ids,
-        left_ids,
+        retained.field_ids, left_ids,
         "the retained half keeps the first eight base columns"
     );
     let split = groups
@@ -5482,8 +5497,7 @@ async fn regroup_splits_oversized_base_group() {
         "a new group gets the next high-water id"
     );
     assert_ne!(
-        split.group_id,
-        min_new_field_id as u32,
+        split.group_id, min_new_field_id as u32,
         "the new group must not reuse the smallest member field id"
     );
     assert!(
@@ -5502,8 +5516,7 @@ async fn regroup_splits_oversized_base_group() {
             .manifest()
             .column_groups
             .iter()
-            .any(|definition| definition.group_id == base_id
-                && definition.field_ids.len() == 16)
+            .any(|definition| definition.group_id == base_id && definition.field_ids.len() == 16)
     );
     assert_eq!(single_column_values(&previous, "col_15").await, values);
 
@@ -6278,7 +6291,11 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
             .max()
             .unwrap_or(0)
     };
-    assert_eq!(widest(&dataset), 16, "the explicit base group holds 16 columns");
+    assert_eq!(
+        widest(&dataset),
+        16,
+        "the explicit base group holds 16 columns"
+    );
     let definitions_before_compact = dataset.manifest().column_groups.clone();
     let version_before_compact = dataset.version_id();
 
@@ -6361,7 +6378,11 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
             request.groups.push(RegroupGroup::new(chunk.to_vec()));
         }
     }
-    dataset.regroup_column_groups(request).await.unwrap().unwrap();
+    dataset
+        .regroup_column_groups(request)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         widest(&dataset) <= 4,
         "explicit regroup splits the oversized group"
@@ -6376,12 +6397,20 @@ async fn compaction_keeps_an_oversized_group_instead_of_splitting_it() {
         "the split mints new group ids above the high-water mark"
     );
     let groups_after = dataset.list_column_groups().unwrap();
-    assert_eq!(groups_after.len(), 5, "four split chunks plus the extra group");
+    assert_eq!(
+        groups_after.len(),
+        5,
+        "four split chunks plus the extra group"
+    );
     let retained = groups_after
         .iter()
         .find(|group| group.group_id == base_group_id)
         .expect("the retained chunk keeps the source group id");
-    assert_eq!(retained.field_ids.len(), 4, "the retained chunk keeps 4 fields");
+    assert_eq!(
+        retained.field_ids.len(),
+        4,
+        "the retained chunk keeps 4 fields"
+    );
     let extra_after = groups_after
         .iter()
         .find(|group| group.group_id == extra_group.group_id)
@@ -6551,7 +6580,10 @@ async fn append_with_regroup_option_keeps_group_files() {
         .await
         .expect_err("automatic regrouping must be refused on a grouped table");
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(error.to_string().contains("RegroupColumnGroupsRequest"), "{error}");
+    assert!(
+        error.to_string().contains("RegroupColumnGroupsRequest"),
+        "{error}"
+    );
     assert_eq!(
         dataset.version_id(),
         version_before,
@@ -6723,10 +6755,12 @@ async fn overwrite_with_explicit_specs_rebuilds_groups() {
         assert!(new_ids.contains(&reference.group_id));
     }
     let old_paths: HashSet<&str> = old_refs.iter().map(|(_, path)| path.as_str()).collect();
-    assert!(manifest
-        .column_manifests
-        .iter()
-        .all(|reference| !old_paths.contains(reference.manifest_path.as_str())));
+    assert!(
+        manifest
+            .column_manifests
+            .iter()
+            .all(|reference| !old_paths.contains(reference.manifest_path.as_str()))
+    );
     for group_id in &new_ids {
         let object = read_group_object(&reopened, *group_id).await;
         assert_eq!(object.group_id, *group_id);
@@ -6742,7 +6776,9 @@ async fn overwrite_with_explicit_specs_rebuilds_groups() {
             .iter()
             .position(|column| column == name)
             .unwrap();
-        (0..ROWS).map(|row| (5000 + index * 10 + row) as i32).collect()
+        (0..ROWS)
+            .map(|row| (5000 + index * 10 + row) as i32)
+            .collect()
     };
     assert_eq!(
         single_column_values(&reopened, "col_1").await,
@@ -9428,7 +9464,11 @@ async fn regroup_keeps_named_overwide_group_unique() {
         .filter(|group| group.name.as_deref() == Some("wide"))
         .collect();
     assert_eq!(named.len(), 1, "no duplicate key may be created");
-    assert_eq!(named[0].field_ids.len(), 12, "the named group keeps all its fields");
+    assert_eq!(
+        named[0].field_ids.len(),
+        12,
+        "the named group keeps all its fields"
+    );
 
     // Splitting the named group into two groups that both keep `wide`/v1 is
     // rejected: name-based APIs could not address the duplicate key.

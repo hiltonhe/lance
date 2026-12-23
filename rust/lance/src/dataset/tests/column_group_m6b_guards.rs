@@ -412,8 +412,8 @@ async fn single_false_base_group_append_update_merge_insert_stay_on_base() {
 
     // Merge insert: updated and inserted rows are written as one file per
     // group on the group's base, in one version.
-    let mut b = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["col_0".into()])
-        .unwrap();
+    let mut b =
+        MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["col_0".into()]).unwrap();
     b.when_matched(WhenMatched::UpdateAll);
     b.when_not_matched(WhenNotMatched::InsertAll);
     let source_schema = flat_schema(3);
@@ -421,12 +421,8 @@ async fn single_false_base_group_append_update_merge_insert_stay_on_base() {
         source_schema.clone(),
         vec![
             Arc::new(Int32Array::from(vec![0, 1, 2, 3, 90_000, 90_001])) as ArrayRef,
-            Arc::new(Int32Array::from(vec![
-                5000, 5001, 5002, 5003, 5004, 5005,
-            ])) as ArrayRef,
-            Arc::new(Int32Array::from(vec![
-                6000, 6001, 6002, 6003, 6004, 6005,
-            ])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![5000, 5001, 5002, 5003, 5004, 5005])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![6000, 6001, 6002, 6003, 6004, 6005])) as ArrayRef,
         ],
     )
     .unwrap();
@@ -553,10 +549,7 @@ async fn single_root_group_splits_ungrouped_blob_on_append() {
     files.sort();
     let mut expected_members = group_members.clone();
     expected_members.sort_unstable();
-    assert_eq!(
-        files,
-        vec![(expected_members, None), (vec![blob_id], None)]
-    );
+    assert_eq!(files, vec![(expected_members, None), (vec![blob_id], None)]);
     assert_grouped_placement(&dataset);
     let previous = dataset.checkout_version(version).await.unwrap();
     assert_eq!(previous.count_rows(None).await.unwrap(), ROWS);
@@ -614,7 +607,10 @@ async fn grouped_merge_insert_writes_one_file_per_group() {
     let (new_dataset, _stats) = b
         .try_build()
         .unwrap()
-        .execute_reader(RecordBatchIterator::new(vec![Ok(source_batch)], source_schema))
+        .execute_reader(RecordBatchIterator::new(
+            vec![Ok(source_batch)],
+            source_schema,
+        ))
         .await
         .unwrap();
     dataset = unwrap_dataset(new_dataset);
@@ -779,7 +775,11 @@ async fn partial_merge_insert_rejects_a_false_base_group_patch() {
     );
     assert!(error.to_string().contains("column group"), "{error}");
     assert!(error.to_string().contains("base"), "{error}");
-    assert_eq!(dataset.version_id(), version, "a refused merge publishes nothing");
+    assert_eq!(
+        dataset.version_id(),
+        version,
+        "a refused merge publishes nothing"
+    );
     assert_eq!(group_snapshot(&dataset), definitions);
 }
 
@@ -856,7 +856,12 @@ async fn single_file_fallbacks_are_refused_on_a_grouped_table() {
             spec(Some("right"), Some("v1"), &["col_2", "col_3"], None),
         ],
         2,
-        Some(vec![BasePath::new(1, base_uri, Some("extra".into()), false)]),
+        Some(vec![BasePath::new(
+            1,
+            base_uri,
+            Some("extra".into()),
+            false,
+        )]),
     )
     .await;
     let base_id = *dataset.manifest().base_paths.keys().next().unwrap();
@@ -943,10 +948,7 @@ async fn single_file_fallbacks_are_refused_on_a_grouped_table() {
     let v1_uri = v1_dir.path().to_str().unwrap();
     let v1_schema = flat_schema(2);
     let mut v1_dataset = Dataset::write(
-        RecordBatchIterator::new(
-            vec![Ok(flat_batch(&v1_schema, 0))],
-            v1_schema.clone(),
-        ),
+        RecordBatchIterator::new(vec![Ok(flat_batch(&v1_schema, 0))], v1_schema.clone()),
         v1_uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
@@ -987,8 +989,7 @@ async fn single_file_fallbacks_are_refused_on_a_grouped_table() {
     ]));
     let keys = arrow_array::Int8Array::from_iter_values((0..ROWS as i8).map(|row| row % 2));
     let values = Arc::new(arrow_array::StringArray::from(vec!["a", "b"]));
-    let dictionary =
-        arrow_array::Int8DictionaryArray::try_new(keys, values).unwrap();
+    let dictionary = arrow_array::Int8DictionaryArray::try_new(keys, values).unwrap();
     let dict_batch = RecordBatch::try_new(
         dict_arrow.clone(),
         vec![
@@ -1039,10 +1040,7 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
     let uri = dir.path().to_str().unwrap();
     let schema = flat_schema(2);
     let dataset = Dataset::write(
-        RecordBatchIterator::new(
-            vec![Ok(flat_batch(&schema, 0))],
-            schema.clone(),
-        ),
+        RecordBatchIterator::new(vec![Ok(flat_batch(&schema, 0))], schema.clone()),
         uri,
         Some(WriteParams {
             max_rows_per_file: ROWS,
@@ -1067,7 +1065,11 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
     assert!(restored.manifest().has_column_groups());
     assert!(restored.manifest().column_groups.is_empty());
     assert!(
-        restored.manifest().column_groups_pack_size().unwrap().is_none(),
+        restored
+            .manifest()
+            .column_groups_pack_size()
+            .unwrap()
+            .is_none(),
         "a flag-only empty B layout has no configured pack size"
     );
     assert_eq!(restored.manifest().max_column_group_id, high_water);

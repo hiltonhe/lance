@@ -29,8 +29,8 @@ use lance_core::Error;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_table::format::{
-    BasePath, CONTENT_DIGEST_LEN, ColumnGroupDefinition, ColumnManifestRef, IndexFile, IndexMetadata,
-    Manifest, ManifestBuildConfig, content_digest_of, file_digest,
+    BasePath, CONTENT_DIGEST_LEN, ColumnGroupDefinition, ColumnManifestRef, IndexFile,
+    IndexMetadata, Manifest, ManifestBuildConfig, content_digest_of, file_digest,
 };
 use lance_table::io::column_manifest::read_column_manifest_checked;
 use uuid::Uuid;
@@ -164,10 +164,7 @@ async fn assert_full_digests(dataset: &Dataset, index: &IndexMetadata) {
         "{}: a server-generated UUID must not be nil",
         index.name
     );
-    let files = index
-        .files
-        .as_deref()
-        .expect("must persist the file list");
+    let files = index.files.as_deref().expect("must persist the file list");
     for file in files {
         let digest = file
             .digest
@@ -312,7 +309,11 @@ async fn write_paths_record_digests_for_root_global_and_group_owned_indexes() {
     for index in [&root, &owned, &bitmap] {
         let loaded = reopened.load_indices_by_name(&index.name).await.unwrap();
         assert_eq!(loaded.len(), 1, "{}", index.name);
-        assert_eq!(loaded[0].content_digest, index.content_digest, "{}", index.name);
+        assert_eq!(
+            loaded[0].content_digest, index.content_digest,
+            "{}",
+            index.name
+        );
         assert_eq!(loaded[0].files, index.files, "{}", index.name);
     }
 }
@@ -385,7 +386,11 @@ async fn relocation_reuses_same_uuid_and_digest_and_guards_the_target_directory(
         "unexpected error: {error}"
     );
     assert_eq!(
-        target_store.read_one_all(&target_file).await.unwrap().as_ref(),
+        target_store
+            .read_one_all(&target_file)
+            .await
+            .unwrap()
+            .as_ref(),
         b"not the index",
         "a mismatched target file must not be overwritten"
     );
@@ -410,10 +415,7 @@ async fn relocation_reuses_same_uuid_and_digest_and_guards_the_target_directory(
     target_store.put(&target_file, &first_bytes).await.unwrap();
     dataset.move_index_to_base("root_tl_idx", 1).await.unwrap();
 
-    let moved = dataset
-        .load_indices_by_name("root_tl_idx")
-        .await
-        .unwrap();
+    let moved = dataset.load_indices_by_name("root_tl_idx").await.unwrap();
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].uuid, uuid, "relocation keeps the segment UUID");
     assert_eq!(moved[0].base_id, Some(1));
@@ -428,10 +430,7 @@ async fn relocation_reuses_same_uuid_and_digest_and_guards_the_target_directory(
     }
     // Repeating the move is a no-op.
     dataset.move_index_to_base("root_tl_idx", 1).await.unwrap();
-    let again = dataset
-        .load_indices_by_name("root_tl_idx")
-        .await
-        .unwrap();
+    let again = dataset.load_indices_by_name("root_tl_idx").await.unwrap();
     assert_eq!(again[0].uuid, uuid);
     assert_eq!(again[0].base_id, Some(1));
 }
@@ -479,7 +478,10 @@ async fn caller_uuid_and_uncommitted_builds_are_rejected_on_column_group_layout(
         .await
         .expect_err("IndexSegmentBuilder refuses caller UUIDs on the column-group layout");
     assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
-    assert!(error.to_string().contains("caller-supplied index UUID"), "{error}");
+    assert!(
+        error.to_string().contains("caller-supplied index UUID"),
+        "{error}"
+    );
 
     // create_index_uncommitted is refused outright on the column-group layout.
     let error = dataset
@@ -490,7 +492,9 @@ async fn caller_uuid_and_uncommitted_builds_are_rejected_on_column_group_layout(
         .expect_err("create_index_uncommitted is refused on the column-group layout");
     assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
     assert!(
-        error.to_string().contains("create_index_uncommitted is not supported"),
+        error
+            .to_string()
+            .contains("create_index_uncommitted is not supported"),
         "{error}"
     );
 
@@ -501,7 +505,9 @@ async fn caller_uuid_and_uncommitted_builds_are_rejected_on_column_group_layout(
         .expect_err("commit_existing_index_segments is refused on the column-group layout");
     assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
     assert!(
-        error.to_string().contains("commit_existing_index_segments is not supported"),
+        error
+            .to_string()
+            .contains("commit_existing_index_segments is not supported"),
         "{error}"
     );
     let error = dataset
@@ -510,7 +516,9 @@ async fn caller_uuid_and_uncommitted_builds_are_rejected_on_column_group_layout(
         .expect_err("merge_existing_index_segments is refused on the column-group layout");
     assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
     assert!(
-        error.to_string().contains("merge_existing_index_segments is not supported"),
+        error
+            .to_string()
+            .contains("merge_existing_index_segments is not supported"),
         "{error}"
     );
 
@@ -585,7 +593,9 @@ async fn legacy_create_index_commit_requires_digests_but_allows_relocation() {
     .expect_err("a new digest-less segment must be refused on the column-group layout");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
-        error.to_string().contains("column-group layout requires new index"),
+        error
+            .to_string()
+            .contains("column-group layout requires new index"),
         "{error}"
     );
     assert!(error.to_string().contains("digest"), "{error}");
@@ -671,7 +681,10 @@ async fn commit_manifest(
     })
 }
 
-async fn read_group_object(dataset: &Dataset, reference: &ColumnManifestRef) -> lance_table::format::ColumnManifest {
+async fn read_group_object(
+    dataset: &Dataset,
+    reference: &ColumnManifestRef,
+) -> lance_table::format::ColumnManifest {
     let (store, path) = crate::dataset::group_manifest_location(
         dataset.table_state.object_store.as_ref(),
         &dataset.table_state.base,
@@ -760,7 +773,10 @@ async fn read_rejects_duplicate_uuid_across_root_and_group_objects() {
         error.to_string().contains("must name one logical index"),
         "{error}"
     );
-    assert!(error.to_string().contains(&root.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&root.uuid.to_string()),
+        "{error}"
+    );
 
     // describe_indices goes through the same read path and fails too.
     let Err(error) = opened.describe_indices(None).await else {
@@ -839,5 +855,8 @@ async fn read_rejects_duplicate_uuid_within_one_group_object() {
         error.to_string().contains("duplicate index segment UUID"),
         "{error}"
     );
-    assert!(error.to_string().contains(&owned.uuid.to_string()), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
 }

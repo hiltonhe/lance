@@ -1049,15 +1049,11 @@ pub(super) async fn execute_repack(
     }
     let mut target_bases = HashMap::with_capacity(base_ids.len());
     for base_id in base_ids {
-        let base = dataset
-            .manifest
-            .base_paths
-            .get(&base_id)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "column group names base ID {base_id}, which is not registered in base_paths"
-                ))
-            })?;
+        let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column group names base ID {base_id}, which is not registered in base_paths"
+            ))
+        })?;
         target_bases.insert(
             base_id,
             TargetBaseInfo {

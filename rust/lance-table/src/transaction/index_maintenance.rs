@@ -1998,7 +1998,8 @@ mod tests {
         }];
 
         // Should succeed (skip missing index) instead of error
-        let result = Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[], None);
+        let result =
+            Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[], None);
         assert!(result.is_ok());
         assert!(indices.is_empty());
     }
@@ -2074,8 +2075,7 @@ mod tests {
             _ => {}
         }
         if let Some(expected) = expected_error {
-            let error =
-                Transaction::handle_rewrite_indices(
+            let error = Transaction::handle_rewrite_indices(
                 &mut indices,
                 &rewritten_indices,
                 &groups,
@@ -2087,7 +2087,8 @@ mod tests {
             return;
         }
 
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None)
+            .unwrap();
 
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, merged_id);
@@ -2139,7 +2140,8 @@ mod tests {
             new_fragments: vec![Fragment::new(5)],
         }];
         let mut indices = vec![source];
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, None)
+            .unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, new_id);
         assert_eq!(indices[0].clustering_id, Some(1));

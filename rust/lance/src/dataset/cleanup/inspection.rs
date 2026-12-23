@@ -401,10 +401,7 @@ pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
 /// carry the complete content identity (owner, base, files and their digests)
 /// is decoded in full: a missing summary field must never be read as "this
 /// segment has no digest", which would let a digest-less entry pass as legacy.
-pub(super) fn needs_full_index_metadata(
-    summary: &IndexSummary,
-    column_group_layout: bool,
-) -> bool {
+pub(super) fn needs_full_index_metadata(summary: &IndexSummary, column_group_layout: bool) -> bool {
     is_tagged_frag_reuse_index(summary)
         || summary.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME
         || (column_group_layout && !summary.has_content_identity())
@@ -526,13 +523,11 @@ async fn read_cleanup_manifest<'p>(
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
         let column_group_layout = manifest.has_column_groups();
-        let indexes = read_manifest_indexes_selective(
-            object_store,
-            location,
-            &manifest,
-            |summary| needs_full_index_metadata(summary, column_group_layout),
-        )
-        .await?;
+        let indexes =
+            read_manifest_indexes_selective(object_store, location, &manifest, |summary| {
+                needs_full_index_metadata(summary, column_group_layout)
+            })
+            .await?;
         if column_group_layout {
             // The root index section and the group objects share one segment
             // namespace; cleanup reads the root section selectively, so the

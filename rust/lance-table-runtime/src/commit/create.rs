@@ -265,12 +265,9 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             storage
         };
-        let source_manifest = Table::load_manifest_with_storage(
-            &source_storage,
-            &source_manifest_location,
-            &session,
-        )
-        .await?;
+        let source_manifest =
+            Table::load_manifest_with_storage(&source_storage, &source_manifest_location, &session)
+                .await?;
         ensure_can_write_manifest(&source_manifest)?;
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI
@@ -559,12 +556,9 @@ pub(super) async fn commit_new_dataset_with_publication(
 
     // Verification reads a foreign or own manifest at the attempted version
     // through the same base bindings as the commit itself.
-    let mut verify_storage = crate::TableStorage::simple(
-        Arc::new(object_store.clone()),
-        base_path.clone(),
-        uri,
-    )
-    .with_store_registry(session.store_registry());
+    let mut verify_storage =
+        crate::TableStorage::simple(Arc::new(object_store.clone()), base_path.clone(), uri)
+            .with_store_registry(session.store_registry());
     if let Some(params) = store_params {
         verify_storage = verify_storage.with_store_params(params.clone());
     }
