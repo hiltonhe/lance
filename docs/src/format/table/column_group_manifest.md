@@ -661,7 +661,10 @@ Cleanup is versioned and base-aware:
   and 4, `AddIndexSegment.column_group` 16, action tags 30–32, flag bit 29,
   `FLAG_UNKNOWN = 1 << 30`, and bits 27–28 are provisional pending maintainer
   allocation. Do not rely on them as a stable contract or describe the layout as
-  stable until allocation and format review are complete.
+  stable until allocation and format review are complete. Debug builds enable
+  the layout automatically; release builds require
+  `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1` to opt in and otherwise refuse
+  manifests that carry the layout flag.
 
 ## Not Yet Stable
 

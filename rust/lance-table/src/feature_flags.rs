@@ -351,12 +351,13 @@ impl CoveringContract {
 pub const ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV: &str = "LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES";
 
 pub(crate) const AUTO_CLEANUP_INTERVAL_KEY: &str = "lance.auto_cleanup.interval";
-/// Retired no-op environment variable for the column-group layout.
+/// Environment variable that opts a release build into reading and writing the
+/// provisional column-group layout before the format is frozen.
 ///
-/// Every B build supports [`FLAG_COLUMN_GROUP_LAYOUT`] unconditionally, so this
-/// variable no longer gates reads or writes. It is kept so existing test
-/// harnesses and scripts that set it keep running; new code should not consult
-/// it.
+/// Debug builds always support [`FLAG_COLUMN_GROUP_LAYOUT`]; release builds
+/// require this variable to be set, mirroring
+/// [`ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV`]. Existing test harnesses that set
+/// it keep working unchanged.
 pub const ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV: &str =
     "LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST";
 
@@ -1052,7 +1053,7 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 /// The feature-flag bits this build understands, given which unstable features
 /// are enabled. Split out from [`unsupported_flags`] so the policy is testable
 /// without toggling the build profile or environment.
-fn supported_flags_when(overlay_enabled: bool) -> u64 {
+fn supported_flags_when(overlay_enabled: bool, column_group_enabled: bool) -> u64 {
     let mut supported = FLAG_UNKNOWN - 1;
     mark_supported(
         &mut supported,
@@ -1067,8 +1068,13 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     // Bit 28 is an unassigned gap in the column-group layout budget. The
     // default mask would include it, so it must be masked explicitly.
     mark_supported(&mut supported, FLAG_RESERVED_GAP, false);
-    // Bit 29 is the B layout flag. Every B build understands it (no env gate).
-    mark_supported(&mut supported, FLAG_COLUMN_GROUP_LAYOUT, true);
+    // Bit 29 is the provisional B layout flag: debug builds always understand
+    // it and release builds require the unstable-env opt-in below.
+    mark_supported(
+        &mut supported,
+        FLAG_COLUMN_GROUP_LAYOUT,
+        column_group_enabled,
+    );
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     // Reserved, not implemented: see the flag's doc comment.
@@ -1079,8 +1085,15 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     supported
 }
 
+/// Whether this build understands the provisional column-group layout: always
+/// in debug builds, and in release builds only when
+/// [`ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV`] is set.
+fn column_group_layout_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os(ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV).is_some()
+}
+
 fn unsupported_flags(flags: u64) -> u64 {
-    flags & !supported_flags_when(data_overlay_files_enabled())
+    flags & !supported_flags_when(data_overlay_files_enabled(), column_group_layout_enabled())
 }
 
 pub fn can_read_dataset(reader_flags: u64) -> bool {
@@ -1092,9 +1105,31 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
 }
 
 fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
-    let unsupported = unsupported_flags(flags);
+    ensure_supported_flags_when(
+        flags,
+        message,
+        data_overlay_files_enabled(),
+        column_group_layout_enabled(),
+    )
+}
+
+fn ensure_supported_flags_when(
+    flags: u64,
+    message: &str,
+    overlay_enabled: bool,
+    column_group_enabled: bool,
+) -> Result<()> {
+    let unsupported = flags & !supported_flags_when(overlay_enabled, column_group_enabled);
     if unsupported == 0 {
         return Ok(());
+    }
+    if unsupported & FLAG_COLUMN_GROUP_LAYOUT != 0 && !column_group_enabled {
+        return Err(Error::not_supported(format!(
+            "This build does not read or write the provisional column-group layout: the format \
+             is not frozen and may still change. Debug builds enable it automatically; release \
+             builds require setting {ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV}=1. Flags: \
+             {flags}."
+        )));
     }
 
     // Use the same bit notation as the spec, even for flags newer than this build.
@@ -2244,7 +2279,7 @@ mod tests {
         // v12.0.0's unknown boundary, so clients released before this support refuse it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
         // Support must not depend on enabling unrelated experimental formats.
-        let supported = supported_flags_when(false);
+        let supported = supported_flags_when(false, true);
         let flags = FLAG_STABLE_ROW_IDS | FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
         assert_eq!(flags & !supported, 0);
         assert!(can_read_dataset(flags));
@@ -2254,7 +2289,7 @@ mod tests {
     #[test]
     fn test_independent_covering_fields_flag_is_supported() {
         assert_eq!(FLAG_INDEPENDENT_COVERING_FIELDS, 8192);
-        assert_eq!(COVERING_FLAGS & !supported_flags_when(false), 0);
+        assert_eq!(COVERING_FLAGS & !supported_flags_when(false, true), 0);
         let mut manifest = empty_manifest();
         assert_eq!(CoveringContract::of(&manifest), CoveringContract::Suffix);
         manifest.reader_feature_flags = COVERING_FLAGS;
@@ -2340,15 +2375,47 @@ mod tests {
     }
 
     #[test]
+    fn test_column_group_layout_flag_release_gating() {
+        // Release default: bit 29 is treated as unknown and the refusal names
+        // the unstable opt-in variable instead of telling the user to upgrade.
+        let error = ensure_supported_flags_when(
+            FLAG_COLUMN_GROUP_LAYOUT,
+            "This dataset cannot be read by this version of Lance.",
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains(ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV),
+            "the refusal must name the release opt-in variable: {error}"
+        );
+        // Debug builds or an explicit opt-in accept the provisional layout.
+        ensure_supported_flags_when(FLAG_COLUMN_GROUP_LAYOUT, "read failed", false, true).unwrap();
+        ensure_supported_flags_when(FLAG_COLUMN_GROUP_LAYOUT, "read failed", true, true).unwrap();
+        // The gate must not affect unrelated flags.
+        ensure_supported_flags_when(FLAG_DELETION_FILES, "read failed", false, false).unwrap();
+        // Reserved bits stay refused regardless of the gate.
+        for bit in [FLAG_TYPE_PROMOTION, FLAG_RESERVED_GAP, FLAG_UNKNOWN] {
+            assert!(
+                ensure_supported_flags_when(bit, "read failed", true, true).is_err(),
+                "bit {bit:#x} must stay refused"
+            );
+        }
+    }
+
+    #[test]
     fn test_data_overlay_flag_release_gating() {
         // Release default (overlays disabled): the overlay flag is treated as
         // unknown so the dataset is refused, while other known flags still pass.
-        let supported = supported_flags_when(false);
+        let supported = supported_flags_when(false, true);
         assert_eq!(supported & FLAG_UNSTABLE_DATA_OVERLAY_FILES, 0);
         assert_eq!(FLAG_DELETION_FILES & !supported, 0);
         assert_ne!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
         // Enabled (debug or env opt-in): the overlay flag is understood.
-        let supported = supported_flags_when(true);
+        let supported = supported_flags_when(true, true);
         assert_eq!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
     }
 
@@ -2382,11 +2449,15 @@ mod tests {
         const { assert!(FLAG_RESERVED_GAP < FLAG_COLUMN_GROUP_LAYOUT) };
         const { assert!(FLAG_COLUMN_GROUP_LAYOUT < FLAG_UNKNOWN) };
 
-        // The layout flag is supported unconditionally: no environment gate.
-        let supported = supported_flags_when(false);
+        // The layout flag is gated on the build profile / env opt-in (debug
+        // builds enable it; release builds need the unstable env variable).
+        let supported = supported_flags_when(false, true);
         assert_ne!(supported & FLAG_COLUMN_GROUP_LAYOUT, 0);
-        assert!(can_read_dataset(FLAG_COLUMN_GROUP_LAYOUT));
-        assert!(can_write_dataset(FLAG_COLUMN_GROUP_LAYOUT));
+        let enabled = column_group_layout_enabled();
+        assert_eq!(can_read_dataset(FLAG_COLUMN_GROUP_LAYOUT), enabled);
+        assert_eq!(can_write_dataset(FLAG_COLUMN_GROUP_LAYOUT), enabled);
+        let disabled = supported_flags_when(false, false);
+        assert_eq!(disabled & FLAG_COLUMN_GROUP_LAYOUT, 0);
 
         // Bit 27 is reserved for #12768 and bit 28 is a gap; both sit below
         // FLAG_UNKNOWN, so the support mask must exclude them explicitly.
@@ -2853,7 +2924,7 @@ mod tests {
     fn test_spilled_row_lineage_flag_is_stable() {
         assert_eq!(FLAG_SPILLED_ROW_LINEAGE, 2048);
         // Support must not depend on enabling unrelated experimental formats.
-        let supported = supported_flags_when(false);
+        let supported = supported_flags_when(false, true);
         let flags = FLAG_STABLE_ROW_IDS | FLAG_SPILLED_ROW_LINEAGE;
         assert_eq!(flags & !supported, 0);
         assert!(can_read_dataset(flags));

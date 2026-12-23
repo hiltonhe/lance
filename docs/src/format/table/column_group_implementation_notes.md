@@ -24,9 +24,11 @@ table and is not treated as an ungrouped table.
   It is paired in the reader and writer feature words and is sticky: derived
   versions, `ResetTable`, and restore keep it; removing every group leaves an
   empty layout rather than downgrading to the legacy layout.
-- Reads and writes of the layout flag are not gated by an environment variable.
-  `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST` is retained only as a no-op for
-  existing scripts and test harnesses; it enables nothing.
+- Debug builds always read and write the provisional layout. Release builds
+  require `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1` to opt in (mirroring
+  the data-overlay flag); without it a release build refuses a manifest that
+  carries the layout flag. The opt-in does not promise compatibility while the
+  format is provisional.
 - Earlier prototype feature flags are retired. Bit 27 is reserved for upstream
   `#12768` and bit 28 is an unassigned gap; both are refused by this build.
   This build does not misclassify a bare bit 27 (or bit 27 with the layout
@@ -593,8 +595,9 @@ Restore on a column-group table is group-aware and keeps the layout sticky:
 - `list_indices()` exposes `column_group_id`, `content_digest`, and `files` with
   per-file digests. `create_index_uncommitted` is refused on grouped tables.
 - Pickling or serializing a grouped dataset through the manifest-stripping path
-  fails; it is supported for ungrouped tables only. The old
-  `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST` environment gate is not needed.
+  fails; it is supported for ungrouped tables only. Debug builds enable the
+  layout automatically; release builds require
+  `LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST=1`.
 
 ### Java
 
