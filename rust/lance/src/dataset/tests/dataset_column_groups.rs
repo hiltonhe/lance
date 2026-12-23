@@ -4961,13 +4961,29 @@ async fn append_and_compaction_write_grouped_fragments() {
     )
     .await
     .unwrap();
-    // Compaction rewrite currently publishes the rewrite and one more
-    // maintenance version (the M6a-observed 2-version compaction); the layout
-    // assertions below pin that both versions leave the groups unchanged.
+    // A compaction that rewrites fragments publishes upstream compaction's two
+    // versions: the fragment-id reservation (`ReserveFragments`), then the
+    // `Rewrite` that already writes one file per group. The layout assertions
+    // below pin that both versions leave the groups unchanged.
     let compact_versions = dataset.version_id() - version_before_compact;
-    assert!(
-        (1..=2).contains(&compact_versions),
-        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    assert_eq!(
+        compact_versions, 2,
+        "compaction publishes the fragment-id reservation and the rewrite"
+    );
+    let reserve = dataset
+        .read_transaction_by_version(version_before_compact + 1)
+        .await
+        .unwrap()
+        .expect("the reservation version carries a transaction");
+    let rewrite = dataset
+        .read_transaction_by_version(version_before_compact + 2)
+        .await
+        .unwrap()
+        .expect("the rewrite version carries a transaction");
+    assert_eq!(
+        (reserve.operation.name(), rewrite.operation.name()),
+        ("ReserveFragments", "Rewrite"),
+        "compaction publishes the fragment-id reservation and the rewrite"
     );
     assert_eq!(
         dataset.manifest().column_groups,
@@ -5118,8 +5134,9 @@ async fn grouped_manifest_roundtrips_and_shrinks_root() {
 }
 
 /// Compaction keeps the persisted groups: the grouped writer already emits one
-/// file per group, so the rewrite needs no repair commit and publishes one
-/// version with the definitions, ids and bases unchanged.
+/// file per group, so the rewrite needs no repair commit. It publishes upstream
+/// compaction's fragment-id reservation version and rewrite version, with the
+/// definitions, ids and bases unchanged.
 // Measurement output is the point of this test.
 #[allow(clippy::print_stdout)]
 #[tokio::test]
@@ -5134,13 +5151,29 @@ async fn compaction_keeps_groups_and_writes_one_file_per_group() {
     compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
-    // Compaction rewrite currently publishes the rewrite and one more
-    // maintenance version (the M6a-observed 2-version compaction); the layout
-    // assertions below pin that both versions leave the groups unchanged.
+    // A compaction that rewrites fragments publishes upstream compaction's two
+    // versions: the fragment-id reservation (`ReserveFragments`), then the
+    // `Rewrite` that already writes one file per group. The layout assertions
+    // below pin that both versions leave the groups unchanged.
     let compact_versions = dataset.version_id() - version_before;
-    assert!(
-        (1..=2).contains(&compact_versions),
-        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    assert_eq!(
+        compact_versions, 2,
+        "compaction publishes the fragment-id reservation and the rewrite"
+    );
+    let reserve = dataset
+        .read_transaction_by_version(version_before + 1)
+        .await
+        .unwrap()
+        .expect("the reservation version carries a transaction");
+    let rewrite = dataset
+        .read_transaction_by_version(version_before + 2)
+        .await
+        .unwrap()
+        .expect("the rewrite version carries a transaction");
+    assert_eq!(
+        (reserve.operation.name(), rewrite.operation.name()),
+        ("ReserveFragments", "Rewrite"),
+        "compaction publishes the fragment-id reservation and the rewrite"
     );
     assert_eq!(
         dataset.manifest().column_groups,
@@ -8553,13 +8586,29 @@ async fn compact_preserves_groups_on_multiple_bases() {
     )
     .await
     .unwrap();
-    // Compaction rewrite currently publishes the rewrite and one more
-    // maintenance version (the M6a-observed 2-version compaction); the layout
-    // assertions below pin that both versions leave the groups unchanged.
+    // A compaction that rewrites fragments publishes upstream compaction's two
+    // versions: the fragment-id reservation (`ReserveFragments`), then the
+    // `Rewrite` that already writes one file per group. The layout assertions
+    // below pin that both versions leave the groups unchanged.
     let compact_versions = dataset.version_id() - version_before_compact;
-    assert!(
-        (1..=2).contains(&compact_versions),
-        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    assert_eq!(
+        compact_versions, 2,
+        "compaction publishes the fragment-id reservation and the rewrite"
+    );
+    let reserve = dataset
+        .read_transaction_by_version(version_before_compact + 1)
+        .await
+        .unwrap()
+        .expect("the reservation version carries a transaction");
+    let rewrite = dataset
+        .read_transaction_by_version(version_before_compact + 2)
+        .await
+        .unwrap()
+        .expect("the rewrite version carries a transaction");
+    assert_eq!(
+        (reserve.operation.name(), rewrite.operation.name()),
+        ("ReserveFragments", "Rewrite"),
+        "compaction publishes the fragment-id reservation and the rewrite"
     );
     assert_eq!(
         dataset.manifest().column_groups,

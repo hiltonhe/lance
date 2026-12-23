@@ -11,8 +11,11 @@
 //! * writes that can only produce one file (V1, dictionary, fixed name,
 //!   target bases) are refused before writing instead of leaving group data
 //!   on the wrong base or in a cross-group file;
-//! * append, update, merge insert and compaction keep one file per group on
-//!   each group's definition base and publish exactly one version;
+//! * append, update and merge insert keep one file per group on each group's
+//!   definition base and publish exactly one version; compaction's rewrite
+//!   keeps the same layout and publishes the upstream reservation version plus
+//!   the rewrite version (see
+//!   `grouped_maintenance_keeps_groups_with_expected_version_accounting`);
 //! * old cross-group (legacy/imported) files are repaired by maintenance or
 //!   reported with the fragment id, never skipped silently;
 //! * repack and compaction destinations cannot change a group's base without
@@ -38,7 +41,7 @@ use crate::Dataset;
 use crate::dataset::optimize::{
     CompactionGroup, CompactionOptions, DefaultCompactionPlanner, RepackFileSpec,
     RepackFragmentRequest, compact_files, execute_repack_plan_with_output_bases,
-    plan_repack_columns_with_output_bases,
+    plan_repack_columns_with_output_bases, regroup_columns_preserving_groups,
 };
 use crate::dataset::transaction::Operation;
 use crate::dataset::{
@@ -314,6 +317,20 @@ fn update_builder(dataset: &Dataset, condition: &str) -> UpdateBuilder {
 
 fn unwrap_dataset(dataset: Arc<Dataset>) -> Dataset {
     Arc::try_unwrap(dataset).unwrap_or_else(|dataset| dataset.as_ref().clone())
+}
+
+/// The transaction operation names published for `(from, to]`, in order.
+async fn version_operations(dataset: &Dataset, from: u64, to: u64) -> Vec<String> {
+    let mut operations = Vec::with_capacity((to - from) as usize);
+    for version in (from + 1)..=to {
+        let transaction = dataset
+            .read_transaction_by_version(version)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("version {version} must carry a transaction"));
+        operations.push(transaction.operation.name().to_string());
+    }
+    operations
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,8 +1138,10 @@ async fn empty_b_layout_allows_root_appends_unless_sharded() {
 /// An old/imported all-column root file spanning groups is repaired explicitly:
 /// an update that only touches another fragment commits the update and then a
 /// repair version (two versions), and compaction rewrites everything per group
-/// in one version. Either way the definitions, ids and bases stay unchanged,
-/// the result has no cross-group file, and the previous version stays readable.
+/// in its rewrite version (two versions in total, because upstream compaction
+/// reserves the new fragment ids first). Either way the definitions, ids and
+/// bases stay unchanged, the result has no cross-group file, and the previous
+/// version stays readable.
 #[tokio::test]
 async fn legacy_cross_group_fragment_is_repaired_by_update_and_compaction() {
     let dir = tempfile::tempdir().unwrap();
@@ -1211,8 +1230,12 @@ async fn legacy_cross_group_fragment_is_repaired_by_update_and_compaction() {
     );
 
     // Compaction on a fresh copy of the same legacy layout: the rewrite writes
-    // per-group files directly, so it publishes exactly one version and leaves
-    // nothing for the repair pass.
+    // per-group files directly, so the repair pass adds nothing. The two
+    // published versions are upstream compaction's fixed accounting (see
+    // `grouped_maintenance_keeps_groups_with_expected_version_accounting`): the
+    // document reservation, then the rewrite. The legacy layout is still
+    // readable at the reservation version because that version only reserves
+    // fragment ids.
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let base = create_grouped(
@@ -1227,11 +1250,8 @@ async fn legacy_cross_group_fragment_is_repaired_by_update_and_compaction() {
     .await;
     let definitions = group_snapshot(&base);
     let (mut dataset, _legacy_id) = append_legacy_all_column_fragment(&base, 300).await;
-    // Compaction rewrites the legacy fragment through the grouped writer and
-    // currently publishes the rewrite plus one maintenance version (the
-    // M6a-observed 2-version compaction); the final state must be the grouped
-    // layout with the same definitions.
     let version = dataset.version_id();
+    let fragments_before = dataset.manifest().fragments.clone();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -1243,9 +1263,26 @@ async fn legacy_cross_group_fragment_is_repaired_by_update_and_compaction() {
     .await
     .unwrap();
     let compact_versions = dataset.version_id() - version;
-    assert!(
-        (1..=2).contains(&compact_versions),
-        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    assert_eq!(
+        compact_versions, 2,
+        "compaction publishes the fragment-id reservation and the rewrite"
+    );
+    assert_eq!(
+        version_operations(&dataset, version, dataset.version_id()).await,
+        vec!["ReserveFragments", "Rewrite"],
+        "the repair pass adds no version: the rewrite writes per-group files"
+    );
+    let reserved = dataset.checkout_version(version + 1).await.unwrap();
+    assert_eq!(
+        reserved.manifest().fragments,
+        fragments_before,
+        "the reservation version keeps the legacy layout"
+    );
+    assert_eq!(group_snapshot(&reserved), definitions);
+    assert_eq!(
+        reserved.count_rows(None).await.unwrap(),
+        3 * ROWS,
+        "the reservation version stays readable"
     );
     assert_eq!(group_snapshot(&dataset), definitions);
     assert_grouped_placement(&dataset);
@@ -1254,12 +1291,24 @@ async fn legacy_cross_group_fragment_is_repaired_by_update_and_compaction() {
     assert_eq!(fragments[0].files.len(), 2);
     let previous = dataset.checkout_version(version).await.unwrap();
     assert_eq!(previous.count_rows(None).await.unwrap(), 3 * ROWS);
+    // The final layout is already clean: a second repair pass is a no-op and
+    // publishes no version.
+    let repaired = regroup_columns_preserving_groups(&mut dataset, &CompactionOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        repaired.is_none(),
+        "the rewrite leaves nothing for the group repair pass"
+    );
+    assert_eq!(dataset.version_id(), version + 2);
 }
 
-/// Normal maintenance on a grouped table publishes one version per call, keeps
-/// one file per group and leaves the definitions, ids and bases unchanged.
+/// Normal maintenance on a grouped table keeps one file per group and leaves
+/// the definitions, ids and bases unchanged. Append and update publish one
+/// version each; compaction's rewrite publishes the fragment-id reservation
+/// version and the rewrite version (asserted below).
 #[tokio::test]
-async fn grouped_maintenance_publishes_one_version_and_keeps_groups() {
+async fn grouped_maintenance_keeps_groups_with_expected_version_accounting() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let mut dataset = create_grouped(
@@ -1309,10 +1358,8 @@ async fn grouped_maintenance_publishes_one_version_and_keeps_groups() {
     assert_grouped_placement(&dataset);
 
     // Compaction.
-    // Compaction rewrite currently publishes the rewrite and one more
-    // maintenance version (the M6a-observed 2-version compaction); the layout
-    // assertions below pin that both versions leave the groups unchanged.
     let version = dataset.version_id();
+    let fragments_before = dataset.manifest().fragments.clone();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -1324,9 +1371,26 @@ async fn grouped_maintenance_publishes_one_version_and_keeps_groups() {
     .await
     .unwrap();
     let compact_versions = dataset.version_id() - version;
-    assert!(
-        (1..=2).contains(&compact_versions),
-        "compaction publishes the rewrite (and at most one repair/repack) version, got {compact_versions}"
+    assert_eq!(
+        compact_versions, 2,
+        "compaction publishes the fragment-id reservation and the rewrite"
+    );
+    assert_eq!(
+        version_operations(&dataset, version, dataset.version_id()).await,
+        vec!["ReserveFragments", "Rewrite"],
+        "the repair pass adds no version: the rewrite writes per-group files"
+    );
+    let reserved = dataset.checkout_version(version + 1).await.unwrap();
+    assert_eq!(
+        reserved.manifest().fragments,
+        fragments_before,
+        "the reservation version leaves the fragments untouched"
+    );
+    assert_eq!(group_snapshot(&reserved), definitions);
+    assert_eq!(
+        reserved.count_rows(None).await.unwrap(),
+        3 * ROWS,
+        "the reservation version stays readable"
     );
     assert_eq!(group_snapshot(&dataset), definitions);
     assert_grouped_placement(&dataset);
@@ -1335,6 +1399,14 @@ async fn grouped_maintenance_publishes_one_version_and_keeps_groups() {
     assert_eq!(fragments[0].1.len(), 2, "one file per group");
     let previous = dataset.checkout_version(version).await.unwrap();
     assert_eq!(group_snapshot(&previous), definitions);
+    assert_eq!(previous.count_rows(None).await.unwrap(), 3 * ROWS);
+    // The rewrite already produced the group layout, so the repair pass has
+    // nothing left to publish.
+    let repaired = regroup_columns_preserving_groups(&mut dataset, &CompactionOptions::default())
+        .await
+        .unwrap();
+    assert!(repaired.is_none(), "the repair pass is a no-op");
+    assert_eq!(dataset.version_id(), version + 2);
 }
 
 // ---------------------------------------------------------------------------

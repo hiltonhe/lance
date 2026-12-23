@@ -2669,3 +2669,469 @@ async fn artifacts_report_hidden_lineage_residual_after_a_q4_move() {
     assert_eq!(group.base_id, Some(5));
     assert!(artifacts.logical_indices.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// JSON schema v1 contract
+// ---------------------------------------------------------------------------
+
+/// The sorted field names of a JSON object.
+fn sorted_keys(value: &serde_json::Value) -> Vec<&str> {
+    let object = value
+        .as_object()
+        .unwrap_or_else(|| panic!("expected a JSON object, got {value}"));
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// The published `schema_version = 1` JSON shape is a contract: every object's
+/// field set, the enum spellings and the reserved warning vocabulary are pinned
+/// here so a rename, removal or accidental serialization of a method field
+/// fails loudly. `fast_role` stays `null` (Lance persists no fast-role marker)
+/// and the explicit-fast / co-located / root-global placement roles are derived
+/// from the existing `logical_indices` fields instead.
+#[tokio::test]
+async fn artifacts_json_shape_is_stable_contract_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut fixture = grouped_dataset(uri, 2).await;
+    let nonroot = group_id(&fixture.dataset, "nonroot");
+    let far = group_id(&fixture.dataset, "far");
+    let v_before = fixture.dataset.version_id();
+
+    // Root/global, co-located and explicit-fast indices over two groups.
+    let _global = create_btree(&mut fixture.dataset, &["u"], "global_u").await;
+    let _a_coloc = create_btree_on_base(&mut fixture.dataset, &["a1"], "a_coloc", 1).await;
+    let _a_fast =
+        create_group_btree(&mut fixture.dataset, nonroot, &["a2"], "a_fast", Some(2)).await;
+    let _c_coloc = create_group_btree(&mut fixture.dataset, far, &["c1"], "c_coloc", Some(2)).await;
+    let v_after = fixture.dataset.version_id();
+
+    let listing = fixture.dataset.index_artifacts(None).await.unwrap();
+    assert_eq!(listing.schema_version, INDEX_ARTIFACTS_SCHEMA_VERSION);
+    let value = serde_json::to_value(&listing).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["dataset"]["layout"], "LB");
+    assert_eq!(
+        sorted_keys(&value),
+        vec![
+            "dataset",
+            "groups",
+            "logical_indices",
+            "schema_version",
+            "system_indices",
+            "ungrouped_field_ids",
+            "warnings"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&value["dataset"]),
+        vec![
+            "bases",
+            "generated_at",
+            "generated_by",
+            "inline_fallback_namespace",
+            "layout",
+            "manifest_flags",
+            "table_uuid",
+            "uri",
+            "version"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&value["dataset"]["manifest_flags"]),
+        vec![
+            "column_group_layout",
+            "independent_covering_fields",
+            "index_minor_versions",
+            "reader_feature_flags",
+            "stable_row_ids",
+            "table_uuid",
+            "writer_feature_flags"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&value["groups"][0]),
+        vec![
+            "base_id",
+            "field_ids",
+            "group_id",
+            "index_names",
+            "name",
+            "version"
+        ]
+    );
+
+    // Every base is described by the same fields; `fast_role` is always null
+    // because Lance persists no fast-role marker.
+    for base in value["dataset"]["bases"].as_array().unwrap() {
+        assert_eq!(
+            sorted_keys(base),
+            vec![
+                "base_id",
+                "fast_role",
+                "is_dataset_root",
+                "name",
+                "registered",
+                "uri"
+            ]
+        );
+        assert!(base["fast_role"].is_null(), "unexpected fast_role: {base}");
+    }
+
+    // Logical indices and their segments/files.
+    let logical_json = |name: &str| {
+        value["logical_indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap()
+    };
+    for name in ["global_u", "a_coloc", "a_fast", "c_coloc"] {
+        assert_eq!(
+            sorted_keys(logical_json(name)),
+            vec![
+                "base_id",
+                "column_group_id",
+                "content_digest",
+                "coverage",
+                "covering_fields",
+                "created_at",
+                "dependency_fields",
+                "fields",
+                "index_details_type_url",
+                "index_type",
+                "index_version",
+                "minor_version",
+                "name",
+                "owner",
+                "segments"
+            ]
+        );
+    }
+    assert_eq!(
+        sorted_keys(&logical_json("global_u")["owner"]),
+        vec!["kind"]
+    );
+    assert_eq!(logical_json("global_u")["owner"]["kind"], "global");
+    assert_eq!(
+        sorted_keys(&logical_json("a_fast")["owner"]),
+        vec!["group_id", "kind", "name", "version"]
+    );
+    assert_eq!(logical_json("a_fast")["owner"]["kind"], "group");
+    let segment = &logical_json("a_coloc")["segments"][0];
+    assert_eq!(
+        sorted_keys(segment),
+        vec![
+            "base_id",
+            "clustering_id",
+            "content_digest",
+            "coverage",
+            "created_at",
+            "dataset_version",
+            "files",
+            "index_details_digest",
+            "index_details_type_url",
+            "index_version",
+            "local_fragment_aliases",
+            "metadata",
+            "minor_version",
+            "uuid"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&segment["files"][0]),
+        vec!["digest", "file_metadata_size_bytes", "path", "size_bytes"]
+    );
+    assert_eq!(
+        sorted_keys(&segment["coverage"]),
+        vec![
+            "fragment_bitmap_digest",
+            "fragment_bitmap_size_bytes",
+            "fragment_count",
+            "known"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&logical_json("a_coloc")["coverage"]),
+        vec![
+            "covered_fragment_count",
+            "current_fragment_count",
+            "digest",
+            "fragment_bitmap_size_bytes",
+            "known",
+            "missing_fragment_count",
+            "stale_fragment_count"
+        ]
+    );
+    // Both a missing-prefix list and a legacy segment serialize `files` as a
+    // nullable field; the key itself is always present.
+    assert!(segment.as_object().unwrap().contains_key("files"));
+
+    // Placement roles are derivable from the existing fields; `fast_role` is
+    // not overloaded with them.
+    let group_base = |group_id: u32| {
+        listing
+            .groups
+            .iter()
+            .find(|group| group.group_id == group_id)
+            .unwrap()
+            .base_id
+    };
+    let a_coloc = listing.logical_index("a_coloc").unwrap();
+    let a_fast = listing.logical_index("a_fast").unwrap();
+    let global = listing.logical_index("global_u").unwrap();
+    assert_eq!(global.column_group_id, None);
+    assert_eq!(global.owner, OwnerArtifact::Global);
+    assert_eq!(a_coloc.column_group_id, Some(nonroot));
+    assert_eq!(a_coloc.base_id, group_base(nonroot), "co-located");
+    assert_eq!(a_fast.column_group_id, Some(nonroot));
+    assert_ne!(a_fast.base_id, group_base(nonroot), "explicit fast base");
+    assert!(listing.dataset.bases.iter().all(|b| b.fast_role.is_none()));
+
+    // Diff shape: `added` for the index creation, then `removed`/`rebuilt`,
+    // `changed`/`unchanged`/`group_changes` after a Q4 move and a rebuild.
+    let added_diff = fixture
+        .dataset
+        .index_artifact_diff(v_before, v_after)
+        .await
+        .unwrap();
+    let added_value = serde_json::to_value(&added_diff).unwrap();
+    assert_eq!(
+        sorted_keys(&added_value),
+        vec![
+            "added",
+            "changed",
+            "from_available",
+            "from_version",
+            "group_changes",
+            "rebuilt",
+            "removed",
+            "schema_version",
+            "to_version",
+            "unchanged",
+            "warnings"
+        ]
+    );
+    assert!(
+        !added_value
+            .as_object()
+            .unwrap()
+            .contains_key("prewarm_plan"),
+        "prewarm_plan is a method, not a serialized field"
+    );
+    assert_eq!(
+        sorted_keys(&added_value["added"][0]),
+        vec![
+            "base_id",
+            "column_group_id",
+            "content_digest",
+            "coverage",
+            "dataset_version",
+            "files",
+            "index_version",
+            "minor_version",
+            "name",
+            "uuid"
+        ]
+    );
+
+    // Move `far` (co-located `c_coloc`) to false base 4: relocation changed,
+    // other indices unchanged, group base_changed.
+    fixture
+        .dataset
+        .move_column_group("far", "v1", 4)
+        .await
+        .unwrap();
+    let v_moved = fixture.dataset.version_id();
+    let moved_diff = fixture
+        .dataset
+        .index_artifact_diff(v_after, v_moved)
+        .await
+        .unwrap();
+    let moved_value = serde_json::to_value(&moved_diff).unwrap();
+    assert_eq!(
+        sorted_keys(&moved_value["changed"][0]),
+        vec![
+            "change_kind",
+            "coverage_after",
+            "coverage_before",
+            "name",
+            "new",
+            "new_content_digest",
+            "new_owner",
+            "note",
+            "old",
+            "old_content_digest",
+            "old_owner",
+            "suggested_action",
+            "uuid"
+        ]
+    );
+    assert_eq!(moved_value["changed"][0]["change_kind"], "relocation");
+    assert_eq!(moved_value["changed"][0]["suggested_action"], "prewarm");
+    assert_eq!(
+        sorted_keys(&moved_value["changed"][0]["old"]),
+        vec!["base_id", "files"]
+    );
+    assert_eq!(
+        sorted_keys(&moved_value["changed"][0]["new"]),
+        vec!["base_id", "files"]
+    );
+    assert_eq!(
+        sorted_keys(&moved_value["unchanged"][0]),
+        vec![
+            "base_id",
+            "column_group_id",
+            "content_digest",
+            "coverage",
+            "files",
+            "name",
+            "uuid"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&moved_value["group_changes"][0]),
+        vec!["changes", "group_id", "new", "old"]
+    );
+    assert_eq!(
+        moved_value["group_changes"][0]["changes"][0],
+        "base_changed"
+    );
+
+    // Drop and recreate `c_coloc`: removed old UUID, added new UUID, rebuilt.
+    fixture.dataset.drop_index("c_coloc").await.unwrap();
+    let _c_coloc = create_group_btree(&mut fixture.dataset, far, &["c1"], "c_coloc", Some(4)).await;
+    let v_rebuilt = fixture.dataset.version_id();
+    let rebuilt_diff = fixture
+        .dataset
+        .index_artifact_diff(v_moved, v_rebuilt)
+        .await
+        .unwrap();
+    let rebuilt_value = serde_json::to_value(&rebuilt_diff).unwrap();
+    assert_eq!(
+        sorted_keys(&rebuilt_value["removed"][0]),
+        vec![
+            "base_id",
+            "column_group_id",
+            "content_digest",
+            "coverage",
+            "dataset_version",
+            "files",
+            "index_version",
+            "minor_version",
+            "name",
+            "uuid"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&rebuilt_value["rebuilt"][0]),
+        vec!["name", "new_uuids", "old_uuids"]
+    );
+    assert_eq!(rebuilt_value["rebuilt"][0]["name"], "c_coloc");
+
+    // Warning shape and the reserved warning vocabulary. `object_missing` and
+    // `LP_unsupported` serialize as documented but are never emitted.
+    let warning = ArtifactWarning {
+        code: ArtifactWarningCode::ObjectMissing,
+        message: "reserved".to_string(),
+        index: None,
+        uuid: None,
+        path: None,
+        version: None,
+    };
+    assert_eq!(
+        sorted_keys(&serde_json::to_value(&warning).unwrap()),
+        vec!["code", "index", "message", "path", "uuid", "version"]
+    );
+    for (code, expected) in [
+        (ArtifactWarningCode::LpUnsupported, "LP_unsupported"),
+        (ArtifactWarningCode::LegacyL0, "legacy_L0"),
+        (ArtifactWarningCode::DigestUnavailable, "digest_unavailable"),
+        (ArtifactWarningCode::ObjectMissing, "object_missing"),
+        (
+            ArtifactWarningCode::VersionUnreachable,
+            "version_unreachable",
+        ),
+        (ArtifactWarningCode::Q4Intermediate, "q4_intermediate"),
+        (
+            ArtifactWarningCode::HiddenLineageResidual,
+            "hidden_lineage_residual",
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&code).unwrap(),
+            format!("\"{expected}\"")
+        );
+        let decoded: ArtifactWarningCode =
+            serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+        assert_eq!(decoded, code);
+    }
+    for warning in listing
+        .warnings
+        .iter()
+        .chain(added_diff.warnings.iter())
+        .chain(moved_diff.warnings.iter())
+        .chain(rebuilt_diff.warnings.iter())
+    {
+        assert_ne!(warning.code, ArtifactWarningCode::ObjectMissing);
+        assert_ne!(warning.code, ArtifactWarningCode::LpUnsupported);
+    }
+
+    // System index entries carry only name, type and segments.
+    let system = SystemIndexArtifact {
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        index_type: "FragmentReuse".to_string(),
+        segments: Vec::new(),
+    };
+    assert_eq!(
+        sorted_keys(&serde_json::to_value(&system).unwrap()),
+        vec!["index_type", "name", "segments"]
+    );
+
+    // Enum spellings pinned by the contract.
+    assert_eq!(
+        serde_json::to_string(&LayoutArtifact::ColumnGroup).unwrap(),
+        "\"LB\""
+    );
+    assert_eq!(
+        serde_json::to_string(&LayoutArtifact::Legacy).unwrap(),
+        "\"L0\""
+    );
+    for (kind, expected) in [
+        (ChangeKind::Relocation, "relocation"),
+        (ChangeKind::CoverageOnly, "coverage_only"),
+        (ChangeKind::MetadataOnly, "metadata_only"),
+        (ChangeKind::OwnerChanged, "owner_changed"),
+        (ChangeKind::Unknown, "unknown"),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+    for (action, expected) in [
+        (PrewarmAction::Prewarm, "prewarm"),
+        (PrewarmAction::NoPrewarm, "no_prewarm"),
+        (PrewarmAction::Keep, "keep"),
+        (PrewarmAction::Invalidate, "invalidate"),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+    for (kind, expected) in [
+        (GroupChangeKind::Added, "added"),
+        (GroupChangeKind::Removed, "removed"),
+        (GroupChangeKind::Renamed, "renamed"),
+        (GroupChangeKind::BaseChanged, "base_changed"),
+        (GroupChangeKind::MembersChanged, "members_changed"),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+}

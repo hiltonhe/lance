@@ -112,6 +112,34 @@
 //! `removed` entries are invalidation hints. System indices
 //! (`__lance_frag_reuse`, `__lance_mem_wal`) are listed separately in
 //! [`IndexArtifacts::system_indices`] and excluded from cache keys and diffs.
+//!
+//! # JSON schema v1 contract
+//!
+//! Listings and diffs are public JSON documents consumed by bindings and
+//! external cache tooling (`schema_version = 1`). The contract is:
+//!
+//! * every struct serializes with its Rust field names (snake_case), enums as
+//!   their documented strings, `Option` absent values as `null`, and digests as
+//!   64-character lowercase hex strings; `files` may be `null` for segments
+//!   whose file list was never persisted;
+//! * [`IndexArtifacts::cache_keys`], [`IndexArtifacts::cache_identity`] and
+//!   [`IndexArtifactDiff::prewarm_plan`] are methods, not serialized fields;
+//! * [`ArtifactWarningCode::ObjectMissing`] and
+//!   [`ArtifactWarningCode::LpUnsupported`] remain in the serialized warning
+//!   vocabulary but are never emitted (see above);
+//! * [`BaseArtifact::fast_role`] is deployment-level metadata only and stays
+//!   `null` in Lance-produced listings (no fast-role marker is persisted).
+//!   Placement roles are derivable from the persisted state already present:
+//!   an index with `owner.kind = "global"` is root/global, a group-owned index
+//!   whose `base_id` equals its group's `base_id` is co-located, and a
+//!   group-owned index on another registered false base is explicit-fast.
+//!   `fast_role` is deliberately not overloaded with that per-index role, which
+//!   a single base can mix;
+//! * the shape is pinned by the `index::artifacts::tests` contract test. A
+//!   breaking change (renaming, removing or changing the type of a field or
+//!   enum string) requires bumping [`INDEX_ARTIFACTS_SCHEMA_VERSION`]; additive
+//!   fields stay backward-compatible for readers that ignore unknown keys and
+//!   update the contract test alongside the schema.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZero;
@@ -254,7 +282,9 @@ pub struct BaseArtifact {
     pub registered: bool,
     /// Deployment-level fast-role hint. Lance persists no fast-role marker, so
     /// this is always `None`; it is reserved for deployment metadata supplied by
-    /// external tooling.
+    /// external tooling. It is not an index placement role: derive
+    /// explicit-fast, co-located and root/global from `logical_indices`
+    /// (`owner`, `base_id`) and [`GroupArtifact::base_id`] instead.
     pub fast_role: Option<String>,
 }
 
