@@ -253,18 +253,17 @@ pub struct WriteParams<S> {
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
 
-    /// For a dataset with column groups, rewrite newly appended fragments into
-    /// per-group files after the append commits.
+    /// Legacy automatic-regrouping flag. Ignored on plain (un-grouped)
+    /// datasets; automatic regrouping no longer exists for column-group
+    /// datasets.
     ///
-    /// The normal writer emits one all-column file per fragment; on a grouped
-    /// dataset that file stays in the root manifest. Enabling this keeps new
-    /// data group-aligned at the cost of reading and rewriting the new rows
-    /// once more (and one extra commit). Default is false: appends stay cheap
-    /// and the caller can run the dataset's regroup helper later.
-    ///
-    /// Rejected when overwriting a column-group dataset with explicit
-    /// [`Self::column_group_specs`]: an overwrite rebuilds the layout from the
-    /// specs and never regroups it afterwards.
+    /// The grouped writer already emits one file per group, so no post-commit
+    /// rewrite is needed. Creating a column-group dataset or appending to a
+    /// column-group dataset with this flag set is refused with `NotSupported`;
+    /// a grouped overwrite refuses it in favour of
+    /// [`Self::column_group_specs`]. Changing a grouped layout is an explicit
+    /// operation (`Dataset::regroup_column_groups`), never a side effect of a
+    /// write. Default is false.
     pub regroup_column_groups: bool,
 
     /// Column-group layout for a newly created dataset.

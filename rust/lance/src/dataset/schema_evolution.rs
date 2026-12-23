@@ -404,9 +404,12 @@ pub enum ColumnGroupWriteMode {
 
 /// The group a single `add_columns` call should write into.
 ///
-/// The group is persisted as field metadata
-/// ([`COLUMN_GROUP_NAME_KEY`] / [`COLUMN_GROUP_VERSION_KEY`]) so the commit
-/// split can place the new columns without a separate catalog.
+/// The group is persisted through explicit V2 group actions
+/// (`AddColumnGroup` / `UpdateColumnGroup`) that name the member fields, the
+/// business key and the optional base. The legacy
+/// [`COLUMN_GROUP_NAME_KEY`] / [`COLUMN_GROUP_VERSION_KEY`] field metadata
+/// still written for the new columns is informational only: it is never read
+/// for membership, identity or placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnGroupSpec {
     pub key: ColumnGroupKey,
@@ -431,9 +434,9 @@ pub struct ColumnGroupInfo {
     /// Registered base holding the group's data and manifest, or `None` for
     /// the dataset root/primary storage.
     pub base_id: Option<u32>,
-    /// Internal group id. It is independent of the member field ids (zero is
-    /// valid); until WP3's allocator lands it is still the legacy
-    /// smallest-field-id value for newly created groups.
+    /// Internal group id. The commit allocates it from `max_column_group_id`
+    /// (the high-water mark); it is independent of the member field ids (zero
+    /// is valid) and is never reused.
     pub group_id: u32,
     pub field_ids: Vec<i32>,
     pub field_names: Vec<String>,
