@@ -88,7 +88,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         // a fresh build's domain.
         let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
         Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.new_index_store().as_ref().clone(),
             format_version: dataset_format_version(&dataset),
             dataset: Some(dataset),
             column,

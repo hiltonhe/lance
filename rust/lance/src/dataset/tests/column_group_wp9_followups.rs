@@ -20,7 +20,7 @@
 //! Tests that pin a documented limitation say so in their doc comment instead
 //! of pretending the capability is enforced.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
@@ -35,6 +35,7 @@ use lance_core::Error;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::scalar::ScalarIndexParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_linalg::distance::MetricType;
 use lance_table::feature_flags::{
     FLAG_COLUMN_GROUP_LAYOUT, FLAG_TYPE_PROMOTION, ensure_can_read_manifest,
@@ -1269,4 +1270,256 @@ async fn unknown_field_28_is_tolerated_on_a_non_empty_lb_manifest() {
     let reopened = Dataset::open(uri).await.unwrap();
     assert_eq!(reopened.version_id(), dataset.version_id());
     assert_eq!(reopened.count_rows(None).await.unwrap(), 2 * ROWS);
+}
+
+/// Build a grouped vector table whose dataset root and two registered bases
+/// live in *different* `shared-memory://` buckets. Unlike `file://` paths on a
+/// single machine, one bucket's store cannot read another bucket's objects, so
+/// this mirrors the multi-bucket cloud layout where root and base credentials
+/// and endpoints differ.
+async fn shared_memory_vector_fixture() -> (Dataset, String, String, String) {
+    let id = Uuid::new_v4();
+    let root_uri = format!("shared-memory://cg-root-{id}/table");
+    let base1_uri = format!("shared-memory://cg-base1-{id}/base");
+    let base2_uri = format!("shared-memory://cg-base2-{id}/base");
+    let schema = vector_schema();
+    let batches = vector_batches(&schema);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        &root_uri,
+        Some(WriteParams {
+            max_rows_per_file: VEC_FRAGMENT_ROWS,
+            column_groups: ColumnGroupMode::Disabled,
+            column_group_specs: vec![spec("embedding", &["id", "vec"], Some(1))],
+            initial_bases: Some(vec![
+                BasePath::new(1, base1_uri.clone(), Some("base-1".into()), false),
+                BasePath::new(2, base2_uri.clone(), Some("base-2".into()), false),
+            ]),
+            // Different authorities are independent buckets; authorize both
+            // explicitly, as a deployment would with per-bucket credentials.
+            base_store_params: Some(HashMap::from([
+                (base1_uri.clone(), ObjectStoreParams::default()),
+                (base2_uri.clone(), ObjectStoreParams::default()),
+            ])),
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    (dataset, root_uri, base1_uri, base2_uri)
+}
+
+/// A base-local vector build must write its files through the target base's
+/// object store, not the dataset root's. The local-filesystem tests above pass
+/// either way because a root `LocalFileSystem` store can read and write any
+/// absolute local path; in a multi-bucket deployment the root store would write
+/// the IVF files into the root bucket, and the digest pass on the target base
+/// would then fail with not-found.
+#[rstest]
+#[case::group_index_ivf_flat(None, 1, IndexType::IvfFlat)]
+#[case::group_index_ivf_pq(None, 1, IndexType::IvfPq)]
+#[case::index_on_base_ivf_flat(Some(2), 2, IndexType::IvfFlat)]
+#[case::index_on_base_ivf_pq(Some(2), 2, IndexType::IvfPq)]
+#[tokio::test]
+async fn base_local_ivf_build_writes_to_the_target_bucket(
+    #[case] explicit_base: Option<u32>,
+    #[case] expected_base: u32,
+    #[case] index_type: IndexType,
+) {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    let group_id = group_info(&dataset, "embedding").group_id;
+    let params = match index_type {
+        IndexType::IvfFlat => VectorIndexParams::ivf_flat(2, MetricType::L2),
+        IndexType::IvfPq => VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50),
+        _ => unreachable!("only IVF Flat and IVF PQ are exercised"),
+    };
+
+    let created = match explicit_base {
+        None => {
+            dataset
+                .create_group_index(
+                    group_id,
+                    &["vec"],
+                    index_type,
+                    Some("vec_idx".to_string()),
+                    &params,
+                    false,
+                    None,
+                )
+                .await
+        }
+        Some(base) => {
+            dataset
+                .create_index_on_base(
+                    &["vec"],
+                    index_type,
+                    Some("vec_idx".to_string()),
+                    &params,
+                    false,
+                    base,
+                )
+                .await
+        }
+    }
+    .unwrap_or_else(|error| {
+        panic!(
+            "base-local {index_type:?} build on bucket {expected_base} must succeed with \
+             isolated object stores, got: {error}"
+        )
+    });
+    assert_eq!(created.base_id, Some(expected_base));
+    assert_eq!(
+        created.column_group_id,
+        Some(group_id),
+        "the complete dependency set belongs to the embedding group"
+    );
+    let created_files = created
+        .files
+        .as_deref()
+        .expect("a B-layout vector segment persists its file list");
+    assert!(!created_files.is_empty());
+
+    // Every file must exist on the target base's bucket and not at the same key
+    // in the root bucket (the two bases share the path prefix `base` in their
+    // own buckets, so a root-store write would land under the root bucket).
+    let base_store = dataset.object_store(Some(expected_base)).await.unwrap();
+    let base_dir = dataset
+        .index_dir_for_base(Some(expected_base))
+        .unwrap()
+        .join(created.uuid.to_string());
+    let root_store = dataset.object_store(None).await.unwrap();
+    for file in created_files {
+        let path = base_dir.clone().join(file.path.as_str());
+        assert!(
+            base_store.exists(&path).await.unwrap(),
+            "file '{}' must be written through base {expected_base}'s store",
+            file.path
+        );
+        assert!(
+            !root_store.exists(&path).await.unwrap(),
+            "file '{}' must not be written into the root bucket at '{}'",
+            file.path,
+            path
+        );
+        assert!(
+            file.digest
+                .as_ref()
+                .is_some_and(|digest| digest.len() == 32),
+            "the digest pass must read the file back from the target base store"
+        );
+    }
+
+    // Reopen from the root bucket with the per-bucket bindings: the reader
+    // resolves the segment's base store from metadata, so the files must be
+    // readable through that base alone.
+    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+        .load()
+        .await
+        .unwrap();
+    assert_knn_recall(&reopened, &vector_values(), index_type).await;
+
+    // Even without populated details, the fallback inference must read the
+    // segment's files from the owning base rather than the root store.
+    let inferred = crate::index::vector::details::infer_vector_index_details(&reopened, &created)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("inferring details for a base-owned vector segment must read its base store: {error}")
+        });
+    assert!(!inferred.value.is_empty());
+}
+
+/// Remapping a base-owned vector index must write its replacement on the same
+/// base. This exercises the incremental/remap vector builder (`new_remapper`)
+/// on isolated buckets: with a root-store writer the replacement lands in the
+/// root bucket and the merge/digest pass on the base store cannot find it.
+#[tokio::test]
+async fn base_owned_vector_remap_writes_to_the_target_bucket() {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    let group_id = group_info(&dataset, "embedding").group_id;
+    let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+    let created = dataset
+        .create_group_index(
+            group_id,
+            &["vec"],
+            IndexType::IvfFlat,
+            Some("vec_idx".to_string()),
+            &params,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.base_id, Some(1));
+
+    // Defer the remap through a fragment reuse history, then run the explicit
+    // column remap that rewrites the segment on its base.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dataset.frag_reuse_index().await.unwrap().is_some(),
+        "deferred compaction must record a fragment reuse history"
+    );
+    remap_column_index(&mut dataset, &["vec"], Some("vec_idx".to_string()))
+        .await
+        .unwrap();
+
+    let remapped = single_index(&dataset, "vec_idx").await;
+    assert_ne!(remapped.uuid, created.uuid, "remap writes a fresh segment");
+    assert_eq!(remapped.column_group_id, Some(group_id));
+    assert_eq!(remapped.base_id, Some(1));
+    let files = remapped
+        .files
+        .as_deref()
+        .expect("the remapped segment records its files");
+    assert!(!files.is_empty());
+    assert!(
+        files.iter().all(|file| file
+            .digest
+            .as_ref()
+            .is_some_and(|digest| digest.len() == 32)),
+        "the remap's digest pass must read the replacement from the base store"
+    );
+    assert_eq!(
+        remapped.content_digest.as_deref(),
+        Some(content_digest_of(files).unwrap().as_slice())
+    );
+    let base_store = dataset.object_store(Some(1)).await.unwrap();
+    let base_dir = dataset
+        .index_dir_for_base(Some(1))
+        .unwrap()
+        .join(remapped.uuid.to_string());
+    let root_store = dataset.object_store(None).await.unwrap();
+    for file in files {
+        let path = base_dir.clone().join(file.path.as_str());
+        assert!(
+            base_store.exists(&path).await.unwrap(),
+            "remapped file '{}' must live in base 1's bucket",
+            file.path
+        );
+        assert!(
+            !root_store.exists(&path).await.unwrap(),
+            "remapped file '{}' must not be written into the root bucket",
+            file.path
+        );
+    }
+
+    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+        .load()
+        .await
+        .unwrap();
+    assert_knn_recall(&reopened, &vector_values(), IndexType::IvfFlat).await;
 }

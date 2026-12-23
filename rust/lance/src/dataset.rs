@@ -2646,6 +2646,19 @@ impl Dataset {
         self.table_state.indices_dir()
     }
 
+    /// Resolve the object store that owns a newly built index.
+    ///
+    /// `create_index_on_base` and the base-local index builders temporarily
+    /// install an index write target so every index format, including vector
+    /// indexes, writes directly to the target base instead of staging under the
+    /// dataset root.
+    pub(crate) fn new_index_store(&self) -> Arc<ObjectStore> {
+        match self.index_write_target.as_ref() {
+            Some((_, store, _)) => store.clone(),
+            None => self.table_state.object_store.clone(),
+        }
+    }
+
     /// Resolve the object store and directory for a newly built index.
     ///
     /// `create_index_on_base` temporarily installs an index write target so all
@@ -2659,7 +2672,7 @@ impl Dataset {
         match self.index_write_target.as_ref() {
             Some((_, store, dir)) => (store.clone(), dir.clone().join(uuid.to_string())),
             None => (
-                self.table_state.object_store.clone(),
+                self.new_index_store(),
                 self.indices_dir().join(uuid.to_string()),
             ),
         }
