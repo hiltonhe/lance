@@ -9,10 +9,10 @@ use std::num::NonZero;
 use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, join_relative_path};
 use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -182,39 +182,74 @@ pub fn file_digest(bytes: &[u8]) -> Vec<u8> {
     blake3::hash(bytes).as_bytes().to_vec()
 }
 
+/// Stream one index file through BLAKE3 and verify its recorded size.
+///
+/// Reading through [`Reader::get_stream`](lance_io::traits::Reader::get_stream)
+/// keeps memory bounded by the stream chunk size instead of the index file
+/// size, which matters for multi-gigabyte IVF and FTS segments. `relative_path`
+/// is the segment-relative path shown in diagnostics and is resolved against
+/// `path` for the caller.
+pub async fn digest_index_file_stream(
+    store: &ObjectStore,
+    path: &Path,
+    relative_path: &str,
+    expected_size: u64,
+) -> Result<Vec<u8>> {
+    fn read_error(path: &Path, relative_path: &str, error: impl std::fmt::Display) -> Error {
+        Error::io(format!(
+            "failed to read index file '{relative_path}' at '{path}' while computing its \
+             content digest: {error}"
+        ))
+    }
+    let reader = store
+        .open(path)
+        .await
+        .map_err(|error| read_error(path, relative_path, error))?;
+    let mut stream = reader
+        .get_stream()
+        .await
+        .map_err(|error| read_error(path, relative_path, error))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut read: u64 = 0;
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .map_err(|error| read_error(path, relative_path, error))?
+    {
+        read = read.checked_add(chunk.len() as u64).ok_or_else(|| {
+            Error::io(format!(
+                "index file '{relative_path}' at '{path}' exceeds u64 byte length"
+            ))
+        })?;
+        hasher.update(&chunk);
+    }
+    if read != expected_size {
+        return Err(Error::invalid_input(format!(
+            "index file '{relative_path}' at '{path}' is {read} bytes on storage but its metadata \
+             records {expected_size} bytes; refusing to record a content digest for a file that \
+             changed while it was being written"
+        )));
+    }
+    Ok(hasher.finalize().as_bytes().to_vec())
+}
+
 /// Read every file of a newly written index segment and record its BLAKE3-256
 /// digest in place.
 ///
 /// `dir` is the segment's index directory (the directory holding `file.path`),
 /// and `store` is the object store that directory lives in. The recorded
 /// `size_bytes` is checked against the bytes actually read: recording a digest
-/// for a file whose size already changed would pin the wrong content.
+/// for a file whose size already changed would pin the wrong content. Files are
+/// streamed rather than buffered whole.
 pub async fn digest_index_files(
     store: &ObjectStore,
     dir: &Path,
     files: &mut [IndexFile],
 ) -> Result<()> {
     for file in files.iter_mut() {
-        let path = dir.clone().join(file.path.as_str());
-        let bytes = store.read_one_all(&path).await.map_err(|error| {
-            Error::io(format!(
-                "failed to read index file '{}' at '{}' while computing its content digest: \
-                 {error}",
-                file.path, path
-            ))
-        })?;
-        if bytes.len() as u64 != file.size_bytes {
-            return Err(Error::invalid_input(format!(
-                "index file '{}' at '{}' is {} bytes on storage but its metadata records {} \
-                 bytes; refusing to record a content digest for a file that changed while it \
-                 was being written",
-                file.path,
-                path,
-                bytes.len(),
-                file.size_bytes
-            )));
-        }
-        file.digest = Some(file_digest(&bytes));
+        let path = join_relative_path(dir, file.path.as_str());
+        file.digest =
+            Some(digest_index_file_stream(store, &path, &file.path, file.size_bytes).await?);
     }
     Ok(())
 }
@@ -3167,6 +3202,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_digest_index_files_preserves_nested_relative_paths() {
+        // An index file path may contain subdirectories. Joining it as one
+        // `Path::join` segment would percent-encode the slash and look for the
+        // wrong object; the digest must read the real nested key.
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let dir = Path::from("_indices/01234567");
+        let nested = "nested/inner/index.idx";
+        store
+            .put(
+                &join_relative_path(&dir, nested),
+                &bytes::Bytes::from_static(b"nested bytes"),
+            )
+            .await
+            .unwrap();
+        let mut files = vec![IndexFile {
+            path: nested.into(),
+            size_bytes: 12,
+            file_metadata_size_bytes: None,
+            digest: None,
+        }];
+        digest_index_files(store.as_ref(), &dir, &mut files)
+            .await
+            .unwrap();
+        assert_eq!(files[0].digest, Some(file_digest(b"nested bytes")));
     }
 
     #[test]

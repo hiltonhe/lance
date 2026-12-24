@@ -10,6 +10,7 @@ use std::{
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
+use lance_core::datatypes::parse_field_path;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, strong_etag};
@@ -18,6 +19,7 @@ use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
+use lance_table::format::column_manifest::top_level_owner_map;
 use lance_table::format::{
     BasePath, ColumnManifest, ColumnManifestRef, IndexMetadata, MAGIC, Manifest, pb,
     populate_manifest_schema_dictionaries, storage_contract::check_manifest_storage_version,
@@ -137,9 +139,25 @@ pub async fn reassemble_column_groups(
     if manifest.column_manifests.is_empty() {
         return Ok(manifest);
     }
+    // Validate the definitions and references once, then resolve each group's
+    // base from that map. Calling `group_base_id` per group re-validates every
+    // definition on each iteration (O(G²) on a large grouped table).
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let base_id = manifest.group_base_id(reference.group_id)?;
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} is referenced without a column-group definition",
+                    reference.group_id
+                ))
+            })?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
             base_id,
@@ -148,7 +166,7 @@ pub async fn reassemble_column_groups(
             cached
         } else {
             let (store, path) = storage
-                .group_manifest_location(&manifest, reference)
+                .group_manifest_location_for_base(&manifest, reference, base_id)
                 .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
@@ -231,8 +249,12 @@ async fn load_column_groups_for_fields(
 ) -> Result<Vec<ColumnManifest>> {
     // Pick the groups to load from the authoritative definitions; the
     // references carry no membership.
-    let selected: HashSet<u32> = manifest
-        .effective_column_groups()?
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
+    let selected: HashSet<u32> = definitions
         .into_iter()
         .filter(|definition| {
             definition
@@ -247,7 +269,15 @@ async fn load_column_groups_for_fields(
         if !selected.contains(&reference.group_id) {
             continue;
         }
-        let base_id = manifest.group_base_id(reference.group_id)?;
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} is referenced without a column-group definition",
+                    reference.group_id
+                ))
+            })?;
         let key = ColumnManifestKey {
             path: &reference.manifest_path,
             base_id,
@@ -255,7 +285,9 @@ async fn load_column_groups_for_fields(
         let group = if let Some(cached) = storage.metadata_cache.get_with_key(&key).await {
             cached
         } else {
-            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
+            let (store, path) = storage
+                .group_manifest_location_for_base(manifest, reference, base_id)
+                .await?;
             let loaded = Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -287,17 +319,43 @@ async fn assemble_projected_manifest(
     }
 
     let mut wanted = HashSet::new();
+    // Column-group definitions list top-level field ids only, while a nested
+    // projection path (for example `s.a`) resolves to a leaf field id. Map the
+    // resolved field to its top-level owner before selecting groups or files.
+    let mut owners: Option<HashMap<i32, i32>> = None;
     for column in columns {
         // A sharded root carries only the directory; fall back to the
         // assembled schema for the unsharded layout.
-        let field_id = manifest
-            .directory_field_id(column)
-            .or_else(|| manifest.schema.field(column).map(|field| field.id))
-            .ok_or_else(|| {
+        let field_id = if let Some(field_id) = manifest.directory_field_id(column) {
+            field_id
+        } else {
+            let path = parse_field_path(column).map_err(|error| {
+                Error::invalid_input(format!(
+                    "projection column '{column}' is not a valid field path: {error}"
+                ))
+            })?;
+            let top_name = path.first().ok_or_else(|| {
                 Error::invalid_input(format!(
                     "projection column '{column}' is not a top-level field of this dataset"
                 ))
             })?;
+            if let Some(field_id) = manifest.directory_field_id(top_name) {
+                field_id
+            } else {
+                let field = manifest.schema.field(column).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "projection column '{column}' is not a top-level field of this dataset"
+                    ))
+                })?;
+                let owners =
+                    owners.get_or_insert_with(|| top_level_owner_map(&manifest.schema.fields));
+                owners.get(&field.id).copied().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "projection column '{column}' has no top-level schema field"
+                    ))
+                })?
+            }
+        };
         wanted.insert(field_id);
     }
 

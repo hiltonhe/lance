@@ -35,9 +35,9 @@ pub use column_manifest::{
 pub use fragment::*;
 pub use index::{
     CONTENT_DIGEST_DOMAIN, CONTENT_DIGEST_LEN, IndexDetailsCapabilities, IndexDetailsType,
-    IndexFile, IndexMetadata, content_digest_of, digest_index_files, ensure_unique_index_uuids,
-    file_digest, index_details_are_row_addrs, index_details_type_name, index_metadata_codec,
-    list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
+    IndexFile, IndexMetadata, content_digest_of, digest_index_file_stream, digest_index_files,
+    ensure_unique_index_uuids, file_digest, index_details_are_row_addrs, index_details_type_name,
+    index_metadata_codec, list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;

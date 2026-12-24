@@ -1172,6 +1172,105 @@ async fn cleanup_allows_a_root_group_mirror_and_rejects_uuid_conflicts() {
     }
 }
 
+/// A root+group mirror with the same identity but a different content identity
+/// (digest/files) is corruption: query reads, cleanup and artifact listings
+/// must fail closed instead of silently keeping the root copy.
+#[tokio::test]
+async fn cleanup_rejects_a_divergent_root_group_mirror() {
+    let temp = TempStrDir::default();
+    let base = TempStrDir::default();
+    let uri = temp.as_str();
+    let mut dataset = write_grouped(uri, Some(base.as_str())).await;
+    let owned = dataset
+        .create_index_on_base(
+            &["base_only"],
+            IndexType::BTree,
+            Some("owned_base_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+            1,
+        )
+        .await
+        .unwrap();
+    let location = dataset.table_state.manifest_location.clone();
+    let store = dataset.table_state.object_store.clone();
+    let stored_root =
+        lance_table::io::manifest::read_manifest_root(&store, &location.path, location.size)
+            .await
+            .unwrap();
+    let root_indices =
+        lance_table::io::manifest::read_manifest_indexes(&store, &location, &stored_root)
+            .await
+            .unwrap();
+    assert!(
+        root_indices.is_empty(),
+        "a group-owned index is not materialized in the root section"
+    );
+
+    let mut divergent = owned.clone();
+    let files = divergent
+        .files
+        .as_mut()
+        .expect("a B-layout index records its files");
+    assert!(
+        files[0].digest.is_some(),
+        "a B-layout index file records a digest"
+    );
+    files[0].digest = Some(vec![0xab; lance_table::format::CONTENT_DIGEST_LEN]);
+    divergent.content_digest = Some(lance_table::format::content_digest_of(files).unwrap());
+
+    let mut with_divergent_mirror = root_indices;
+    with_divergent_mirror.push(divergent);
+    let mut manifest = stored_root;
+    lance_table::io::commit::write_manifest_file_to_path(
+        &store,
+        &mut manifest,
+        Some(with_divergent_mirror),
+        &location.path,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let opened = Dataset::open(uri).await.unwrap();
+    let error = opened
+        .load_indices()
+        .await
+        .expect_err("a divergent mirror must fail closed on reads");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("content identity"), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
+
+    let error = opened
+        .cleanup(CleanupPolicy {
+            before_version: Some(opened.version_id()),
+            ..Default::default()
+        })
+        .explain()
+        .await
+        .expect_err("cleanup must fail closed on a divergent mirror");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("content identity"), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
+
+    let error = opened
+        .index_artifacts(None)
+        .await
+        .expect_err("artifact listing must fail closed on a divergent mirror");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("content identity"), "{error}");
+    assert!(
+        error.to_string().contains(&owned.uuid.to_string()),
+        "{error}"
+    );
+}
+
 /// Two group objects that carry the same segment UUID are corruption: both the
 /// query read path and cleanup fail closed instead of protecting or dropping
 /// one of them.

@@ -839,7 +839,10 @@ pub(super) async fn reclaim_group_objects_after_failed_publish(
                                 break;
                             }
                         };
-                        match storage.group_manifest_location(&manifest, reference).await {
+                        match storage
+                            .group_manifest_location_for_base(&manifest, reference, base_id)
+                            .await
+                        {
                             Ok((_, full_path)) => {
                                 referenced.insert((base_id, full_path.to_string()));
                             }

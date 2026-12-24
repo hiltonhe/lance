@@ -481,8 +481,9 @@ async fn single_false_base_group_append_update_merge_insert_stay_on_base() {
 }
 
 /// A single root group whose table also holds an ungrouped (blob) column keeps
-/// separate files: the group's own file and a root file for the ungrouped
-/// column. The create-time all-column file stays as it was.
+/// separate files on create, append and overwrite: the group's own file and a
+/// root file for the ungrouped column. The create shortcut must not leave the
+/// only group with no group file.
 #[tokio::test]
 async fn single_root_group_splits_ungrouped_blob_on_append() {
     use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
@@ -536,6 +537,11 @@ async fn single_root_group_splits_ungrouped_blob_on_append() {
     // columns and the writer never puts a blob in a group file.
     assert!(!definitions[0].1.contains(&blob_id), "{definitions:?}");
     let group_members = member_ids(&dataset, &["col_0", "col_1"]);
+    assert_eq!(
+        dataset.manifest().fragments[0].files.len(),
+        2,
+        "create must split the group file from the root blob file"
+    );
 
     let version = dataset.version_id();
     dataset

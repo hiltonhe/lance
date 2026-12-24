@@ -439,10 +439,12 @@ impl Manifest {
     /// Returns an error when the manifest's definitions and references
     /// disagree, so a reader can never observe a half-merged group state.
     pub fn group_by_id(&self, group_id: u32) -> Result<Option<ColumnGroupDefinition>> {
+        validate_definitions_and_refs(&self.column_groups, &self.column_manifests)?;
         Ok(self
-            .effective_column_groups()?
-            .into_iter()
-            .find(|definition| definition.group_id == group_id))
+            .column_groups
+            .iter()
+            .find(|definition| definition.group_id == group_id)
+            .cloned())
     }
 
     /// The member field ids of `group_id` from its effective definition.
@@ -465,7 +467,10 @@ impl Manifest {
     /// to the root would silently read or write a group object in the wrong
     /// place.
     pub fn group_base_id(&self, group_id: u32) -> Result<Option<u32>> {
-        self.group_by_id(group_id)?
+        validate_definitions_and_refs(&self.column_groups, &self.column_manifests)?;
+        self.column_groups
+            .iter()
+            .find(|definition| definition.group_id == group_id)
             .map(|definition| definition.base_id)
             .ok_or_else(|| {
                 Error::invalid_input(format!(

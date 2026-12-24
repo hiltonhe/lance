@@ -155,7 +155,9 @@ use lance_table::format::{
     BasePath, ColumnGroupDefinition, IndexMetadata, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID,
     ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, ensure_unique_index_uuids,
 };
-use lance_table::io::manifest::{read_manifest_indexes, read_manifest_with_groups_on_bases};
+use lance_table::io::manifest::{
+    merge_group_index_listing, read_manifest_indexes, read_manifest_with_groups_on_bases,
+};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1174,47 +1176,12 @@ fn merge_index_listings(
         return Ok(root);
     }
     ensure_unique_index_uuids(&root, "the root index section")?;
-    ensure_unique_index_uuids(&group_indices, "column-group manifests")?;
     let root_len = root.len();
     let mut merged = root;
-    for index in group_indices {
-        if let Some(position) = merged
-            .iter()
-            .position(|existing| existing.uuid == index.uuid)
-        {
-            let existing = &merged[position];
-            if position < root_len
-                && existing.name == index.name
-                && existing.column_group_id == index.column_group_id
-                && existing.base_id == index.base_id
-            {
-                // The root section and a group object may carry the same
-                // committed segment as a mirror; one UUID for the same logical
-                // index, owner and base names one segment.
-                continue;
-            }
-            let existing_scope = if position < root_len {
-                "the root index section"
-            } else {
-                "another column-group manifest"
-            };
-            return Err(Error::invalid_input(format!(
-                "column-group layout index metadata is corrupt: index segment UUID {} is \
-                 carried as group entry '{}' (owner {:?}, base {:?}) and as entry '{}' (owner \
-                 {:?}, base {:?}) in {existing_scope}; a committed segment UUID must name one \
-                 logical index, owner and base across the root index section and every \
-                 column-group manifest",
-                index.uuid,
-                index.name,
-                index.column_group_id,
-                index.base_id,
-                existing.name,
-                existing.column_group_id,
-                existing.base_id,
-            )));
-        }
-        merged.push(index);
-    }
+    // Share the commit/read merge rule: a root+group mirror collapses only
+    // when identity and recorded content identity both agree, and a UUID
+    // repeated between two group objects is corruption rather than a mirror.
+    merge_group_index_listing(&mut merged, root_len, &group_indices)?;
     Ok(merged)
 }
 

@@ -531,6 +531,45 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     .await
 }
 
+/// The UUIDs of index segments a `CreateIndex` operation explicitly removed.
+///
+/// `attempted` always carries the complete (rebased) transaction, including
+/// when the transaction was spilled to a transaction file and the inline
+/// `transaction` copy is therefore absent. The inline copy is only a fallback
+/// for legacy direct-write callers.
+fn removed_index_uuids(
+    attempted: Option<&Transaction>,
+    inline: Option<&lance_table::format::Transaction>,
+) -> HashSet<Uuid> {
+    match attempted {
+        Some(transaction) => match &transaction.operation {
+            lance_table::transaction::Operation::CreateIndex {
+                removed_indices, ..
+            } => removed_indices.iter().map(|index| index.uuid).collect(),
+            _ => HashSet::new(),
+        },
+        None => inline
+            .and_then(|transaction| transaction.as_pb().operation.as_ref())
+            .and_then(|operation| match operation {
+                lance_table::format::pb::transaction::Operation::CreateIndex(create) => {
+                    Some(create.removed_indices.iter())
+                }
+                _ => None,
+            })
+            .map(|removed| {
+                removed
+                    .filter_map(|index| {
+                        index
+                            .uuid
+                            .as_ref()
+                            .and_then(|uuid| Uuid::from_slice(&uuid.uuid).ok())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// Read the index metadata owned by the previous group manifests. It is not in
 /// the root index section, so a commit has to carry it forward explicitly.
 ///
@@ -613,7 +652,9 @@ pub async fn read_group_indices_for_commit_with_storage(
         let group = if let Some(group) = cached {
             group
         } else {
-            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
+            let (store, path) = storage
+                .group_manifest_location_for_base(manifest, reference, base_id)
+                .await?;
             Arc::new(
                 read_column_manifest_checked(
                     store.as_ref(),
@@ -801,6 +842,15 @@ fn validate_group_data_placement(
     allow_ungrouped_on_false_base: bool,
 ) -> Result<()> {
     let definitions = &root.column_groups;
+    let fields_by_id: HashMap<i32, &lance_core::datatypes::Field> = root
+        .schema
+        .fields_pre_order()
+        .map(|field| (field.id, field))
+        .collect();
+    let definitions_by_id: HashMap<u32, &ColumnGroupDefinition> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition))
+        .collect();
     let base_by_group: HashMap<u32, Option<u32>> = definitions
         .iter()
         .map(|definition| (definition.group_id, definition.base_id))
@@ -824,7 +874,7 @@ fn validate_group_data_placement(
             )));
         }
         for field_id in &definition.field_ids {
-            let Some(field) = root.schema.field_by_id(*field_id) else {
+            let Some(field) = fields_by_id.get(field_id).copied() else {
                 continue;
             };
             if field_contains_blob(field) {
@@ -850,10 +900,7 @@ fn validate_group_data_placement(
         })
         .collect();
     for group in groups {
-        let Some(definition) = definitions
-            .iter()
-            .find(|definition| definition.group_id == group.group_id)
-        else {
+        let Some(definition) = definitions_by_id.get(&group.group_id).copied() else {
             return Err(Error::invalid_input(format!(
                 "column-group manifest {} has no definition in the root",
                 group.group_id
@@ -1198,26 +1245,14 @@ async fn publish_manifest(
         .or_else(|| {
             (!manifest.column_manifests.is_empty()).then_some(DEFAULT_COLUMN_GROUP_PACK_SIZE)
         });
-    let removed_index_uuids: HashSet<Uuid> = transaction
-        .as_ref()
-        .and_then(|transaction| transaction.as_pb().operation.as_ref())
-        .and_then(|operation| match operation {
-            lance_table::format::pb::transaction::Operation::CreateIndex(create) => {
-                Some(create.removed_indices.iter())
-            }
-            _ => None,
-        })
-        .map(|removed| {
-            removed
-                .filter_map(|index| {
-                    index
-                        .uuid
-                        .as_ref()
-                        .and_then(|uuid| Uuid::from_slice(&uuid.uuid).ok())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // The inline transaction copy is absent when the commit spilled it to a
+    // transaction file; the attempted transaction always carries the full
+    // (rebased) operation. Deriving removed UUIDs only from the optional inline
+    // copy would drop them for large transactions.
+    let removed_index_uuids = removed_index_uuids(
+        attempted.as_ref().map(|(transaction, _, _)| *transaction),
+        transaction.as_ref(),
+    );
 
     // A restore replaces the snapshot a commit builds on: the group references
     // in the built manifest name the target version's objects, not the previous
@@ -1757,6 +1792,49 @@ mod tests {
             &removed,
             &fields
         ));
+    }
+
+    /// A spilled transaction has no inline pb copy, so removed index UUIDs
+    /// must come from the full attempted transaction; the pb copy is only the
+    /// legacy fallback.
+    #[test]
+    fn removed_index_uuids_uses_attempted_transaction_when_inline_copy_is_spilled() {
+        let removed_uuid = Uuid::new_v4();
+        let other_uuid = Uuid::new_v4();
+        let attempted = Transaction::new(
+            1,
+            lance_table::transaction::Operation::CreateIndex {
+                new_indices: Vec::new(),
+                removed_indices: vec![owned_index(removed_uuid, "idx", vec![1], Some(0), Some(0))],
+            },
+            None,
+        );
+        assert_eq!(
+            removed_index_uuids(Some(&attempted), None),
+            HashSet::from([removed_uuid])
+        );
+
+        let inline = lance_table::format::Transaction::try_from(&attempted).unwrap();
+        assert_eq!(
+            removed_index_uuids(None, Some(&inline)),
+            HashSet::from([removed_uuid])
+        );
+
+        // The full attempted transaction is authoritative over a stale inline
+        // copy (for example after a rebase changed removed_indices).
+        let stale = Transaction::new(
+            1,
+            lance_table::transaction::Operation::CreateIndex {
+                new_indices: Vec::new(),
+                removed_indices: vec![owned_index(other_uuid, "idx", vec![1], Some(0), Some(0))],
+            },
+            None,
+        );
+        let stale_inline = lance_table::format::Transaction::try_from(&stale).unwrap();
+        assert_eq!(
+            removed_index_uuids(Some(&attempted), Some(&stale_inline)),
+            HashSet::from([removed_uuid])
+        );
     }
 
     use lance_table::format::{

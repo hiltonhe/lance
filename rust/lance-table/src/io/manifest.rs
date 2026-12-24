@@ -440,6 +440,76 @@ impl IndexSegmentIdentity {
     }
 }
 
+/// The content identity a root+group mirror must agree on.
+///
+/// A segment's UUID, name, owner and base identify which logical index it is;
+/// its content digest and file digests identify the bytes it pins. Two copies
+/// of one committed segment may have been restamped (so their timestamps or
+/// versions differ), but they cannot describe different files or digests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexContentIdentity {
+    content_digest: Option<Vec<u8>>,
+    files: Option<Vec<IndexFileSummary>>,
+}
+
+impl IndexContentIdentity {
+    fn from_summary(summary: &IndexSummary) -> Self {
+        Self {
+            content_digest: summary.content_digest.clone(),
+            files: summary.files.clone(),
+        }
+    }
+
+    fn from_metadata(index: &IndexMetadata) -> Self {
+        Self {
+            content_digest: index.content_digest.clone(),
+            files: index.files.as_ref().map(|files| {
+                files
+                    .iter()
+                    .map(|file| IndexFileSummary {
+                        path: file.path.clone(),
+                        size_bytes: file.size_bytes,
+                        file_metadata_size_bytes: file.file_metadata_size_bytes,
+                        digest: file.digest.clone(),
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.content_digest == other.content_digest
+            && same_mirror_file_set(self.files.as_deref(), other.files.as_deref())
+    }
+}
+
+/// Compare two file sets for mirror equality regardless of listing order.
+fn same_mirror_file_set(
+    left: Option<&[IndexFileSummary]>,
+    right: Option<&[IndexFileSummary]>,
+) -> bool {
+    fn normalized(files: Option<&[IndexFileSummary]>) -> Option<Vec<IndexFileSummary>> {
+        let files = files.filter(|files| !files.is_empty())?;
+        let mut sorted = files.to_vec();
+        sorted.sort_by(|a, b| {
+            (
+                a.path.as_str(),
+                a.size_bytes,
+                a.file_metadata_size_bytes.map(NonZero::get),
+                a.digest.as_deref(),
+            )
+                .cmp(&(
+                    b.path.as_str(),
+                    b.size_bytes,
+                    b.file_metadata_size_bytes.map(NonZero::get),
+                    b.digest.as_deref(),
+                ))
+        });
+        Some(sorted)
+    }
+    normalized(left) == normalized(right)
+}
+
 fn duplicate_index_segment_uuid_error(uuid: Uuid, name: &str, scope: &str) -> Error {
     Error::invalid_input(format!(
         "column-group layout index metadata is corrupt: duplicate index segment UUID {uuid} \
@@ -465,6 +535,32 @@ fn conflicting_index_segment_uuid_error(
         existing.name,
         existing.column_group_id,
         existing.base_id,
+    ))
+}
+
+fn conflicting_index_mirror_content_error(
+    identity: &IndexSegmentIdentity,
+    existing_scope: &str,
+) -> Error {
+    Error::invalid_input(format!(
+        "column-group layout index metadata is corrupt: root+group mirror of index segment UUID {} \
+         (index '{}', owner {:?}, base {:?}) records a different content identity in \
+         {existing_scope}; a mirror of one committed segment must record the same content_digest \
+         and file digests",
+        identity.uuid, identity.name, identity.column_group_id, identity.base_id,
+    ))
+}
+
+fn conflicting_index_group_duplicate_error(
+    identity: &IndexSegmentIdentity,
+    existing_scope: &str,
+) -> Error {
+    Error::invalid_input(format!(
+        "column-group layout index metadata is corrupt: index segment UUID {} (index '{}', \
+         owner {:?}, base {:?}) is repeated in {existing_scope} without a root index section \
+         mirror; a committed segment UUID may repeat only as the root+group mirror of one \
+         segment",
+        identity.uuid, identity.name, identity.column_group_id, identity.base_id,
     ))
 }
 
@@ -518,14 +614,31 @@ pub fn merge_group_index_listing(
         group.iter().map(IndexSegmentIdentity::of),
         "a column-group manifest",
     )?;
+    // The prefix is unique by contract; index it once instead of scanning the
+    // grown listing for every group entry (O(S) rather than O(S²) on wide
+    // tables with many segments).
+    let mut positions: HashMap<Uuid, usize> = listing
+        .iter()
+        .enumerate()
+        .map(|(position, existing)| (existing.uuid, position))
+        .collect();
     for index in group {
         let identity = IndexSegmentIdentity::of(index);
-        if let Some(position) = listing
-            .iter()
-            .position(|existing| existing.uuid == index.uuid)
-        {
+        if let Some(position) = positions.get(&index.uuid).copied() {
             let existing = IndexSegmentIdentity::of(&listing[position]);
-            if existing == identity {
+            // A mirror is only allowed between the protected prefix (the root
+            // index section, or the live entries a split listing already
+            // carries) and a group object. A repeated UUID between two group
+            // objects is corruption even when the identity matches.
+            if existing == identity && position < root_len {
+                let existing_content = IndexContentIdentity::from_metadata(&listing[position]);
+                let group_content = IndexContentIdentity::from_metadata(index);
+                if !existing_content.same_content(&group_content) {
+                    return Err(conflicting_index_mirror_content_error(
+                        &identity,
+                        "the root index section",
+                    ));
+                }
                 // The root index section and a group object may carry the same
                 // committed segment as a mirror (the write paths that leave the
                 // root section itself unchanged materialize the group-owned
@@ -533,6 +646,12 @@ pub fn merge_group_index_listing(
                 // one copy). One UUID for the same logical index, owner and
                 // base names one segment and collapses to one entry.
                 continue;
+            }
+            if existing == identity {
+                return Err(conflicting_index_group_duplicate_error(
+                    &identity,
+                    "another column-group manifest",
+                ));
             }
             let existing_scope = if position < root_len {
                 "the root index section"
@@ -545,6 +664,7 @@ pub fn merge_group_index_listing(
                 existing_scope,
             ));
         }
+        positions.insert(index.uuid, listing.len());
         listing.push(index.clone());
     }
     Ok(())
@@ -559,11 +679,14 @@ pub fn merge_group_index_listing(
 /// repetition is the same root+group mirror of one segment; every other
 /// duplicate fails closed with the UUID.
 pub fn validate_root_and_group_index_listing(
-    root: impl IntoIterator<Item = IndexSegmentIdentity>,
+    root: impl IntoIterator<Item = IndexSummary>,
     groups: &[IndexMetadata],
 ) -> Result<()> {
-    let root: Vec<IndexSegmentIdentity> = root.into_iter().collect();
-    ensure_unique_index_segment_identities(root.iter().cloned(), "the root index section")?;
+    let root: Vec<IndexSummary> = root.into_iter().collect();
+    ensure_unique_index_segment_identities(
+        root.iter().map(IndexSummary::segment_identity),
+        "the root index section",
+    )?;
     ensure_unique_index_segment_identities(
         groups.iter().map(IndexSegmentIdentity::of),
         "column-group manifests",
@@ -571,12 +694,20 @@ pub fn validate_root_and_group_index_listing(
     for index in groups {
         let identity = IndexSegmentIdentity::of(index);
         if let Some(existing) = root.iter().find(|existing| existing.uuid == identity.uuid) {
-            if *existing == identity {
+            if existing.segment_identity() == identity {
+                if !IndexContentIdentity::from_summary(existing)
+                    .same_content(&IndexContentIdentity::from_metadata(index))
+                {
+                    return Err(conflicting_index_mirror_content_error(
+                        &identity,
+                        "the root index section",
+                    ));
+                }
                 continue;
             }
             return Err(conflicting_index_segment_uuid_error(
                 &identity,
-                existing,
+                &existing.segment_identity(),
                 "the root index section",
             ));
         }
@@ -624,12 +755,14 @@ async fn resolve_group_manifest_location(
     base: &Path,
     manifest: &Manifest,
     reference: &ColumnManifestRef,
+    base_id: Option<u32>,
     resolver: &dyn GroupManifestResolver,
 ) -> Result<(Arc<ObjectStore>, Path)> {
     // The definition owns the group's data base; the reference only names the
-    // object path/size relative to that base's root. A reference without a
-    // definition is refused rather than read from the root.
-    match manifest.group_base_id(reference.group_id)? {
+    // object path/size relative to that base's root. The caller resolves the
+    // definition once for the whole manifest; a reference without a definition
+    // is refused there rather than read from the root.
+    match base_id {
         Some(base_id) => {
             let (store, base_dir) = resolver.resolve_base(&manifest.base_paths, base_id).await?;
             Ok((
@@ -666,11 +799,31 @@ pub async fn read_manifest_with_groups_on_bases(
             group_indices: Vec::new(),
         });
     }
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
     let mut groups = Vec::with_capacity(manifest.column_manifests.len());
     for reference in &manifest.column_manifests {
-        let (store, group_path) =
-            resolve_group_manifest_location(object_store, base, &manifest, reference, resolver)
-                .await?;
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} is referenced without a column-group definition",
+                    reference.group_id
+                ))
+            })?;
+        let (store, group_path) = resolve_group_manifest_location(
+            object_store,
+            base,
+            &manifest,
+            reference,
+            base_id,
+            resolver,
+        )
+        .await?;
         groups.push(
             read_column_manifest_checked(
                 store.as_ref(),
@@ -1853,14 +2006,11 @@ mod test {
             content_digest: None,
             files: None,
         };
-        validate_root_and_group_index_listing(
-            [summary.segment_identity()],
-            std::slice::from_ref(&root),
-        )
-        .unwrap();
+        validate_root_and_group_index_listing([summary.clone()], std::slice::from_ref(&root))
+            .unwrap();
 
         let error = validate_root_and_group_index_listing(
-            [summary.segment_identity()],
+            [summary.clone()],
             &[segment_index("idx", uuid, Some(5), Some(7))],
         )
         .unwrap_err();
@@ -1870,11 +2020,8 @@ mod test {
             "{error}"
         );
 
-        let error = validate_root_and_group_index_listing(
-            [summary.segment_identity(), summary.segment_identity()],
-            &[],
-        )
-        .unwrap_err();
+        let error =
+            validate_root_and_group_index_listing([summary.clone(), summary], &[]).unwrap_err();
         assert!(
             error.to_string().contains("duplicate index segment UUID"),
             "{error}"
@@ -1893,6 +2040,95 @@ mod test {
             error.to_string().contains("column-group manifests"),
             "{error}"
         );
+    }
+
+    /// A root+group mirror collapses only when the copies pin the same content
+    /// digest and file digests; a restamped copy is allowed, a divergent one is
+    /// corruption. A repeated UUID between two group objects is never a mirror.
+    #[test]
+    fn test_mirror_collapse_verifies_content_identity_and_root_scope() {
+        use crate::format::IndexFile;
+        use std::num::NonZero;
+
+        let uuid = Uuid::new_v4();
+        let files = vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 128,
+            file_metadata_size_bytes: NonZero::new(16),
+            digest: Some(vec![0x11; CONTENT_DIGEST_LEN]),
+        }];
+        let mut root = segment_index("idx", uuid, Some(4), Some(7));
+        root.files = Some(files.clone());
+        root.content_digest = Some(crate::format::content_digest_of(&files).unwrap());
+
+        // Same identity and same content, restamped metadata: a permitted mirror.
+        let mut restamped = root.clone();
+        restamped.dataset_version += 1;
+        let mut listing = vec![root.clone()];
+        merge_group_index_listing(&mut listing, 1, std::slice::from_ref(&restamped)).unwrap();
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0], root);
+
+        // Same identity, different content digest: rejected.
+        let mut different_digest = root.clone();
+        different_digest.content_digest = Some(vec![0x22; CONTENT_DIGEST_LEN]);
+        let mut listing = vec![root.clone()];
+        let error =
+            merge_group_index_listing(&mut listing, 1, std::slice::from_ref(&different_digest))
+                .unwrap_err();
+        assert!(error.to_string().contains("content identity"), "{error}");
+        assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+        assert_eq!(listing.len(), 1, "a divergent mirror never appends");
+
+        // Same identity, different file digest: rejected.
+        let mut different_file = root.clone();
+        different_file.files = Some(vec![IndexFile {
+            digest: Some(vec![0x33; CONTENT_DIGEST_LEN]),
+            ..files[0].clone()
+        }]);
+        let mut listing = vec![root.clone()];
+        let error =
+            merge_group_index_listing(&mut listing, 1, std::slice::from_ref(&different_file))
+                .unwrap_err();
+        assert!(error.to_string().contains("content identity"), "{error}");
+
+        // Two group objects with the same UUID, identity and content are still
+        // corruption: the mirror is only root+group.
+        let mut listing = vec![root.clone()];
+        let error =
+            merge_group_index_listing(&mut listing, 0, std::slice::from_ref(&root)).unwrap_err();
+        assert!(
+            error.to_string().contains("without a root index section"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&uuid.to_string()), "{error}");
+        assert_eq!(listing.len(), 1);
+
+        // Cleanup's summary-based check applies the same content rule.
+        let summary = IndexSummary {
+            uuid,
+            name: "idx".into(),
+            index_version: root.index_version,
+            base_id: root.base_id,
+            column_group_id: root.column_group_id,
+            content_digest: root.content_digest.clone(),
+            files: root.files.as_ref().map(|files| {
+                files
+                    .iter()
+                    .map(|file| IndexFileSummary {
+                        path: file.path.clone(),
+                        size_bytes: file.size_bytes,
+                        file_metadata_size_bytes: file.file_metadata_size_bytes,
+                        digest: file.digest.clone(),
+                    })
+                    .collect()
+            }),
+        };
+        validate_root_and_group_index_listing([summary.clone()], std::slice::from_ref(&root))
+            .unwrap();
+        let error =
+            validate_root_and_group_index_listing([summary], &[different_digest]).unwrap_err();
+        assert!(error.to_string().contains("content identity"), "{error}");
     }
 
     /// Two group objects carrying the same segment UUID are rejected by the

@@ -656,6 +656,135 @@ async fn nested_columns_follow_their_top_level_parent() {
     );
 }
 
+/// A single nested leaf projection must read real values on both eager and
+/// projection-scoped/lazy entries of a grouped table. The projected assembly
+/// resolves the leaf id against the group's top-level member id.
+#[tokio::test]
+async fn nested_leaf_projection_on_grouped_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let nested_fields = Fields::from(vec![
+        ArrowField::new("a", DataType::Int32, true),
+        ArrowField::new("b", DataType::Int32, true),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, true),
+        ArrowField::new("s", DataType::Struct(nested_fields.clone()), true),
+    ]));
+    let id = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
+    let a = Arc::new(Int32Array::from_iter_values(
+        (0..ROWS as i32).map(|row| row * 2),
+    )) as ArrayRef;
+    let b = Arc::new(Int32Array::from_iter_values(
+        (0..ROWS as i32).map(|row| row * 3),
+    )) as ArrayRef;
+    let s = Arc::new(StructArray::new(nested_fields, vec![a, b], None)) as ArrayRef;
+    let batch = RecordBatch::try_new(schema.clone(), vec![id, s]).unwrap();
+    let params = WriteParams {
+        column_groups: ColumnGroupMode::Fixed(1),
+        ..grouped_params()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let expected: Vec<i32> = (0..ROWS as i32).map(|row| row * 2).collect();
+
+    // Eager expression projection.
+    let reopened = Dataset::open(uri).await.unwrap();
+    let leaf = reopened
+        .scan()
+        .project(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        leaf.column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        &expected[..]
+    );
+
+    // Eager partial-schema projection of the struct child.
+    let projection = reopened.schema().project(&["s.a"]).unwrap();
+    let nested = reopened
+        .scan()
+        .project_with_schema(&projection)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let structs = nested
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(
+        structs
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        &expected[..]
+    );
+
+    // Projection-scoped open: only the groups serving `s.a` are loaded.
+    let projected = crate::dataset::ProjectedDataset::open(uri, &["s.a"])
+        .await
+        .unwrap();
+    let via_projected = projected
+        .scan(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = via_projected
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(
+        values.values(),
+        &expected[..],
+        "ProjectedDataset returned nulls for s.a"
+    );
+    assert_eq!(values.null_count(), 0);
+
+    // Lazy open: group objects are loaded per scan projection.
+    let lazy = crate::dataset::LazyDataset::open(uri).await.unwrap();
+    let via_lazy = lazy
+        .scan(&["s.a"])
+        .await
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = via_lazy
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(
+        values.values(),
+        &expected[..],
+        "LazyDataset returned nulls for s.a"
+    );
+    assert_eq!(values.null_count(), 0);
+
+    // A grouped table's projected assembly must also expose the nested leaf
+    // without a registered schema to resolve ids against: the owner mapping
+    // in `assemble_projected_manifest` handles the unsharded root, and the
+    // eager reads above pin the data itself.
+    let _ = dataset;
+}
+
 /// Blob columns stay ungrouped at the root; specs cannot name them.
 #[tokio::test]
 async fn blob_columns_stay_at_the_root_and_are_rejected_in_specs() {
@@ -695,11 +824,10 @@ async fn blob_columns_stay_at_the_root_and_are_rejected_in_specs() {
         "the non-blob column owns its planned group: {:?}",
         dataset.manifest().column_groups
     );
-    // The create plan leaves blob fields out of every group. The dormant
-    // non-strict publish split (removed with the strict split) still packs an
-    // uncovered field into a root group, so do not pin the group count here;
-    // what must hold is that no group is placed on a false base and the blob
-    // file stays at the dataset root.
+    // The create plan leaves blob fields out of every group. The single root
+    // group must still get its own group file: the all-column shortcut would
+    // leave the only group empty because the publish split keeps blob files at
+    // the root.
     assert!(
         dataset
             .manifest()
@@ -708,6 +836,37 @@ async fn blob_columns_stay_at_the_root_and_are_rejected_in_specs() {
             .all(|definition| definition.base_id.is_none()),
         "blob must keep every group at the dataset root: {:?}",
         dataset.manifest().column_groups
+    );
+    let definition = &dataset.manifest().column_groups[0];
+    let group_object = read_group_object(&dataset, definition.group_id).await;
+    let group_files: Vec<_> = group_object
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .collect();
+    assert!(
+        group_files
+            .iter()
+            .any(|file| file.fields.contains(&col_0_id)),
+        "the single root group must own the group's data file"
+    );
+    assert!(
+        group_files
+            .iter()
+            .all(|file| !file.fields.contains(&blob_id)),
+        "a blob must never be moved into a group file"
+    );
+    let root_files: Vec<_> = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .collect();
+    assert!(
+        root_files
+            .iter()
+            .any(|file| file.base_id.is_none() && file.fields.contains(&blob_id)),
+        "the blob file stays at the dataset root"
     );
     assert!(
         dataset

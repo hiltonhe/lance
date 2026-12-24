@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
+use super::artifacts::ArtifactBaseTargets;
 use super::conflict_resolver::AppendIdempotencyKey;
 use super::create::commit_new_dataset_with_publication;
 use super::detached::commit_detached_transaction;
@@ -97,6 +98,67 @@ impl<'a> From<&'a String> for CommitDestination<'a> {
 impl<'a> From<&'a Path> for CommitDestination<'a> {
     fn from(path: &'a Path) -> Self {
         CommitDestination::Uri(path.as_ref())
+    }
+}
+
+/// Base ids referenced by artifacts that carry a base scope.
+fn artifact_base_ids(artifacts: &CommitArtifacts) -> HashSet<u32> {
+    artifacts
+        .base_minted_index_dirs
+        .iter()
+        .chain(artifacts.written_group_objects.iter())
+        .filter_map(|artifact| artifact.base_id)
+        .collect()
+}
+
+/// Base stores the write path already resolved for its target bases.
+fn artifact_base_targets(artifacts: &CommitArtifacts) -> ArtifactBaseTargets {
+    artifacts
+        .target_bases
+        .iter()
+        .flatten()
+        .map(|target| {
+            (
+                target.base_id,
+                (target.object_store.clone(), target.base_dir.clone()),
+            )
+        })
+        .collect()
+}
+
+/// Resolve the authorized store for each base-scoped artifact a failed commit
+/// must reclaim. Unresolvable bases stay for the per-base GC, as in
+/// [`CommitArtifacts::reclaim`]; they are never reclaimed through the root
+/// store.
+async fn populate_base_cleanup_targets(
+    table: Option<&Table>,
+    base_ids: &HashSet<u32>,
+    targets: &mut ArtifactBaseTargets,
+) {
+    let Some(table) = table else {
+        return;
+    };
+    for &base_id in base_ids {
+        if targets.contains_key(&base_id) {
+            continue;
+        }
+        let resolved = async {
+            let store = table.object_store(Some(base_id)).await?;
+            let dir = table.view().data_file_dir_for_base(Some(base_id))?;
+            Ok::<_, Error>((store, dir))
+        }
+        .await;
+        match resolved {
+            Ok(target) => {
+                targets.insert(base_id, target);
+            }
+            Err(error) => {
+                log::warn!(
+                    "cannot resolve base {base_id} store to reclaim uncommitted commit artifacts; \
+                     leaving them for per-base GC: {error}"
+                );
+            }
+        }
     }
 }
 
@@ -833,7 +895,13 @@ impl<'a> CommitBuilder<'a> {
                 && let Some(artifacts) = self.artifacts.take()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
             {
-                artifacts.reclaim(store.as_ref(), &base).await;
+                let base_ids = artifact_base_ids(&artifacts);
+                let mut base_targets = artifact_base_targets(&artifacts);
+                populate_base_cleanup_targets(self.dest.table(), &base_ids, &mut base_targets)
+                    .await;
+                artifacts
+                    .reclaim_with_base_targets(store.as_ref(), &base, &base_targets)
+                    .await;
             }
             return Err(Error::invalid_input(
                 "CommitBuilder timeout must be non-zero; pass `None` to disable",
@@ -901,11 +969,21 @@ impl<'a> CommitBuilder<'a> {
             .is_none()
             .then(|| self.artifacts.take())
             .flatten();
+        let artifact_base_ids = artifacts
+            .as_ref()
+            .map(artifact_base_ids)
+            .unwrap_or_default();
         let early_target = if artifacts.is_some() {
             self.resolve_early_cleanup_target().await
         } else {
             None
         };
+        let mut base_targets = artifacts
+            .as_ref()
+            .map(artifact_base_targets)
+            .unwrap_or_default();
+        populate_base_cleanup_targets(self.dest.table(), &artifact_base_ids, &mut base_targets)
+            .await;
         let pending_for_cleanup = self.pending_data_uploads.clone();
         let mut resolved_target: Option<(Arc<ObjectStore>, Path)> = None;
         let result = self
@@ -915,6 +993,8 @@ impl<'a> CommitBuilder<'a> {
                 publication,
                 source_table,
                 &mut resolved_target,
+                &artifact_base_ids,
+                &mut base_targets,
             )
             .await;
         if result.is_err()
@@ -925,11 +1005,14 @@ impl<'a> CommitBuilder<'a> {
             if let Some(pending) = &pending_for_cleanup {
                 let _ = pending.wait_all().await;
             }
-            artifacts.reclaim(store.as_ref(), &base).await;
+            artifacts
+                .reclaim_with_base_targets(store.as_ref(), &base, &base_targets)
+                .await;
         }
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_attempt(
         mut self,
         transaction: Transaction,
@@ -937,6 +1020,8 @@ impl<'a> CommitBuilder<'a> {
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
         resolved_target: &mut Option<(Arc<ObjectStore>, Path)>,
+        artifact_base_ids: &HashSet<u32>,
+        resolved_base_targets: &mut ArtifactBaseTargets,
     ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
@@ -1139,6 +1224,10 @@ impl<'a> CommitBuilder<'a> {
                 }
             }
         };
+        // A destination that was just loaded from a URI now has its base
+        // bindings; remember them so a failure later in this attempt can
+        // reclaim base-scoped artifacts through the right stores.
+        populate_base_cleanup_targets(dest.table(), artifact_base_ids, resolved_base_targets).await;
 
         // Insert stages an Overwrite transaction when the destination is missing.
         // Another writer can create the table before this second lookup.

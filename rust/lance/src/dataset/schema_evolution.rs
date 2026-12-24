@@ -49,6 +49,7 @@ use lance_encoding::constants::{
     RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::join_relative_path;
 use lance_table::format::column_manifest::{
     COLUMN_GROUP_NAME_KEY, COLUMN_GROUP_VERSION_KEY, field_contains_blob,
 };
@@ -862,9 +863,12 @@ pub(super) async fn move_column_group_with_limit(
             let (source_store, source_path) = dataset
                 .resolve_data_file_location(&file_move.source_file)
                 .await?;
-            let bytes = source_store.read_one_all(&source_path).await?;
-            let target_path = target_dir.clone().join(file_move.source_file.path.as_str());
-            target_store.put(&target_path, &bytes).await?;
+            let target_path = join_relative_path(&target_dir, file_move.source_file.path.as_str());
+            // Stream the copy so moving a group with large data files never
+            // buffers a whole file in memory.
+            source_store
+                .copy_bulk(&source_path, target_store.as_ref(), &target_path)
+                .await?;
         }
 
         let mut actions = Vec::with_capacity(moves.len() * 2 + 1);

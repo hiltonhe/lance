@@ -36,17 +36,27 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, instrument, warn};
 
 /// Whether `error` reading the manifest at `location` under `base` means a
-/// detached version was removed after it was listed. Nothing removes a detached
-/// manifest at its canonical path but its owner, and a detached version without
-/// one cannot be checked out, so none of its files need keeping.
-pub(super) fn is_removed_detached_version(
+/// detached version's manifest was removed after it was listed. Nothing removes
+/// a detached manifest at its canonical path but its owner, and a detached
+/// version without one cannot be checked out, so none of its files need keeping.
+///
+/// A NotFound can also come from an object the manifest references, such as a
+/// missing column-group manifest. Only the manifest's own absence is safe to
+/// skip: when the root manifest still exists, its references could not be read
+/// and cleanup must fail closed instead of treating them as unreferenced.
+pub(super) async fn is_removed_detached_version(
+    object_store: &lance_io::object_store::ObjectStore,
     location: &ManifestLocation,
     base: &Path,
     error: &Error,
 ) -> bool {
-    is_detached_version(location.version)
+    let candidate = is_detached_version(location.version)
         && location.path == ManifestNamingScheme::V2.manifest_path(base, location.version)
-        && error.is_not_found()
+        && error.is_not_found();
+    if !candidate {
+        return false;
+    }
+    matches!(object_store.exists(&location.path).await, Ok(false))
 }
 
 /// Below this a manifest decodes faster than a hop to the CPU pool.
@@ -531,11 +541,12 @@ async fn read_cleanup_manifest<'p>(
         if column_group_layout {
             // The root index section and the group objects share one segment
             // namespace; cleanup reads the root section selectively, so the
-            // rule is checked from the summaries' identity fields here. A
-            // duplicate entry can never be silently dropped from the protected
-            // set or picked over the other.
+            // rule is checked from the summaries here. A duplicate entry can
+            // never be silently dropped from the protected set or picked over
+            // the other, and a permitted root+group mirror must agree on the
+            // recorded content digest and file digests.
             validate_root_and_group_index_listing(
-                indexes.iter().map(|entry| entry.summary.segment_identity()),
+                indexes.iter().map(|entry| entry.summary.clone()),
                 &group_indices,
             )?;
         }
@@ -874,10 +885,12 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error)
                 if is_removed_detached_version(
+                    &self.dataset.table_state.object_store,
                     &location,
                     &self.dataset.table_state.base,
                     &error,
-                ) =>
+                )
+                .await =>
             {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
@@ -1191,13 +1204,21 @@ impl<'a> CleanupTask<'a> {
                 .as_ref()
                 .map_or(index.summary.base_id, |metadata| metadata.base_id);
             let uuid_str = index.summary.uuid.to_string();
-            referenced_files.index_uuids.insert(uuid_str.clone());
-            if let Some(base_id) = base_id {
-                referenced_files
-                    .group_index_uuids
-                    .entry(base_id)
-                    .or_default()
-                    .insert(uuid_str);
+            match base_id {
+                // A root/global segment relocated onto a registered base is
+                // protected only on that base. Adding it to the root's global
+                // UUID set would keep the old `_indices/<uuid>` directory (and
+                // an old base copy) alive forever after the relocation.
+                Some(base_id) => {
+                    referenced_files
+                        .group_index_uuids
+                        .entry(base_id)
+                        .or_default()
+                        .insert(uuid_str);
+                }
+                None => {
+                    referenced_files.index_uuids.insert(uuid_str);
+                }
             }
         }
 

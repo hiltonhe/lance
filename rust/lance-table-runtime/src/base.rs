@@ -496,7 +496,23 @@ impl TableStorage {
         manifest: &Manifest,
         reference: &ColumnManifestRef,
     ) -> Result<(Arc<ObjectStore>, Path)> {
-        match manifest.group_base_id(reference.group_id)? {
+        let base_id = manifest.group_base_id(reference.group_id)?;
+        self.group_manifest_location_for_base(manifest, reference, base_id)
+            .await
+    }
+
+    /// Resolve a column-group manifest reference when its definition base has
+    /// already been determined by the caller.
+    ///
+    /// Hot read loops resolve the manifest's definitions once and pass each
+    /// base id here, avoiding a full definitions/refs validation per group.
+    pub async fn group_manifest_location_for_base(
+        &self,
+        manifest: &Manifest,
+        reference: &ColumnManifestRef,
+        base_id: Option<u32>,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        match base_id {
             Some(base_id) => {
                 let (store, base_dir) = self
                     .group_base_location(&manifest.base_paths, base_id)

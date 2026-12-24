@@ -41,10 +41,10 @@ use lance_index::{
         inverted::tokenizer::InvertedIndexParams,
     },
 };
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, join_relative_path};
 use lance_table::format::{
-    ColumnGroupDefinition, IndexFile, IndexMetadata, content_digest_of, digest_index_files,
-    file_digest, list_index_files_with_sizes, top_level_owner_map,
+    ColumnGroupDefinition, IndexFile, IndexMetadata, content_digest_of, digest_index_file_stream,
+    digest_index_files, list_index_files_with_sizes, top_level_owner_map,
 };
 use lance_table_runtime::commit::BaseArtifactPath;
 use object_store::path::Path;
@@ -2158,45 +2158,60 @@ async fn relocate_index_files(
     }
 
     for file in &files {
-        let source_path = source_dir.clone().join(file.path.as_str());
-        let bytes = source_store
-            .read_one_all(&source_path)
-            .await
-            .map_err(|error| {
-                Error::io(format!(
-                    "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
-                 {error}",
-                    source_path, index.name, index.uuid
-                ))
-            })?;
+        let source_path = join_relative_path(source_dir, file.path.as_str());
+        let target_path = join_relative_path(target_dir, file.path.as_str());
         let requested_digest = file
             .digest
             .as_deref()
             .expect("validate_new_segment_digests checked every file digest");
-        if bytes.len() as u64 != file.size_bytes
-            || file_digest(&bytes).as_slice() != requested_digest
-        {
+        let source_digest = digest_index_file_stream(
+            source_store,
+            &source_path,
+            &file.path,
+            file.size_bytes,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::InvalidInput { .. } => Error::invalid_input(format!(
+                "cannot relocate index '{}' (segment {}): source file '{}' does not match its \
+                 recorded size/content digest; refusing to copy corrupt content",
+                index.name, index.uuid, file.path
+            )),
+            other => Error::io(format!(
+                "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
+                 {other}",
+                source_path, index.name, index.uuid
+            )),
+        })?;
+        if source_digest.as_slice() != requested_digest {
             return Err(Error::invalid_input(format!(
                 "cannot relocate index '{}' (segment {}): source file '{}' does not match its \
                  recorded size/content digest; refusing to copy corrupt content",
                 index.name, index.uuid, file.path
             )));
         }
-        let target_path = target_dir.clone().join(file.path.as_str());
         if existing.contains(file.path.as_str()) {
-            let target_bytes = target_store
-                .read_one_all(&target_path)
-                .await
-                .map_err(|error| {
-                    Error::io(format!(
-                        "cannot read existing relocation target file '{}' for index '{}' \
-                         (segment {}): {error}",
-                        target_path, index.name, index.uuid
-                    ))
-                })?;
-            if target_bytes.len() as u64 != file.size_bytes
-                || file_digest(&target_bytes).as_slice() != requested_digest
-            {
+            let target_digest = digest_index_file_stream(
+                target_store,
+                &target_path,
+                &file.path,
+                file.size_bytes,
+            )
+            .await
+            .map_err(|error| match error {
+                Error::InvalidInput { .. } => Error::invalid_input(format!(
+                    "relocation target file '{}' for index '{}' (segment {}) already exists \
+                         with different content; refusing to overwrite. Inspect and clean the \
+                         partial target directory, or rebuild the index under a new UUID",
+                    target_path, index.name, index.uuid
+                )),
+                other => Error::io(format!(
+                    "cannot read existing relocation target file '{}' for index '{}' \
+                         (segment {}): {other}",
+                    target_path, index.name, index.uuid
+                )),
+            })?;
+            if target_digest.as_slice() != requested_digest {
                 return Err(Error::invalid_input(format!(
                     "relocation target file '{}' for index '{}' (segment {}) already exists with \
                      different content; refusing to overwrite. Inspect and clean the partial \
@@ -2205,31 +2220,50 @@ async fn relocate_index_files(
                 )));
             }
         } else {
-            target_store.put(&target_path, &bytes).await?;
+            // Stream the copy through the object-store copy path so a large
+            // index segment never has to fit in memory as one byte buffer.
+            source_store
+                .copy_bulk(&source_path, target_store, &target_path)
+                .await
+                .map_err(|error| {
+                    Error::io(format!(
+                        "cannot copy source index file '{}' to '{}' for relocation of index '{}' \
+                         (segment {}): {error}",
+                        source_path, target_path, index.name, index.uuid
+                    ))
+                })?;
         }
     }
 
     // Re-read the target once: the files must now contain exactly the expected
     // bytes, even if a stale worker touched the directory while we copied.
     for file in &files {
-        let target_path = target_dir.clone().join(file.path.as_str());
-        let bytes = target_store
-            .read_one_all(&target_path)
-            .await
-            .map_err(|error| {
-                Error::io(format!(
-                    "relocation target file '{}' for index '{}' (segment {}) is not readable \
-                     after the copy: {error}",
-                    target_path, index.name, index.uuid
-                ))
-            })?;
+        let target_path = join_relative_path(target_dir, file.path.as_str());
+        let target_digest = digest_index_file_stream(
+            target_store,
+            &target_path,
+            &file.path,
+            file.size_bytes,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::InvalidInput { .. } => Error::invalid_input(format!(
+                "relocation target file '{}' for index '{}' (segment {}) does not match the \
+                     expected content after copy; the target directory may be concurrently \
+                     written. Retry the relocation",
+                target_path, index.name, index.uuid
+            )),
+            other => Error::io(format!(
+                "relocation target file '{}' for index '{}' (segment {}) is not readable \
+                     after the copy: {other}",
+                target_path, index.name, index.uuid
+            )),
+        })?;
         let requested_digest = file
             .digest
             .as_deref()
             .expect("validate_new_segment_digests checked every file digest");
-        if bytes.len() as u64 != file.size_bytes
-            || file_digest(&bytes).as_slice() != requested_digest
-        {
+        if target_digest.as_slice() != requested_digest {
             return Err(Error::invalid_input(format!(
                 "relocation target file '{}' for index '{}' (segment {}) does not match the \
                  expected content after copy; the target directory may be concurrently written. \
@@ -2527,10 +2561,11 @@ impl Dataset {
                     list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
                 };
                 for file in &files {
-                    let source_path = source_dir.clone().join(file.path.as_str());
-                    let target_path = target_dir.clone().join(file.path.as_str());
-                    let bytes = source_store.read_one_all(&source_path).await?;
-                    target_store.put(&target_path, &bytes).await?;
+                    let source_path = join_relative_path(&source_dir, file.path.as_str());
+                    let target_path = join_relative_path(&target_dir, file.path.as_str());
+                    source_store
+                        .copy_bulk(&source_path, target_store.as_ref(), &target_path)
+                        .await?;
                 }
                 files
             };
@@ -7917,6 +7952,64 @@ mod tests {
             "the committed index files live on the base"
         );
         assert!(uuid_dirs(base_path).contains(&index.uuid.to_string()));
+    }
+
+    /// A commit that fails before publication (here the zero-timeout early
+    /// exit) must still reclaim a base-minted index directory through its base
+    /// store rather than leaving it for per-base GC or touching the root store.
+    #[tokio::test]
+    async fn test_early_commit_failure_reclaims_base_minted_index_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let (dataset, base_id) = grouped_dataset_with_base_text(root.as_str(), base.as_str()).await;
+        let index_id = Uuid::new_v4();
+        let base_dir = dataset
+            .index_dir_for_base(Some(base_id))
+            .unwrap()
+            .join(index_id.to_string());
+        let base_store = dataset.object_store(Some(base_id)).await.unwrap();
+        let index_file = base_dir.clone().join("index.idx");
+        base_store.put(&index_file, b"minted").await.unwrap();
+        // A same-key decoy on the root store must never be touched.
+        let root_store = dataset.table_state.object_store.clone();
+        let root_decoy = dataset
+            .index_dir_for_base(None)
+            .unwrap()
+            .join(index_id.to_string())
+            .join("index.idx");
+        root_store.put(&root_decoy, b"root decoy").await.unwrap();
+
+        let artifacts =
+            CommitArtifacts::new().with_base_minted_index_dirs(vec![BaseArtifactPath::on_base(
+                base_id,
+                base_dir.clone(),
+            )]);
+        let transaction = TransactionBuilder::new(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: Vec::new(),
+                removed_indices: Vec::new(),
+            },
+        )
+        .build();
+        let error = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_timeout(Some(std::time::Duration::ZERO))
+            .with_artifacts(artifacts)
+            .execute(transaction)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("timeout must be non-zero"),
+            "{error}"
+        );
+        assert!(
+            !base_store.exists(&index_file).await.unwrap(),
+            "base-minted index directory must be reclaimed through the base store"
+        );
+        assert!(
+            root_store.exists(&root_decoy).await.unwrap(),
+            "the root store's same-key decoy must survive a base-scoped reclaim"
+        );
     }
 
     /// A failed `execute_uncommitted` build pinned to a base reclaims its

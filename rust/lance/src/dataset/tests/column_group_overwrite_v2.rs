@@ -952,6 +952,90 @@ async fn overwrite_rejects_blob_fields_in_specs() {
     assert_eq!(column_values(&reopened, "col_0").await, values);
 }
 
+/// Overwriting a single-root-group table with an ungrouped blob keeps a real
+/// group file and a separate root blob file instead of leaving the only group
+/// empty behind one mixed root file.
+#[tokio::test]
+async fn overwrite_single_root_group_with_blob_keeps_group_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("col_0", DataType::Int32, true),
+        complete_blob_v2_field("blob", true),
+    ]));
+    let make_batch = |offset: i32, payload: &[u8]| {
+        let ints = Arc::new(Int32Array::from_iter_values(
+            (0..ROWS as i32).map(|row| offset + row),
+        )) as ArrayRef;
+        let blob = complete_blob_v2_array(
+            (0..ROWS).map(|_| Some(payload.to_vec())).collect(),
+            vec![None; ROWS],
+            vec![None; ROWS],
+            vec![None; ROWS],
+            None,
+        );
+        RecordBatch::try_new(schema.clone(), vec![ints, blob]).unwrap()
+    };
+    let mut params = grouped_params();
+    params.data_storage_version = Some(LanceFileVersion::V2_2);
+    params.column_groups = ColumnGroupMode::Fixed(1);
+    Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, b"old"))], schema.clone()),
+        uri,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    let mut params = overwrite_params(vec![spec(None, None, &["col_0"], None)]);
+    params.data_storage_version = Some(LanceFileVersion::V2_2);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(100, b"new"))], schema),
+        uri,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dataset.manifest().column_groups.len(), 1);
+    let blob_id = dataset.schema().field("blob").unwrap().id;
+    let col_0_id = dataset.schema().field("col_0").unwrap().id;
+    let definition = &dataset.manifest().column_groups[0];
+    let group_object = read_group_object(&dataset, definition.group_id).await;
+    let group_files: Vec<_> = group_object
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .collect();
+    assert!(
+        group_files
+            .iter()
+            .any(|file| file.fields.contains(&col_0_id)),
+        "the single root group must own its data file after overwrite"
+    );
+    assert!(
+        group_files
+            .iter()
+            .all(|file| !file.fields.contains(&blob_id)),
+        "the blob file must stay outside the group"
+    );
+    assert!(
+        dataset
+            .manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .any(|file| file.base_id.is_none() && file.fields.contains(&blob_id)),
+        "the blob file stays at the dataset root"
+    );
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.count_rows(None).await.unwrap(), ROWS);
+    assert_eq!(
+        column_values(&reopened, "col_0").await,
+        (100..100 + ROWS as i32).collect::<Vec<_>>()
+    );
+}
+
 /// A zero-row overwrite still publishes the explicit definitions and empty
 /// (S2) group objects, and drops the old fragments.
 #[tokio::test]

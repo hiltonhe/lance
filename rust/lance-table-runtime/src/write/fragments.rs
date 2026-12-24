@@ -24,7 +24,7 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::column_manifest::default_column_group_pack_size;
+use lance_table::format::column_manifest::{default_column_group_pack_size, field_contains_blob};
 use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
@@ -165,11 +165,24 @@ fn planned_write_groups(
                 "a column-group layout needs at least one group",
             ));
         }
-        // A single root group stays on the single-file writer: one all-column
-        // file at the root is both the group's file and the fragment's only
-        // file. A single group on a false base must be written to that base,
-        // which only the grouped writer does.
-        if groups.len() == 1 && plan.groups[0].base_id.is_none() {
+        // A single root group stays on the single-file writer only when that
+        // file can belong to the group: one all-column file at the root is both
+        // the group's file and the fragment's only file. If the schema also has
+        // ungrouped root fields (a blob or spilled lineage column), the publish
+        // split keeps the shared file at the root and the group would end up
+        // with no file at all; use the grouped writer so the group and the
+        // ungrouped fields get separate files. A single group on a false base
+        // must be written to that base, which only the grouped writer does.
+        let grouped: HashSet<i32> = groups.iter().flatten().copied().collect();
+        // A file carrying a blob or spilled lineage field always stays in the
+        // root manifest, even if a future definition lists the field as a
+        // group member. Exclude those fields from the single-file shortcut too.
+        let has_root_only_fields = schema.fields.iter().any(|field| {
+            !grouped.contains(&field.id)
+                || field_contains_blob(field)
+                || lance_core::row_lineage_field_id(&field.name) == Some(field.id)
+        });
+        if groups.len() == 1 && plan.groups[0].base_id.is_none() && !has_root_only_fields {
             return Ok(None);
         }
         return Ok(Some(groups));
@@ -412,21 +425,6 @@ where
         created_blob_payloads: local_blob_payloads.clone(),
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
-    // A failed grouped write must reclaim the files it already finished on the
-    // false bases it targeted (a create's initial bases or an overwrite's
-    // registered group bases), not only on the primary store.
-    let mut cleanup_bases = target_bases_info.clone().unwrap_or_default();
-    if let Some(initial) = initial_base_targets.as_ref() {
-        for base in initial {
-            if !cleanup_bases
-                .iter()
-                .any(|existing| existing.base_id == base.base_id)
-            {
-                cleanup_bases.push(base.clone());
-            }
-        }
-    }
-    let cleanup_bases = (!cleanup_bases.is_empty()).then_some(cleanup_bases);
     let group_targets = if let Some(group_base_ids) = group_base_ids {
         let mut targets = Vec::with_capacity(group_base_ids.len());
         for base_id in group_base_ids {
@@ -468,6 +466,11 @@ where
     } else {
         None
     };
+    let cleanup_bases = collect_cleanup_bases(
+        target_bases_info.as_deref(),
+        initial_base_targets.as_deref(),
+        group_targets.as_deref(),
+    );
     let writer_generator = WriterGenerator::new(
         object_store.clone(),
         base_dir,
@@ -788,6 +791,50 @@ where
     }
 
     Ok(fragments)
+}
+
+/// Bases a failed grouped write must reclaim files from.
+///
+/// A create's initial bases, an overwrite's registered group bases, explicit
+/// write targets, and the persisted group bases an append resolves from the
+/// table's definitions all own files the writer may already have finished.
+/// The last set is only known after `group_targets` is resolved.
+fn collect_cleanup_bases(
+    target_bases_info: Option<&[TargetBaseInfo]>,
+    initial_base_targets: Option<&[TargetBaseInfo]>,
+    group_targets: Option<&[Option<GroupWriterTarget>]>,
+) -> Option<Vec<TargetBaseInfo>> {
+    let mut cleanup_bases = target_bases_info.unwrap_or_default().to_vec();
+    let mut push_unique = |base: TargetBaseInfo| {
+        if !cleanup_bases
+            .iter()
+            .any(|existing| existing.base_id == base.base_id)
+        {
+            cleanup_bases.push(base);
+        }
+    };
+    if let Some(initial) = initial_base_targets {
+        for base in initial {
+            push_unique(base.clone());
+        }
+    }
+    if let Some(group_targets) = group_targets {
+        for target in group_targets.iter().flatten() {
+            let Some(base_id) = target.base_id else {
+                continue;
+            };
+            push_unique(TargetBaseInfo {
+                base_id,
+                object_store: target.object_store.clone(),
+                // Group targets resolve directly to the directory that holds
+                // data files (a registered base's data dir, or a data-only
+                // base root), so cleanup must not append `/data`.
+                base_dir: target.data_dir.clone(),
+                is_dataset_root: false,
+            });
+        }
+    }
+    (!cleanup_bases.is_empty()).then_some(cleanup_bases)
 }
 
 /// Best-effort cleanup of data files for fragments that were written but not committed.
@@ -1128,6 +1175,7 @@ async fn cleanup_failed_write(
 }
 
 /// Resolved destination for one output file of a grouped write.
+#[derive(Clone)]
 struct GroupWriterTarget {
     object_store: Arc<ObjectStore>,
     /// Directory that directly contains data files (`.../data` for dataset
@@ -3008,5 +3056,36 @@ mod tests {
 
         // Verify round-robin pattern: 1, 2, 3, 1, 2, 3
         assert_eq!(base_ids, vec![1, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cleanup_bases_include_persisted_group_targets() {
+        let group_target = GroupWriterTarget {
+            object_store: Arc::new(ObjectStore::memory()),
+            data_dir: Path::from("group-base"),
+            base_id: Some(7),
+        };
+        let cleanup = collect_cleanup_bases(None, None, Some(&[None, Some(group_target.clone())]))
+            .expect("a false-base group target must produce a cleanup base");
+        assert_eq!(cleanup.len(), 1);
+        assert_eq!(cleanup[0].base_id, 7);
+        assert_eq!(cleanup[0].base_dir, Path::from("group-base"));
+        assert!(!cleanup[0].is_dataset_root);
+
+        // An explicit/initial target for the same base wins and is not duplicated.
+        let explicit = TargetBaseInfo {
+            base_id: 7,
+            object_store: Arc::new(ObjectStore::memory()),
+            base_dir: Path::from("explicit-base"),
+            is_dataset_root: true,
+        };
+        let cleanup =
+            collect_cleanup_bases(Some(&[explicit]), None, Some(&[Some(group_target)])).unwrap();
+        assert_eq!(cleanup.len(), 1);
+        assert_eq!(cleanup[0].base_dir, Path::from("explicit-base"));
+        assert!(cleanup[0].is_dataset_root);
+
+        // A root-only group target needs no extra cleanup base.
+        assert!(collect_cleanup_bases(None, None, Some(&[None])).is_none());
     }
 }
