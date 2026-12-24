@@ -110,6 +110,12 @@ fn files_under(root: &StdPath) -> BTreeSet<String> {
     out
 }
 
+fn dir_has_files(dir: &StdPath) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
 fn set_mtime(path: &StdPath, seconds_since_epoch: u64) {
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     file.set_times(
@@ -1250,4 +1256,230 @@ async fn detached_commit_reclaims_opted_in_base_index_directory() {
         1
     );
     assert_eq!(success.version_id(), 2);
+}
+
+/// Relocating a root/global index onto a data-only base protects its new base
+/// directory but must not keep the stale root `_indices/<uuid>` directory
+/// alive once the root-resident version has expired.
+#[tokio::test]
+async fn relocated_root_global_index_reclaims_old_root_directory() {
+    let temp = TempStrDir::default();
+    let base = TempStrDir::default();
+    let uri = temp.as_str();
+    let base_id = 1u32;
+    let mut dataset = write_base_grouped(uri, base.as_str()).await;
+    let index = dataset
+        .create_index(
+            &["value"],
+            IndexType::BTree,
+            Some("value_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(index.column_group_id, None);
+    assert_eq!(index.base_id, None);
+    let root_dir = StdPath::new(uri)
+        .join("_indices")
+        .join(index.uuid.to_string());
+    assert!(
+        dir_has_files(&root_dir),
+        "precondition: the root-resident index files exist at {}; root files: {:?}, dataset indices dir: {:?}",
+        root_dir.display(),
+        files_under(StdPath::new(uri)),
+        dataset.indices_dir()
+    );
+
+    dataset
+        .move_index_to_base("value_idx", base_id)
+        .await
+        .unwrap();
+    let current = dataset.version_id();
+    let base_dir = StdPath::new(base.as_str()).join(index.uuid.to_string());
+    assert!(
+        dir_has_files(&base_dir),
+        "precondition: the relocated index files exist on base {base_id} at {}; base files: {:?}",
+        base_dir.display(),
+        files_under(StdPath::new(base.as_str()))
+    );
+
+    let policy = CleanupPolicy {
+        before_version: Some(current),
+        delete_unverified: true,
+        ..Default::default()
+    };
+    dataset.cleanup(policy).execute().await.unwrap();
+    assert!(
+        !root_dir.exists(),
+        "the stale root index directory of an expired pre-relocation version must be reclaimed"
+    );
+    assert!(
+        dir_has_files(&base_dir),
+        "the relocated index directory on its current base must survive cleanup"
+    );
+    let reopened = Dataset::open(uri).await.unwrap();
+    let live = reopened.load_indices_by_name("value_idx").await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].base_id, Some(base_id));
+    assert_eq!(live[0].uuid, index.uuid);
+}
+
+/// A branch that inherits a data-only base from this dataset can create a
+/// base-local index there. The parent's per-base cleanup must retain that
+/// index while the branch exists, even though no parent manifest references
+/// its UUID.
+#[tokio::test]
+async fn branch_index_on_inherited_false_base_survives_parent_cleanup() {
+    let temp = TempStrDir::default();
+    let base = TempStrDir::default();
+    let uri = temp.as_str();
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let mut parent = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let base_registration = BasePath::new(0, format!("file://{}", base.as_str()), None, false);
+    parent = Arc::new(parent)
+        .add_bases(vec![base_registration], None)
+        .await
+        .unwrap();
+    let base_id = parent.manifest.base_paths.keys().next().copied().unwrap();
+    let mut branch = parent
+        .create_branch("feature", parent.version_id(), None)
+        .await
+        .unwrap();
+    let index = branch
+        .create_index_on_base(
+            &["id"],
+            IndexType::BTree,
+            Some("branch_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+            base_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(index.base_id, Some(base_id));
+    let index_dir = StdPath::new(base.as_str()).join(index.uuid.to_string());
+    assert!(
+        dir_has_files(&index_dir),
+        "precondition: the branch's base-local index files exist at {}; base files: {:?}",
+        index_dir.display(),
+        files_under(StdPath::new(base.as_str()))
+    );
+
+    // Aggressive cleanup would delete an unverified UUID directory on the
+    // registered false base; branch lineage protection must retain it.
+    parent
+        .cleanup(CleanupPolicy {
+            delete_unverified: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+    assert!(
+        dir_has_files(&index_dir),
+        "the branch's index on the inherited false base must survive parent cleanup"
+    );
+    assert_eq!(
+        branch
+            .load_indices_by_name("branch_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A detached grouped version whose group object is missing is corrupt, not a
+/// removed manifest: cleanup must fail closed and delete nothing rather than
+/// treating its data/index references as unreferenced.
+#[tokio::test]
+async fn detached_grouped_manifest_missing_group_object_fails_closed() {
+    let temp = TempStrDir::default();
+    let uri = temp.as_str();
+    let dataset = write_root_grouped(uri).await;
+    let batch = grouped_batch();
+    let transaction = InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_detached(true)
+        .execute(transaction)
+        .await
+        .unwrap();
+    assert!(lance_table::format::is_detached_version(
+        detached.version_id()
+    ));
+    let locations = dataset.list_detached_manifests().await.unwrap();
+    assert_eq!(locations.len(), 1);
+    let location = &locations[0];
+    let store = dataset.table_state.object_store.clone();
+    let root = lance_table::io::manifest::read_manifest_root(
+        store.as_ref(),
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    let current_paths: HashSet<&str> = dataset
+        .manifest()
+        .column_manifests
+        .iter()
+        .map(|reference| reference.manifest_path.as_str())
+        .collect();
+    let victim = root
+        .column_manifests
+        .iter()
+        .find(|reference| !current_paths.contains(reference.manifest_path.as_str()))
+        .expect("the detached append must own a group object the current version does not");
+    let group_file = StdPath::new(uri).join(&victim.manifest_path);
+    assert!(
+        group_file.is_file(),
+        "precondition: {}",
+        group_file.display()
+    );
+    let data_before = files_under(&StdPath::new(uri).join("data"));
+    std::fs::remove_file(&group_file).unwrap();
+
+    let error = dataset
+        .cleanup(CleanupPolicy {
+            before_version: Some(u64::MAX),
+            delete_unverified: true,
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .expect_err("a missing group object of a detached version must fail cleanup closed");
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    assert!(
+        lower.contains("cannot verify")
+            || lower.contains("column-group")
+            || lower.contains("missing")
+            || lower.contains("not found"),
+        "{message}"
+    );
+    assert_eq!(
+        files_under(&StdPath::new(uri).join("data")),
+        data_before,
+        "a failed cleanup inspection must not delete live data files"
+    );
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.version_id(), dataset.version_id());
+    assert_eq!(
+        reopened.scan().try_into_batch().await.unwrap().num_rows(),
+        6
+    );
 }

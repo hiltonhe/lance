@@ -294,7 +294,13 @@ impl<'a> CleanupTask<'a> {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
-                    && is_removed_detached_version(&location, branch_root, &error) =>
+                    && is_removed_detached_version(
+                        &self.dataset.table_state.object_store,
+                        &location,
+                        branch_root,
+                        &error,
+                    )
+                    .await =>
             {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
@@ -306,6 +312,21 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
+        // Grouped branches are refused at creation; a raw/hand-written grouped
+        // branch manifest cannot be retained safely here because its group
+        // objects and group-owned indices need the same per-base proof as a
+        // mainline grouped version. Fail closed instead of letting them look
+        // unreferenced.
+        if manifest.has_column_groups()
+            || !manifest.column_groups.is_empty()
+            || !manifest.column_manifests.is_empty()
+        {
+            return Err(Error::not_supported(
+                "cleanup cannot retain a grouped branch manifest: branch column-group state is \
+                 not supported"
+                    .to_string(),
+            ));
+        }
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
         let managed_referenced = if manifest.has_managed_blobs() {
@@ -327,6 +348,28 @@ impl<'a> CleanupTask<'a> {
         };
         let snapshot = self.dataset.with_manifest_view(manifest.clone());
         let parent_base_ids = self.parent_base_ids(&manifest);
+        // Base-local indices need a wider inherited-base set than data files:
+        // the parent's per-base index sweep covers every registered data-only
+        // base, not only bases at the dataset root. A false base copied under
+        // the same id and path is inherited and its branch-local index must be
+        // retained, whether or not it shares the parent's primary store
+        // location. Data/deletion references keep using `parent_base_ids`, so a
+        // branch data file on an external false base is not misattributed to
+        // the parent's root data directory.
+        let mut index_parent_base_ids = parent_base_ids.clone();
+        for base in manifest.base_paths.values() {
+            if self
+                .dataset
+                .manifest
+                .base_paths
+                .get(&base.id)
+                .is_some_and(|own| {
+                    own.path == base.path && own.is_dataset_root == base.is_dataset_root
+                })
+            {
+                index_parent_base_ids.insert(Some(base.id));
+            }
+        }
 
         // Resolve tagged FRI references into the parent before taking the
         // lock (content reads are async). A history this client cannot
@@ -428,9 +471,21 @@ impl<'a> CleanupTask<'a> {
             }
         }
         for entry in indexes {
-            if parent_base_ids.contains(&entry.summary.base_id) {
+            if index_parent_base_ids.contains(&entry.summary.base_id) {
                 let uuid_str = entry.summary.uuid.to_string();
-                inspection.referenced_files.index_uuids.insert(uuid_str);
+                match entry.summary.base_id {
+                    Some(base_id) => {
+                        inspection
+                            .referenced_files
+                            .group_index_uuids
+                            .entry(base_id)
+                            .or_default()
+                            .insert(uuid_str);
+                    }
+                    None => {
+                        inspection.referenced_files.index_uuids.insert(uuid_str);
+                    }
+                }
                 is_referenced = true;
             }
         }

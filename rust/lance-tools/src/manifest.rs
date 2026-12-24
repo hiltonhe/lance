@@ -24,7 +24,8 @@ use lance_table::format::{
     RowDatasetVersionMeta, RowIdMeta, WriterVersion,
 };
 use lance_table::format::{pb, pb_actions};
-use lance_table::io::manifest::{read_manifest_proto, read_manifest_with_groups};
+use lance_table::io::manifest::{read_manifest_proto, read_manifest_with_groups_on_bases};
+use lance_table_runtime::TableStorage;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
@@ -82,8 +83,8 @@ impl LanceToolManifest {
             read_manifest_proto(&source.object_store, &source.manifest_path, None).await?;
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
-        let manifest = if raw_manifest.column_manifests.is_empty() {
-            Manifest::try_from(raw_manifest)?
+        let (manifest, group_indices) = if raw_manifest.column_manifests.is_empty() {
+            (Manifest::try_from(raw_manifest)?, Vec::new())
         } else {
             // The CLI prints fragments and files; a grouped root alone would
             // show the grouped files as missing. Reassemble from the dataset
@@ -93,13 +94,23 @@ impl LanceToolManifest {
                     "cannot resolve the dataset base for this grouped manifest",
                 )
             })?;
-            read_manifest_with_groups(&source.object_store, &source.manifest_path, base, None)
-                .await?
+            let storage =
+                TableStorage::simple(source.object_store.clone(), base.clone(), base.to_string());
+            let with_groups = read_manifest_with_groups_on_bases(
+                &source.object_store,
+                &source.manifest_path,
+                base,
+                None,
+                &storage,
+            )
+            .await?;
+            (with_groups.manifest, with_groups.group_indices)
         };
         let indices = load_indices(
             &source.object_store,
             &source.manifest_path,
             manifest.index_section,
+            group_indices,
         )
         .await;
         let transaction = load_transaction(
@@ -164,23 +175,35 @@ async fn load_indices(
     object_store: &ObjectStore,
     manifest_path: &Path,
     index_section: Option<usize>,
+    group_indices: Vec<IndexMetadata>,
 ) -> OptionalSection<Vec<IndexView>> {
-    let Some(index_section) = index_section else {
+    if index_section.is_none() && group_indices.is_empty() {
         return OptionalSection::NotPresent;
-    };
-    match read_section::<pb::IndexSection>(object_store, manifest_path, index_section).await {
-        Ok(section) => OptionalSection::Loaded(
-            section
-                .indices
-                .into_iter()
-                .map(|raw| {
-                    let parsed = IndexMetadata::try_from(raw.clone()).map_err(|e| e.to_string());
-                    IndexView { raw, parsed }
-                })
-                .collect(),
-        ),
-        Err(e) => OptionalSection::Error(e.to_string()),
     }
+    let root = match index_section {
+        Some(index_section) => {
+            match read_section::<pb::IndexSection>(object_store, manifest_path, index_section).await
+            {
+                Ok(section) => section
+                    .indices
+                    .into_iter()
+                    .map(|raw| {
+                        let parsed =
+                            IndexMetadata::try_from(raw.clone()).map_err(|e| e.to_string());
+                        IndexView { raw, parsed }
+                    })
+                    .collect::<Vec<_>>(),
+                Err(e) => return OptionalSection::Error(e.to_string()),
+            }
+        }
+        None => Vec::new(),
+    };
+    let mut indices = root;
+    indices.extend(group_indices.into_iter().map(|index| IndexView {
+        raw: pb::IndexMetadata::from(&index),
+        parsed: Ok(index),
+    }));
+    OptionalSection::Loaded(indices)
 }
 
 async fn load_transaction(
@@ -1914,7 +1937,7 @@ mod tests {
         use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance::Dataset;
-        use lance::dataset::{NewColumnTransform, WriteParams};
+        use lance::dataset::{ColumnGroupMode, WriteParams};
 
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
@@ -1931,33 +1954,20 @@ mod tests {
         )
         .unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let mut dataset = Dataset::write(
+        let dataset = Dataset::write(
             reader,
             uri,
             Some(WriteParams {
                 max_rows_per_file: 16,
+                column_groups: ColumnGroupMode::Fixed(1),
                 skip_auto_cleanup: true,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
-        dataset
-            .update_config([("lance.column_groups.pack_size", "1")])
-            .await
-            .unwrap();
-        dataset
-            .add_columns(
-                NewColumnTransform::SqlExpressions(vec![(
-                    "label".to_string(),
-                    "col_0".to_string(),
-                )]),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
         assert!(!dataset.manifest().column_manifests.is_empty());
+        assert_eq!(dataset.manifest().column_groups.len(), 2);
 
         let location = dataset.manifest_location();
         let file_name = location.path.filename().unwrap();
@@ -1975,10 +1985,97 @@ mod tests {
         assert_eq!(
             tool.manifest.fragments[0].files.len(),
             2,
-            "the CLI must show the root file and the group file"
+            "the CLI must show both column-group files"
         );
         let rendered = format!("{tool}");
         assert!(rendered.contains("fragments: 1"));
         assert!(rendered.contains("column_groups: 2"));
+    }
+
+    #[tokio::test]
+    async fn reads_a_grouped_manifest_with_groups_on_a_registered_base() {
+        use crate::cli::LanceTableManifestArgs;
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance::Dataset;
+        use lance::dataset::{CreateColumnGroupSpec, WriteParams};
+        use lance_table::format::BasePath;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let uri = root.path().to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("col_0", DataType::Int32, true),
+            ArrowField::new("col_1", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..16)) as ArrayRef,
+                Arc::new(Int32Array::from_iter_values(0..16)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 16,
+            skip_auto_cleanup: true,
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                format!("file://{}", base.path().display()),
+                None,
+                false,
+            )]),
+            column_group_specs: vec![
+                CreateColumnGroupSpec {
+                    name: Some("root_group".into()),
+                    version: Some("v1".into()),
+                    columns: vec!["col_0".into()],
+                    base_id: None,
+                },
+                CreateColumnGroupSpec {
+                    name: Some("base_group".into()),
+                    version: Some("v1".into()),
+                    columns: vec!["col_1".into()],
+                    base_id: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.manifest().column_groups.len(), 2);
+
+        let location = dataset.manifest_location();
+        let file_name = location.path.filename().unwrap();
+        let source = root
+            .path()
+            .join("_versions")
+            .join(file_name)
+            .to_str()
+            .unwrap()
+            .to_string();
+        let tool = LanceToolManifest::open(&LanceTableManifestArgs { source })
+            .await
+            .expect("the manifest tool must read groups on a registered base");
+        assert_eq!(
+            tool.manifest.fragments[0].files.len(),
+            2,
+            "the CLI must reassemble the root-group and base-group files"
+        );
+        let rendered = format!("{tool}");
+        assert!(rendered.contains("column_groups: 2"));
+        assert!(
+            tool.manifest
+                .fragments
+                .iter()
+                .flat_map(|fragment| fragment.files.iter())
+                .any(|file| file.base_id == Some(1)),
+            "the base-group file must keep its base id in the reassembled manifest"
+        );
     }
 }

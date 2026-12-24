@@ -5626,6 +5626,7 @@ dependencies = [
  "lance-file",
  "lance-io",
  "lance-table",
+ "lance-table-runtime",
  "object_store 0.14.3",
  "prost",
  "rstest",

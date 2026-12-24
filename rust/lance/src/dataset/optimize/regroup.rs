@@ -364,6 +364,11 @@ fn plan_fragment_group_repair(
     group_bases: &[Option<u32>],
     owners: &HashMap<i32, i32>,
 ) -> FragmentGroupRepair {
+    let top_fields: HashMap<i32, &lance_core::datatypes::Field> = schema
+        .fields
+        .iter()
+        .map(|field| (field.id, field))
+        .collect();
     let mut per_group: BTreeMap<usize, BTreeSet<i32>> = BTreeMap::new();
     let mut root_fields: BTreeSet<i32> = BTreeSet::new();
     let mut needs_rewrite = false;
@@ -379,7 +384,7 @@ fn plan_fragment_group_repair(
         let mut has_root_only = false;
         let mut file_has_blob = false;
         for top in tops.iter().copied() {
-            let Some(field) = schema.field_by_id(top) else {
+            let Some(field) = top_fields.get(&top).copied() else {
                 continue;
             };
             if let Some(&group) = field_to_group.get(&top) {
@@ -497,6 +502,11 @@ pub(super) async fn regroup_columns_preserving_groups(
     }
     let schema = dataset.schema();
     let owners = top_level_owner_map(&schema.fields);
+    let top_fields: HashMap<i32, &lance_core::datatypes::Field> = schema
+        .fields
+        .iter()
+        .map(|field| (field.id, field))
+        .collect();
     let groups: Vec<Vec<i32>> = definitions
         .iter()
         .map(|definition| {
@@ -505,7 +515,7 @@ pub(super) async fn regroup_columns_preserving_groups(
                 .iter()
                 .copied()
                 .filter(|field| {
-                    schema.field_by_id(*field).is_some_and(|field| {
+                    top_fields.get(field).copied().is_some_and(|field| {
                         !field_contains_blob(field)
                             && lance_core::row_lineage_field_id(&field.name) != Some(field.id)
                     })

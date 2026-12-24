@@ -566,6 +566,12 @@ pub(in crate::transaction::action) fn finalize_manifest_column_groups(
     validate_definitions(&definitions).map_err(ApplyError::rejection)?;
     validate_definitions_against_schema(&manifest.schema, &definitions)
         .map_err(ApplyError::rejection)?;
+    let schema_fields: HashMap<i32, &lance_core::datatypes::Field> = manifest
+        .schema
+        .fields
+        .iter()
+        .map(|field| (field.id, field))
+        .collect();
     for definition in &definitions {
         let Some(base_id) = definition.base_id else {
             continue;
@@ -583,6 +589,23 @@ pub(in crate::transaction::action) fn finalize_manifest_column_groups(
                  root or a registered is_dataset_root=false base as a group's data base",
                 definition.group_id, base.path
             )));
+        }
+        // A group on a false base must not hold blob fields, including a blob
+        // added as a nested child of an existing member. Checking here makes a
+        // metadata-only AddField/AlterField fail at apply instead of surviving
+        // until publish validation.
+        for field_id in &definition.field_ids {
+            if let Some(field) = schema_fields.get(field_id).copied()
+                && field_contains_blob(field)
+            {
+                return Err(ApplyError::rejected(format!(
+                    "column group {} places blob field '{}' on {}; blob fields and their \
+                     sidecars must stay at the dataset root",
+                    definition.group_id,
+                    field.name,
+                    describe_base(Some(base_id)),
+                )));
+            }
         }
     }
     validate_definitions_and_refs(&definitions, &refs).map_err(ApplyError::rejection)?;
@@ -702,4 +725,54 @@ fn validate_group_file_placement(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::BasePath;
+    use crate::transaction::test_support::sample_manifest;
+    use arrow_schema::{DataType, Field as ArrowField, Fields};
+    use lance_arrow::BLOB_META_KEY;
+    use lance_core::datatypes::Field;
+
+    /// A group on a false base cannot acquire a nested blob member through a
+    /// later schema-only action; the finish check rejects it before publish.
+    #[test]
+    fn nested_blob_member_on_a_false_base_is_rejected_at_apply() {
+        let mut manifest = sample_manifest();
+        let mut struct_field = Field::try_from(ArrowField::new(
+            "s",
+            DataType::Struct(Fields::from(vec![ArrowField::new(
+                "blob",
+                DataType::LargeBinary,
+                true,
+            )])),
+            true,
+        ))
+        .unwrap();
+        struct_field.id = 0;
+        for (index, child) in struct_field.children.iter_mut().enumerate() {
+            child.id = index as i32 + 1;
+            child
+                .metadata
+                .insert(BLOB_META_KEY.to_string(), "true".to_string());
+        }
+        manifest.schema.fields = vec![struct_field];
+        manifest
+            .base_paths
+            .insert(1, BasePath::new(1, "s3://bucket/group".into(), None, false));
+        let mut definition = ColumnGroupDefinition::anonymous(0, vec![0]);
+        definition.base_id = Some(1);
+        let error = finalize_manifest_column_groups(&mut manifest, vec![definition], Some(0), None)
+            .expect_err("a blob field in a false-base group must be rejected");
+        let message = format!("{error:?}");
+        assert!(message.contains("blob field"), "{message}");
+
+        // A root group may still hold the field (the blob stays at the root).
+        let mut root_definition = ColumnGroupDefinition::anonymous(0, vec![0]);
+        root_definition.base_id = None;
+        finalize_manifest_column_groups(&mut manifest, vec![root_definition], Some(0), None)
+            .expect("a root group may hold a nested blob member");
+    }
 }
