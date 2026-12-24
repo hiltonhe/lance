@@ -1123,14 +1123,6 @@ fn ensure_supported_flags_when(
     if unsupported == 0 {
         return Ok(());
     }
-    if unsupported & FLAG_COLUMN_GROUP_LAYOUT != 0 && !column_group_enabled {
-        return Err(Error::not_supported(format!(
-            "This build does not read or write the provisional column-group layout: the format \
-             is not frozen and may still change. Debug builds enable it automatically; release \
-             builds require setting {ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV}=1. Flags: \
-             {flags}."
-        )));
-    }
 
     // Use the same bit notation as the spec, even for flags newer than this build.
     let mut details = Vec::with_capacity(unsupported.count_ones() as usize);
@@ -1146,12 +1138,25 @@ fn ensure_supported_flags_when(
             FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
             FLAG_TYPE_PROMOTION => " (FLAG_TYPE_PROMOTION, reserved for #12768)",
             FLAG_RESERVED_GAP => " (reserved column-group layout gap bit)",
+            FLAG_COLUMN_GROUP_LAYOUT => " (provisional column-group layout)",
             _ => "",
         };
         details.push(format!("2^{bit}{name}"));
     }
+    // Keep every unsupported bit in the report (a manifest may carry reserved
+    // bits alongside the layout flag) and append the release opt-in guidance
+    // when the provisional layout itself is what this build is refusing.
+    let layout_guidance = if unsupported & FLAG_COLUMN_GROUP_LAYOUT != 0 && !column_group_enabled {
+        format!(
+            " This build does not read or write the provisional column-group layout: the format \
+             is not frozen and may still change. Debug builds enable it automatically; release \
+             builds require setting {ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV}=1."
+        )
+    } else {
+        String::new()
+    };
     Err(Error::not_supported(format!(
-        "{message} Flags: {flags}. Unsupported flags: {}. \
+        "{message} Flags: {flags}. Unsupported flags: {}.{layout_guidance} \
          See https://lance.org/format/table/versioning/#current-feature-flags",
         details.join(", ")
     )))
@@ -2402,6 +2407,40 @@ mod tests {
             assert!(
                 ensure_supported_flags_when(bit, "read failed", true, true).is_err(),
                 "bit {bit:#x} must stay refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_column_group_layout_gate_matches_actual_build_environment() {
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+
+        let read = ensure_can_read_manifest(&manifest);
+        let write = ensure_can_write_manifest(&manifest);
+        let enabled = column_group_layout_enabled();
+        assert_eq!(read.is_ok(), enabled, "read gate mismatch: {read:?}");
+        assert_eq!(write.is_ok(), enabled, "write gate mismatch: {write:?}");
+        if !enabled {
+            let error = read.unwrap_err();
+            assert!(
+                matches!(error, Error::NotSupported { .. }),
+                "release refusal must be NotSupported: {error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV),
+                "the refusal must name the release opt-in variable: {error}"
+            );
+            let error = write.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST_ENV),
+                "the write refusal must name the release opt-in variable: {error}"
             );
         }
     }
