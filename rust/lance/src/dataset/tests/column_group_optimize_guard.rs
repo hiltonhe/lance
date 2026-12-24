@@ -10,13 +10,20 @@
 //!   optimizable: covering FTS rebuilds and split scalar merges have to pin the
 //!   new files' digests and content digest before the B-layout commit.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+    StringArray,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
+use lance_io::object_store::ObjectStoreParams;
+use lance_linalg::distance::MetricType;
 use lance_table::format::{BasePath, IndexMetadata, content_digest_of};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -25,6 +32,7 @@ use crate::Dataset;
 use crate::dataset::{ColumnGroupMode, CreateColumnGroupSpec, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::optimize::{IndexSegmentResult, commit_optimize_indices, plan_optimize_indices};
+use crate::index::vector::VectorIndexParams;
 
 const ROWS: usize = 8;
 
@@ -61,8 +69,15 @@ fn int_batch(schema: &Arc<ArrowSchema>, offset: i32) -> RecordBatch {
 }
 
 /// A grouped B table (one group `g` owning every int column on false base 1)
-/// with `fragments` fragments of `ROWS` rows each.
-async fn int_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dataset {
+/// with `fragments` fragments of `ROWS` rows each, located at `base1_uri` with
+/// optional per-store parameters (needed when the root and base are on separate
+/// object-store authorities).
+async fn int_b_table_with(
+    uri: &str,
+    base1_uri: &str,
+    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    fragments: usize,
+) -> Dataset {
     let schema = int_schema();
     let batches = (0..fragments)
         .map(|fragment| int_batch(&schema, (fragment * ROWS) as i32))
@@ -76,16 +91,21 @@ async fn int_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dat
             column_group_specs: vec![spec("g", &["id", "val", "spare"], Some(1))],
             initial_bases: Some(vec![BasePath::new(
                 1,
-                format!("file://{}", base.display()),
+                base1_uri.to_string(),
                 Some("base-1".into()),
                 false,
             )]),
+            base_store_params,
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap()
+}
+
+async fn int_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dataset {
+    int_b_table_with(uri, &format!("file://{}", base.display()), None, fragments).await
 }
 
 fn text_schema() -> Arc<ArrowSchema> {
@@ -116,8 +136,14 @@ fn text_batch(schema: &Arc<ArrowSchema>, offset: i32) -> RecordBatch {
     .unwrap()
 }
 
-/// A grouped B table with text + id owned by group `g` on false base 1.
-async fn text_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dataset {
+/// A grouped B table with text + id owned by group `g` on false base 1,
+/// located at `base1_uri` with optional per-store parameters.
+async fn text_b_table_with(
+    uri: &str,
+    base1_uri: &str,
+    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    fragments: usize,
+) -> Dataset {
     let schema = text_schema();
     let batches = (0..fragments)
         .map(|fragment| text_batch(&schema, (fragment * ROWS) as i32))
@@ -130,6 +156,82 @@ async fn text_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Da
             column_groups: ColumnGroupMode::Disabled,
             column_group_specs: vec![spec("g", &["id", "text"], Some(1))],
             enable_stable_row_ids: true,
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                base1_uri.to_string(),
+                Some("base-1".into()),
+                false,
+            )]),
+            base_store_params,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+async fn text_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dataset {
+    text_b_table_with(uri, &format!("file://{}", base.display()), None, fragments).await
+}
+
+/// Real-OSS locations under the deployment's root bucket and base-1 bucket,
+/// scoped by a unique run prefix. Returns `None` when the environment is not
+/// configured. `LANCE_OSS_BASE_2` is not needed by the optimize tests, whose
+/// group data lives on base 1.
+fn real_oss_locations(tag: &str) -> Option<(String, String)> {
+    let root = std::env::var("LANCE_OSS_ROOT").ok()?;
+    let base1 = std::env::var("LANCE_OSS_BASE_1").ok()?;
+    let run = Uuid::new_v4();
+    let leaf = |base: &str, role: &str| {
+        format!("{}/real-oss-{tag}-{run}/{role}", base.trim_end_matches('/'))
+    };
+    Some((leaf(&root, "root"), leaf(&base1, "base1")))
+}
+
+/// A grouped vector B table with `fragments` fragments of 96 rows, group `g`
+/// owning `id` and `vec` on local false base 1.
+const VEC_DIM: usize = 8;
+const VEC_FRAGMENT_ROWS: usize = 96;
+
+fn vector_schema_local() -> Arc<ArrowSchema> {
+    Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                VEC_DIM as i32,
+            ),
+            true,
+        ),
+    ]))
+}
+
+async fn vector_b_table(uri: &str, base: &std::path::Path, fragments: usize) -> Dataset {
+    let schema = vector_schema_local();
+    let batches = (0..fragments)
+        .map(|fragment| {
+            let start = fragment * VEC_FRAGMENT_ROWS;
+            let end = start + VEC_FRAGMENT_ROWS;
+            let ids = Arc::new(Int32Array::from_iter_values(start as i32..end as i32)) as ArrayRef;
+            let flat = Float32Array::from_iter_values(
+                (start..end)
+                    .flat_map(|row| (0..VEC_DIM).map(move |dim| row as f32 + dim as f32 * 0.01)),
+            );
+            let vectors =
+                Arc::new(FixedSizeListArray::try_new_from_values(flat, VEC_DIM as i32).unwrap())
+                    as ArrayRef;
+            RecordBatch::try_new(schema.clone(), vec![ids, vectors]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: VEC_FRAGMENT_ROWS,
+            column_groups: ColumnGroupMode::Disabled,
+            column_group_specs: vec![spec("g", &["id", "vec"], Some(1))],
             initial_bases: Some(vec![BasePath::new(
                 1,
                 format!("file://{}", base.display()),
@@ -356,12 +458,7 @@ async fn distributed_optimize_refuses_placed_indexes_and_honors_index_names() {
 /// A covering FTS rebuild on a B table's root/global index must pin the new
 /// files' digests before commit; otherwise the commit rejects the stale or
 /// missing content digest.
-#[tokio::test]
-async fn covering_fts_rebuild_on_b_root_index_commits_with_digests() {
-    let dir = tempdir().unwrap();
-    let base = tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let mut dataset = text_b_table(uri, base.path(), 2).await;
+async fn run_covering_fts_rebuild(dataset: &mut Dataset, label: &str) {
     let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
     let created = dataset
         .create_index(
@@ -387,25 +484,27 @@ async fn covering_fts_rebuild_on_b_root_index_commits_with_digests() {
             .await
             .unwrap()
             .iter()
-            .any(|segment| crate::index::fts_covering::needs_rescan(&dataset, segment)),
-        "the covering population must be stale before optimize"
+            .any(|segment| crate::index::fts_covering::needs_rescan(dataset, segment)),
+        "{label}: the covering population must be stale before optimize"
     );
 
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await
-        .expect("covering FTS rebuild on a B root/global index must commit");
+        .unwrap_or_else(|error| {
+            panic!("{label}: covering FTS rebuild on a B root/global index must commit: {error}")
+        });
 
-    let rebuilt = index_named(&dataset, "fts_idx").await;
+    let rebuilt = index_named(dataset, "fts_idx").await;
     assert_b_root_digests(&rebuilt);
     assert_eq!(
         rebuilt.fragment_bitmap.as_ref().map(|bitmap| bitmap.len()),
         Some(dataset.get_fragments().len() as u64),
-        "the rebuilt covering index must cover every fragment"
+        "{label}: the rebuilt covering index must cover every fragment"
     );
     assert!(
-        !crate::index::fts_covering::needs_rescan(&dataset, &rebuilt),
-        "the rebuilt population must be current"
+        !crate::index::fts_covering::needs_rescan(dataset, &rebuilt),
+        "{label}: the rebuilt population must be current"
     );
 
     let result = dataset
@@ -426,17 +525,21 @@ async fn covering_fts_rebuild_on_b_root_index_commits_with_digests() {
         .values()
         .to_vec();
     ids.sort_unstable();
-    assert_eq!(ids, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+    assert_eq!(ids, vec![0, 2, 4, 6, 8, 10, 12, 14], "{label}");
+}
+
+#[tokio::test]
+async fn covering_fts_rebuild_on_b_root_index_commits_with_digests() {
+    let dir = tempdir().unwrap();
+    let base = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = text_b_table(uri, base.path(), 2).await;
+    run_covering_fts_rebuild(&mut dataset, "local").await;
 }
 
 /// A bounded split optimize on a B table's root/global scalar index merges
 /// task outputs; the merged segment must pin digests before commit.
-#[tokio::test]
-async fn split_scalar_merge_on_b_root_index_commits_with_digests() {
-    let dir = tempdir().unwrap();
-    let base = tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let mut dataset = int_b_table(uri, base.path(), 4).await;
+async fn run_split_scalar_merge(dataset: &mut Dataset, label: &str) {
     let params = ScalarIndexParams::default();
     let created = dataset
         .create_index_builder(&["id"], IndexType::BTree, &params)
@@ -448,31 +551,31 @@ async fn split_scalar_merge_on_b_root_index_commits_with_digests() {
     assert_eq!(
         created.fragment_bitmap.as_ref().unwrap().len(),
         2,
-        "the initial index covers the first two fragments"
+        "{label}: the initial index covers the first two fragments"
     );
 
     let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
-    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let plan = plan_optimize_indices(dataset, &options).await.unwrap();
     assert!(
         plan.tasks.len() >= 2,
-        "bounded split must produce at least two build tasks: {:?}",
+        "{label}: bounded split must produce at least two build tasks: {:?}",
         plan.tasks
     );
     assert!(
         plan.merges
             .iter()
             .any(|merge| !merge.old_segments.is_empty() || !plan.tasks.is_empty()),
-        "bounded split must merge task outputs"
+        "{label}: bounded split must merge task outputs"
     );
 
     dataset.optimize_indices(&options).await.unwrap();
 
-    let merged = index_named(&dataset, "global_idx").await;
+    let merged = index_named(dataset, "global_idx").await;
     assert_b_root_digests(&merged);
     assert_eq!(
         merged.fragment_bitmap.as_ref().map(|bitmap| bitmap.len()),
         Some(4),
-        "the split merge must cover every fragment"
+        "{label}: the split merge must cover every fragment"
     );
     let mut scanner = dataset.scan();
     scanner.filter("id >= 0").unwrap();
@@ -483,7 +586,149 @@ async fn split_scalar_merge_on_b_root_index_commits_with_digests() {
     while let Some(batch) = stream.try_next().await.unwrap() {
         rows += batch.num_rows();
     }
-    assert_eq!(rows, 32);
+    assert_eq!(rows, 32, "{label}");
+}
+
+#[tokio::test]
+async fn split_scalar_merge_on_b_root_index_commits_with_digests() {
+    let dir = tempdir().unwrap();
+    let base = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = int_b_table(uri, base.path(), 4).await;
+    Box::pin(run_split_scalar_merge(&mut dataset, "local")).await;
+}
+
+/// A bounded split optimize on a B table's root/global *vector* index merges
+/// two task outputs through `merge_vector_segments`; the merged vector segment
+/// must pin its files' digests and content digest before the B-layout commit.
+#[tokio::test]
+async fn split_vector_merge_on_b_root_index_commits_with_digests() {
+    const FRAGMENTS: usize = 6;
+    let dir = tempdir().unwrap();
+    let base = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut dataset = vector_b_table(uri, base.path(), FRAGMENTS).await;
+
+    // Cover four fragments now; fragments 4 and 5 stay unindexed so the bounded
+    // split planner builds two tasks and merges their outputs.
+    let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+    let created = dataset
+        .create_index_builder(&["vec"], IndexType::Vector, &params)
+        .name("global_vec_idx".to_string())
+        .fragments(vec![0, 1, 2, 3])
+        .await
+        .unwrap();
+    assert_b_root_digests(&created);
+    assert_eq!(
+        created.fragment_bitmap.as_ref().unwrap().len(),
+        4,
+        "the initial vector index covers the first four fragments"
+    );
+
+    let options = OptimizeOptions::merge(2).max_rows_per_task(Some(64));
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert!(
+        plan.tasks.len() >= 2,
+        "bounded vector split must produce at least two build tasks: {:?}",
+        plan.tasks
+    );
+    assert!(
+        plan.merges
+            .iter()
+            .any(|merge| !merge.old_segments.is_empty())
+            || plan.tasks.len() >= 2,
+        "bounded vector split must merge task outputs"
+    );
+
+    dataset.optimize_indices(&options).await.unwrap();
+
+    let merged = index_named(&dataset, "global_vec_idx").await;
+    assert_b_root_digests(&merged);
+    assert_eq!(
+        merged.fragment_bitmap.as_ref().map(|bitmap| bitmap.len()),
+        Some(FRAGMENTS as u64),
+        "the vector split merge must cover every fragment"
+    );
+
+    let mut scanner = dataset.scan();
+    let query = Float32Array::from_iter_values((0..VEC_DIM).map(|dim| dim as f32 * 0.01));
+    scanner.nearest("vec", &query, 5).unwrap();
+    let mut rows = 0;
+    use futures::TryStreamExt;
+    futures::pin_mut!(scanner);
+    let mut stream = scanner.try_into_stream().await.unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 5, "the merged vector index must answer KNN queries");
+}
+
+/// Real-OSS counterpart of the covering-FTS rebuild and bounded split scalar
+/// merge tests, plus the placement guard on a real-OSS B table. Requires
+/// `LANCE_OSS_ROOT`, `LANCE_OSS_BASE_1` and OSS credentials.
+#[ignore = "real OSS multi-bucket; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1 and OSS_* credentials"]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[tokio::test]
+async fn real_oss_optimize_guard_and_b_layout_digests() {
+    let Some((root_uri, base1_uri)) = real_oss_locations("opt-fts") else {
+        eprintln!("skipped: LANCE_OSS_ROOT/LANCE_OSS_BASE_1 are not set");
+        return;
+    };
+    let base_params = Some(HashMap::from([(
+        base1_uri.clone(),
+        ObjectStoreParams::default(),
+    )]));
+    println!("REAL_OSS covering FTS rebuild root={root_uri}");
+    let mut text_ds = text_b_table_with(&root_uri, &base1_uri, base_params.clone(), 2).await;
+    run_covering_fts_rebuild(&mut text_ds, "real-oss").await;
+
+    let Some((root_uri, base1_uri)) = real_oss_locations("opt-split") else {
+        return;
+    };
+    let base_params = Some(HashMap::from([(
+        base1_uri.clone(),
+        ObjectStoreParams::default(),
+    )]));
+    println!("REAL_OSS split scalar merge root={root_uri}");
+    let mut int_ds = int_b_table_with(&root_uri, &base1_uri, base_params.clone(), 4).await;
+    Box::pin(run_split_scalar_merge(&mut int_ds, "real-oss")).await;
+
+    // The placement guard must also hold on a real-OSS B table: a placed index
+    // makes the default plan (and the local entry point) refuse.
+    let group_id = int_ds
+        .list_column_groups()
+        .unwrap()
+        .into_iter()
+        .find(|group| group.name.as_deref() == Some("g"))
+        .unwrap()
+        .group_id;
+    int_ds
+        .create_group_index(
+            group_id,
+            &["val"],
+            IndexType::BTree,
+            Some("placed_idx".to_string()),
+            &ScalarIndexParams::default(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let error = plan_optimize_indices(&int_ds, &OptimizeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::NotSupported { .. }),
+        "real-oss: placed index must be refused by the distributed planner: {error}"
+    );
+    let error = int_ds
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::NotSupported { .. }),
+        "real-oss: placed index must be refused by the local optimizer: {error}"
+    );
 }
 
 /// The local `Dataset::optimize_indices` entry point must honor `index_names`

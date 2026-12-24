@@ -1273,62 +1273,77 @@ async fn unknown_field_28_is_tolerated_on_a_non_empty_lb_manifest() {
 }
 
 /// Build a grouped vector table whose dataset root and two registered bases
-/// live in *different* `shared-memory://` buckets. Unlike `file://` paths on a
-/// single machine, one bucket's store cannot read another bucket's objects, so
-/// this mirrors the multi-bucket cloud layout where root and base credentials
-/// and endpoints differ.
-async fn shared_memory_vector_fixture() -> (Dataset, String, String, String) {
-    let id = Uuid::new_v4();
-    let root_uri = format!("shared-memory://cg-root-{id}/table");
-    let base1_uri = format!("shared-memory://cg-base1-{id}/base");
-    let base2_uri = format!("shared-memory://cg-base2-{id}/base");
+/// live in separate object-store locations. With different `shared-memory://`
+/// or `oss://` buckets, one location cannot read another's objects, which
+/// mirrors the multi-bucket cloud layout where root and base credentials and
+/// endpoints differ.
+async fn vector_fixture_for_uris(root_uri: &str, base1_uri: &str, base2_uri: &str) -> Dataset {
     let schema = vector_schema();
     let batches = vector_batches(&schema);
-    let dataset = Dataset::write(
+    Dataset::write(
         RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
-        &root_uri,
+        root_uri,
         Some(WriteParams {
             max_rows_per_file: VEC_FRAGMENT_ROWS,
             column_groups: ColumnGroupMode::Disabled,
             column_group_specs: vec![spec("embedding", &["id", "vec"], Some(1))],
             initial_bases: Some(vec![
-                BasePath::new(1, base1_uri.clone(), Some("base-1".into()), false),
-                BasePath::new(2, base2_uri.clone(), Some("base-2".into()), false),
+                BasePath::new(1, base1_uri.to_string(), Some("base-1".into()), false),
+                BasePath::new(2, base2_uri.to_string(), Some("base-2".into()), false),
             ]),
             // Different authorities are independent buckets; authorize both
             // explicitly, as a deployment would with per-bucket credentials.
             base_store_params: Some(HashMap::from([
-                (base1_uri.clone(), ObjectStoreParams::default()),
-                (base2_uri.clone(), ObjectStoreParams::default()),
+                (base1_uri.to_string(), ObjectStoreParams::default()),
+                (base2_uri.to_string(), ObjectStoreParams::default()),
             ])),
             skip_auto_cleanup: true,
             ..Default::default()
         }),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn shared_memory_vector_fixture() -> (Dataset, String, String, String) {
+    let id = Uuid::new_v4();
+    let root_uri = format!("shared-memory://cg-root-{id}/table");
+    let base1_uri = format!("shared-memory://cg-base1-{id}/base");
+    let base2_uri = format!("shared-memory://cg-base2-{id}/base");
+    let dataset = vector_fixture_for_uris(&root_uri, &base1_uri, &base2_uri).await;
     (dataset, root_uri, base1_uri, base2_uri)
 }
 
-/// A base-local vector build must write its files through the target base's
-/// object store, not the dataset root's. The local-filesystem tests above pass
-/// either way because a root `LocalFileSystem` store can read and write any
-/// absolute local path; in a multi-bucket deployment the root store would write
-/// the IVF files into the root bucket, and the digest pass on the target base
-/// would then fail with not-found.
-#[rstest]
-#[case::group_index_ivf_flat(None, 1, IndexType::IvfFlat)]
-#[case::group_index_ivf_pq(None, 1, IndexType::IvfPq)]
-#[case::index_on_base_ivf_flat(Some(2), 2, IndexType::IvfFlat)]
-#[case::index_on_base_ivf_pq(Some(2), 2, IndexType::IvfPq)]
-#[tokio::test]
-async fn base_local_ivf_build_writes_to_the_target_bucket(
-    #[case] explicit_base: Option<u32>,
-    #[case] expected_base: u32,
-    #[case] index_type: IndexType,
+/// Real OSS locations under the deployment's three buckets, scoped by a unique
+/// run prefix so repeated runs and tests never share keys. Returns `None` when
+/// the real-OSS environment is not configured.
+fn real_oss_uris(tag: &str) -> Option<(String, String, String)> {
+    let root = std::env::var("LANCE_OSS_ROOT").ok()?;
+    let base1 = std::env::var("LANCE_OSS_BASE_1").ok()?;
+    let base2 = std::env::var("LANCE_OSS_BASE_2").ok()?;
+    let run = Uuid::new_v4();
+    let leaf = |base: &str, role: &str| {
+        format!("{}/real-oss-{tag}-{run}/{role}", base.trim_end_matches('/'))
+    };
+    Some((
+        leaf(&root, "root"),
+        leaf(&base1, "base1"),
+        leaf(&base2, "base2"),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_base_local_ivf_build(
+    dataset: &mut Dataset,
+    root_uri: &str,
+    base1_uri: &str,
+    base2_uri: &str,
+    explicit_base: Option<u32>,
+    expected_base: u32,
+    index_type: IndexType,
+    label: &str,
 ) {
-    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
-    let group_id = group_info(&dataset, "embedding").group_id;
+    let group_id = group_info(dataset, "embedding").group_id;
     let params = match index_type {
         IndexType::IvfFlat => VectorIndexParams::ivf_flat(2, MetricType::L2),
         IndexType::IvfPq => VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50),
@@ -1364,8 +1379,8 @@ async fn base_local_ivf_build_writes_to_the_target_bucket(
     }
     .unwrap_or_else(|error| {
         panic!(
-            "base-local {index_type:?} build on bucket {expected_base} must succeed with \
-             isolated object stores, got: {error}"
+            "{label}: base-local {index_type:?} build on bucket {expected_base} must succeed \
+             with isolated object stores, got: {error}"
         )
     });
     assert_eq!(created.base_id, Some(expected_base));
@@ -1393,12 +1408,12 @@ async fn base_local_ivf_build_writes_to_the_target_bucket(
         let path = base_dir.clone().join(file.path.as_str());
         assert!(
             base_store.exists(&path).await.unwrap(),
-            "file '{}' must be written through base {expected_base}'s store",
+            "{label}: file '{}' must be written through base {expected_base}'s store",
             file.path
         );
         assert!(
             !root_store.exists(&path).await.unwrap(),
-            "file '{}' must not be written into the root bucket at '{}'",
+            "{label}: file '{}' must not be written into the root bucket at '{}'",
             file.path,
             path
         );
@@ -1406,16 +1421,16 @@ async fn base_local_ivf_build_writes_to_the_target_bucket(
             file.digest
                 .as_ref()
                 .is_some_and(|digest| digest.len() == 32),
-            "the digest pass must read the file back from the target base store"
+            "{label}: the digest pass must read the file back from the target base store"
         );
     }
 
     // Reopen from the root bucket with the per-bucket bindings: the reader
     // resolves the segment's base store from metadata, so the files must be
     // readable through that base alone.
-    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
-        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
-        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+    let reopened = crate::dataset::DatasetBuilder::from_uri(root_uri)
+        .with_base_store_params(base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(base2_uri, ObjectStoreParams::default())
         .load()
         .await
         .unwrap();
@@ -1426,19 +1441,22 @@ async fn base_local_ivf_build_writes_to_the_target_bucket(
     let inferred = crate::index::vector::details::infer_vector_index_details(&reopened, &created)
         .await
         .unwrap_or_else(|error| {
-            panic!("inferring details for a base-owned vector segment must read its base store: {error}")
+            panic!(
+                "{label}: inferring details for a base-owned vector segment must read its \
+                 base store: {error}"
+            )
         });
     assert!(!inferred.value.is_empty());
 }
 
-/// Remapping a base-owned vector index must write its replacement on the same
-/// base. This exercises the incremental/remap vector builder (`new_remapper`)
-/// on isolated buckets: with a root-store writer the replacement lands in the
-/// root bucket and the merge/digest pass on the base store cannot find it.
-#[tokio::test]
-async fn base_owned_vector_remap_writes_to_the_target_bucket() {
-    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
-    let group_id = group_info(&dataset, "embedding").group_id;
+async fn run_base_owned_vector_remap(
+    dataset: &mut Dataset,
+    root_uri: &str,
+    base1_uri: &str,
+    base2_uri: &str,
+    label: &str,
+) {
+    let group_id = group_info(dataset, "embedding").group_id;
     let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
     let created = dataset
         .create_group_index(
@@ -1457,7 +1475,7 @@ async fn base_owned_vector_remap_writes_to_the_target_bucket() {
     // Defer the remap through a fragment reuse history, then run the explicit
     // column remap that rewrites the segment on its base.
     compact_files(
-        &mut dataset,
+        dataset,
         CompactionOptions {
             target_rows_per_fragment: 1_000,
             defer_index_remap: true,
@@ -1469,14 +1487,17 @@ async fn base_owned_vector_remap_writes_to_the_target_bucket() {
     .unwrap();
     assert!(
         dataset.frag_reuse_index().await.unwrap().is_some(),
-        "deferred compaction must record a fragment reuse history"
+        "{label}: deferred compaction must record a fragment reuse history"
     );
-    remap_column_index(&mut dataset, &["vec"], Some("vec_idx".to_string()))
+    remap_column_index(dataset, &["vec"], Some("vec_idx".to_string()))
         .await
         .unwrap();
 
-    let remapped = single_index(&dataset, "vec_idx").await;
-    assert_ne!(remapped.uuid, created.uuid, "remap writes a fresh segment");
+    let remapped = single_index(dataset, "vec_idx").await;
+    assert_ne!(
+        remapped.uuid, created.uuid,
+        "{label}: remap writes a fresh segment"
+    );
     assert_eq!(remapped.column_group_id, Some(group_id));
     assert_eq!(remapped.base_id, Some(1));
     let files = remapped
@@ -1489,7 +1510,7 @@ async fn base_owned_vector_remap_writes_to_the_target_bucket() {
             .digest
             .as_ref()
             .is_some_and(|digest| digest.len() == 32)),
-        "the remap's digest pass must read the replacement from the base store"
+        "{label}: the remap's digest pass must read the replacement from the base store"
     );
     assert_eq!(
         remapped.content_digest.as_deref(),
@@ -1505,33 +1526,33 @@ async fn base_owned_vector_remap_writes_to_the_target_bucket() {
         let path = base_dir.clone().join(file.path.as_str());
         assert!(
             base_store.exists(&path).await.unwrap(),
-            "remapped file '{}' must live in base 1's bucket",
+            "{label}: remapped file '{}' must live in base 1's bucket",
             file.path
         );
         assert!(
             !root_store.exists(&path).await.unwrap(),
-            "remapped file '{}' must not be written into the root bucket",
+            "{label}: remapped file '{}' must not be written into the root bucket",
             file.path
         );
     }
 
-    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
-        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
-        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+    let reopened = crate::dataset::DatasetBuilder::from_uri(root_uri)
+        .with_base_store_params(base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(base2_uri, ObjectStoreParams::default())
         .load()
         .await
         .unwrap();
     assert_knn_recall(&reopened, &vector_values(), IndexType::IvfFlat).await;
 }
 
-/// The legacy `IndexFileVersion::Legacy` IVF_PQ writer is still publicly
-/// selectable through `VectorIndexParams::version`. It must follow the same
-/// base-local write target as the current format instead of writing the index
-/// directory into the root bucket.
-#[tokio::test]
-async fn base_local_legacy_ivf_pq_build_writes_to_the_target_bucket() {
-    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
-    let group_id = group_info(&dataset, "embedding").group_id;
+async fn run_base_local_legacy_ivf_pq_build(
+    dataset: &mut Dataset,
+    root_uri: &str,
+    base1_uri: &str,
+    base2_uri: &str,
+    label: &str,
+) {
+    let group_id = group_info(dataset, "embedding").group_id;
     let mut params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50);
     params.version(IndexFileVersion::Legacy);
     let created = dataset
@@ -1563,26 +1584,156 @@ async fn base_local_legacy_ivf_pq_build_writes_to_the_target_bucket() {
         let path = base_dir.clone().join(file.path.as_str());
         assert!(
             base_store.exists(&path).await.unwrap(),
-            "legacy IVF_PQ file '{}' must live in base 1's bucket",
+            "{label}: legacy IVF_PQ file '{}' must live in base 1's bucket",
             file.path
         );
         assert!(
             !root_store.exists(&path).await.unwrap(),
-            "legacy IVF_PQ file '{}' must not be written into the root bucket",
+            "{label}: legacy IVF_PQ file '{}' must not be written into the root bucket",
             file.path
         );
         assert!(
             file.digest
                 .as_ref()
                 .is_some_and(|digest| digest.len() == 32),
-            "the legacy build still passes the target-base digest pass"
+            "{label}: the legacy build still passes the target-base digest pass"
         );
     }
-    let reopened = crate::dataset::DatasetBuilder::from_uri(&root_uri)
-        .with_base_store_params(&base1_uri, ObjectStoreParams::default())
-        .with_base_store_params(&base2_uri, ObjectStoreParams::default())
+    let reopened = crate::dataset::DatasetBuilder::from_uri(root_uri)
+        .with_base_store_params(base1_uri, ObjectStoreParams::default())
+        .with_base_store_params(base2_uri, ObjectStoreParams::default())
         .load()
         .await
         .unwrap();
     assert_knn_recall(&reopened, &vector_values(), IndexType::IvfPq).await;
+}
+
+/// A base-local vector build must write its files through the target base's
+/// object store, not the dataset root's. The local-filesystem tests above pass
+/// either way because a root `LocalFileSystem` store can read and write any
+/// absolute local path; in a multi-bucket deployment the root store would write
+/// the IVF files into the root bucket, and the digest pass on the target base
+/// would then fail with not-found.
+#[rstest]
+#[case::group_index_ivf_flat(None, 1, IndexType::IvfFlat)]
+#[case::group_index_ivf_pq(None, 1, IndexType::IvfPq)]
+#[case::index_on_base_ivf_flat(Some(2), 2, IndexType::IvfFlat)]
+#[case::index_on_base_ivf_pq(Some(2), 2, IndexType::IvfPq)]
+#[tokio::test]
+async fn base_local_ivf_build_writes_to_the_target_bucket(
+    #[case] explicit_base: Option<u32>,
+    #[case] expected_base: u32,
+    #[case] index_type: IndexType,
+) {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    run_base_local_ivf_build(
+        &mut dataset,
+        &root_uri,
+        &base1_uri,
+        &base2_uri,
+        explicit_base,
+        expected_base,
+        index_type,
+        "shared-memory",
+    )
+    .await;
+}
+
+/// Remapping a base-owned vector index must write its replacement on the same
+/// base. This exercises the incremental/remap vector builder (`new_remapper`)
+/// on isolated buckets: with a root-store writer the replacement lands in the
+/// root bucket and the merge/digest pass on the base store cannot find it.
+#[tokio::test]
+async fn base_owned_vector_remap_writes_to_the_target_bucket() {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    run_base_owned_vector_remap(
+        &mut dataset,
+        &root_uri,
+        &base1_uri,
+        &base2_uri,
+        "shared-memory",
+    )
+    .await;
+}
+
+/// The legacy `IndexFileVersion::Legacy` IVF_PQ writer is still publicly
+/// selectable through `VectorIndexParams::version`. It must follow the same
+/// base-local write target as the current format instead of writing the index
+/// directory into the root bucket.
+#[tokio::test]
+async fn base_local_legacy_ivf_pq_build_writes_to_the_target_bucket() {
+    let (mut dataset, root_uri, base1_uri, base2_uri) = shared_memory_vector_fixture().await;
+    run_base_local_legacy_ivf_pq_build(
+        &mut dataset,
+        &root_uri,
+        &base1_uri,
+        &base2_uri,
+        "shared-memory",
+    )
+    .await;
+}
+
+/// Real-OSS counterpart of the four `base_local_ivf_build_writes_to_the_target_bucket`
+/// cases. Requires `LANCE_OSS_ROOT`, `LANCE_OSS_BASE_1`, `LANCE_OSS_BASE_2` and
+/// OSS credentials (`OSS_ACCESS_KEY_ID`/`OSS_ACCESS_KEY_SECRET`/`OSS_REGION`/
+/// `OSS_ENDPOINT`).
+#[ignore = "real OSS multi-bucket; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 and OSS_* credentials"]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[tokio::test]
+async fn real_oss_base_local_ivf_builds_write_to_the_target_buckets() {
+    for (explicit_base, expected_base, index_type) in [
+        (None, 1, IndexType::IvfFlat),
+        (None, 1, IndexType::IvfPq),
+        (Some(2), 2, IndexType::IvfFlat),
+        (Some(2), 2, IndexType::IvfPq),
+    ] {
+        let Some((root_uri, base1_uri, base2_uri)) = real_oss_uris("build") else {
+            eprintln!("skipped: LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 are not set");
+            return;
+        };
+        println!(
+            "REAL_OSS vector build case explicit_base={explicit_base:?} expected_base={expected_base} type={index_type:?} root={root_uri}"
+        );
+        let mut dataset = vector_fixture_for_uris(&root_uri, &base1_uri, &base2_uri).await;
+        run_base_local_ivf_build(
+            &mut dataset,
+            &root_uri,
+            &base1_uri,
+            &base2_uri,
+            explicit_base,
+            expected_base,
+            index_type,
+            "real-oss",
+        )
+        .await;
+    }
+}
+
+/// Real-OSS counterpart of the base-owned vector remap test.
+#[ignore = "real OSS multi-bucket; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 and OSS_* credentials"]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[tokio::test]
+async fn real_oss_base_owned_vector_remap_writes_to_the_target_bucket() {
+    let Some((root_uri, base1_uri, base2_uri)) = real_oss_uris("remap") else {
+        eprintln!("skipped: LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 are not set");
+        return;
+    };
+    println!("REAL_OSS vector remap root={root_uri}");
+    let mut dataset = vector_fixture_for_uris(&root_uri, &base1_uri, &base2_uri).await;
+    run_base_owned_vector_remap(&mut dataset, &root_uri, &base1_uri, &base2_uri, "real-oss").await;
+}
+
+/// Real-OSS counterpart of the Legacy IVF_PQ base-local build test.
+#[ignore = "real OSS multi-bucket; requires LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 and OSS_* credentials"]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[tokio::test]
+async fn real_oss_base_local_legacy_ivf_pq_build_writes_to_the_target_bucket() {
+    let Some((root_uri, base1_uri, base2_uri)) = real_oss_uris("legacy") else {
+        eprintln!("skipped: LANCE_OSS_ROOT/LANCE_OSS_BASE_1/2 are not set");
+        return;
+    };
+    println!("REAL_OSS legacy IVF_PQ build root={root_uri}");
+    let mut dataset = vector_fixture_for_uris(&root_uri, &base1_uri, &base2_uri).await;
+    run_base_local_legacy_ivf_pq_build(&mut dataset, &root_uri, &base1_uri, &base2_uri, "real-oss")
+        .await;
 }
